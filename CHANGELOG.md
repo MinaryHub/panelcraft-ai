@@ -7,6 +7,7 @@ All notable changes to **PanelCraft AI** are documented in this file.
 - **Android app: Capacitor 6 → 9** (`@capacitor/core`/`android`/`cli` 9.2, `@capacitor/filesystem` 9.0, `@capacitor/share` 9.0, `@capacitor/assets` 4). Android project now targets **SDK 37** (min SDK 26), AGP 9.4 / Gradle 9.8, Java 21; builds need Node 24. `mobile/package-lock.json` is committed and the release job uses `npm ci` on Node 24. Runtime dependencies: 0 known vulnerabilities.
 - **Edge-to-edge layout:** Android 15+ draws apps under the status and navigation bars; the UI now pads the top bar, language switch, progress line, toasts, dialogs and bottom sheets with the safe-area insets (no change in browsers or the desktop app). `SystemBars` is configured with `initialViewportFitValueHint: cover` to avoid a layout jump at launch.
 - An `android/` folder generated with Capacitor 6 must be regenerated (`rm -rf android && npx cap add android`).
+- **CI/release actions on Node 24:** `actions/checkout` v7, `setup-node` v7, `setup-python` v7, `setup-java` v6, `upload-artifact` v7, `download-artifact` v8 (removes the Node 20 deprecation warnings); `softprops/action-gh-release` v3.1.0, pinned to its commit SHA because it runs with `contents: write`.
 
 ## [0.10.1] - 2026-12-23
 ### Added
