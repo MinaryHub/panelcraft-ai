@@ -1021,7 +1021,9 @@ function readLlmForm() {
     provider: selProvider.value,
     base_url: inpBaseUrl.value.trim() || "http://localhost:11434",
     model: inpModel.value.trim() || "qwen2.5:14b",
+    // Empty keeps the key stored on the server (it is never sent back to the browser).
     api_key: inpApiKey.value.trim(),
+    clear_api_key: $("llmClearKey").checked,
     temperature: 0.1,
     timeout_sec: 25,
   };
@@ -1037,7 +1039,10 @@ $("lnkOpenLlm").addEventListener("click", async (e) => {
     selProvider.value = cfg.provider;
     inpBaseUrl.value = cfg.base_url;
     inpModel.value = cfg.model;
-    inpApiKey.value = cfg.api_key || "";
+    inpApiKey.value = "";
+    inpApiKey.placeholder = cfg.has_api_key ? t("llmKeySaved", { key: cfg.api_key || "…" }) : "sk-...";
+    $("llmClearKey").checked = false;
+    $("llmClearKeyRow").hidden = !cfg.has_api_key;
     elLlmTestRes.hidden = true;
     syncLlmModalFields();
     openModal(llmModal, "#llmProvider");

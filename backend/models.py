@@ -386,8 +386,29 @@ class LlmConfig(BaseModel):
     timeout_sec: int = Field(default=25, ge=5, le=120)
 
 
+class LlmConfigView(LlmConfig):
+    """LLM settings as returned to clients: ``api_key`` is masked (e.g. "sk-…abcd")."""
+
+    has_api_key: bool = False
+
+
+class LlmConfigUpdate(LlmConfig):
+    """LLM settings as posted by clients.
+
+    A masked (``…``) or empty ``api_key`` keeps the stored key (as long as the endpoint's
+    origin is unchanged); set ``clear_api_key`` to remove it.
+    """
+
+    clear_api_key: bool = False
+
+
+# Upper bounds on free text sent to the copilot (PDF extraction is capped at the same size).
+MAX_COPILOT_PROMPT_CHARS = 200_000
+MAX_INTERLOCK_TEXT_CHARS = 20_000
+
+
 class CopilotParseRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(..., max_length=MAX_COPILOT_PROMPT_CHARS)
     tenant_id: str = "TENANT-KBAT"
     preferred_vendor: Optional[VendorProfile] = None
     plc_vendor: Optional[PlcVendor] = None
@@ -402,7 +423,7 @@ class CopilotParseResponse(BaseModel):
 
 
 class InterlockRequest(BaseModel):
-    requirement_text: str
+    requirement_text: str = Field(..., max_length=MAX_INTERLOCK_TEXT_CHARS)
 
 
 class InterlockRule(BaseModel):

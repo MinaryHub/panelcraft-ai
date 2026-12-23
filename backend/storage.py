@@ -458,6 +458,19 @@ def clear_custom_catalog(tenant_id: Optional[str] = None, db_path: Path = DB_PAT
             conn.execute("DELETE FROM custom_catalog")
 
 
+# --- Health ---
+
+def ping_db(db_path: Path = DB_PATH) -> bool:
+    """Cheap connectivity check for /api/health (``SELECT 1``); never raises."""
+    try:
+        with _connect(db_path) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception as exc:  # noqa: BLE001 - reported as "db": "error"
+        logger.warning("Database health check failed: %s", exc.__class__.__name__)
+        return False
+
+
 # --- LLM & Update Config ---
 
 def get_llm_config(db_path: Path = DB_PATH) -> LlmConfig:

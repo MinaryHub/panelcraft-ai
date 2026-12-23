@@ -311,6 +311,11 @@
         <div class="field-group" id="llmApiKeyField">
           <label class="field-label" for="llmApiKey" data-i18n="lblLlmApiKey">API Key (Optional for local servers)</label>
           <input id="llmApiKey" class="input mono" type="password" placeholder="sk-..." autocomplete="off" />
+          <label class="check-row" id="llmClearKeyRow" hidden>
+            <input id="llmClearKey" type="checkbox" />
+            <span data-i18n="llmClearKey">Remove the saved API key</span>
+          </label>
+          <p class="field-hint" data-i18n="llmKeyHint">The saved key is never shown again. Leave empty to keep it.</p>
         </div>
 
         <div id="llmTestResult" class="copilot-preview" hidden></div>

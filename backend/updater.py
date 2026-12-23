@@ -14,6 +14,9 @@ from backend.models import UpdateCheckResponse, UpdateConfig
 from backend.version import get_app_version, get_runtime_info, is_newer_version
 
 
+# The beta channel lists releases (each with notes and assets); a few MB is plenty.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 
 
@@ -85,13 +88,19 @@ def check_github_updates(cfg: UpdateConfig) -> UpdateCheckResponse:
     try:
         req = urllib.request.Request(api_url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=8) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("GitHub API response too large")
+        payload = json.loads(raw.decode("utf-8"))
         release: dict[str, Any] = payload[0] if isinstance(payload, list) and payload else (payload if isinstance(payload, dict) else {})
         latest_tag = str(release.get("tag_name") or current).lstrip("vV")
         update_avail = is_newer_version(latest_tag, current)
 
         assets = []
-        for a in release.get("assets", []):
+        raw_assets = release.get("assets")
+        for a in raw_assets[:50] if isinstance(raw_assets, list) else []:
+            if not isinstance(a, dict):
+                continue
             assets.append({
                 "name": a.get("name", ""),
                 "platform": _classify_asset_platform(a.get("name", "")),

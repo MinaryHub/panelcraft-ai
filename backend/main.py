@@ -10,9 +10,12 @@ Features:
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import math
 import threading
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import re
 import urllib.parse
@@ -21,20 +24,20 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.actor import local_actor
+from backend.config import env
 from backend.db import get_db_info
 from backend.mcp_server import get_mcp_server_metadata, handle_mcp_jsonrpc
 from backend.engine.calculator import compute_electrical_and_bom
 from backend.engine.copilot import generate_interlock_code, parse_nl_spec
 from backend.engine.io_plc import build_plc_and_io
 from backend.engine.layout import build_panel_layout
-from backend.engine.llm_gateway import test_llm_connection
+from backend.engine.llm_gateway import llm_base_url_error, test_llm_connection
 from backend.engine.macros import STANDARD_MACROS, generate_eplan_ema_xml, instantiate_macro_units
 from backend.engine.rules import run_design_verification
 from backend.engine.schematic import build_terminals, synthesize_schematics
@@ -59,6 +62,8 @@ from backend.importers import (
     extract_pdf_text,
     parse_catalog_file,
     parse_loads_file,
+    validate_document_upload,
+    validate_tabular_upload,
 )
 from backend.models import (
     AppVersionInfo,
@@ -77,6 +82,8 @@ from backend.models import (
     InterlockResponse,
     LayoutPositionsUpdateRequest,
     LlmConfig,
+    LlmConfigUpdate,
+    LlmConfigView,
     LoadUnit,
     Project,
     ProjectSettings,
@@ -105,6 +112,7 @@ from backend.storage import (
     list_projects,
     list_revisions,
     list_tenants,
+    ping_db,
     record_audit_log,
     save_llm_config,
     save_project,
@@ -114,10 +122,23 @@ from backend.storage import (
     upsert_custom_catalog_items,
     upsert_custom_macro,
 )
+from backend.security import (
+    EnvCORSMiddleware,
+    SecurityMiddleware,
+    is_masked_placeholder,
+    mask_secret,
+    max_upload_bytes,
+)
 from backend.updater import build_github_links, check_github_updates
 from backend.version import get_app_version, get_runtime_info, read_changelog_entries
 
+logger = logging.getLogger("backend.main")
+
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+# Each load expands into calculations, I/O channels, terminals and schematic content; cap
+# one project so a single request cannot hang the worker (PANELCRAFT_MAX_PROJECT_LOADS).
+DEFAULT_MAX_PROJECT_LOADS = 2000
 
 EXPORT_FORMATS = frozenset({
     "bom_csv", "io_csv", "terminals_csv", "plc_st", "dxf", "layout_dxf", "layout_svg", "eplan_aml",
@@ -125,19 +146,18 @@ EXPORT_FORMATS = frozenset({
     "fat_md", "svg",
 })
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="PanelCraft AI — Industrial Control Panel Design API",
     description="Single-user local tool (no user accounts). Organizations/workspaces, projects, revisions and exports.",
     version=get_app_version(),
 )
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 
 def resolve_request_lang(query_string: bytes, headers: list[tuple[bytes, bytes]]) -> str:
     """Pick the UI language for backend-generated text.
@@ -181,9 +201,6 @@ class LanguageMiddleware:
             reset_lang(token)
 
 
-app.add_middleware(LanguageMiddleware)
-
-
 class StaticCacheMiddleware:
     """Cache headers for the web UI's static files (pure ASGI).
 
@@ -220,16 +237,18 @@ class StaticCacheMiddleware:
         await self.app(scope, receive, send_with_cache)
 
 
-app.add_middleware(StaticCacheMiddleware)
+# Middleware order (add_middleware puts the last one outermost):
+#   LanguageMiddleware → SecurityMiddleware → EnvCORSMiddleware → StaticCacheMiddleware → GZip → app
+# Language is outermost so security rejections and the 500 handler are localized;
+# SecurityMiddleware sees every request first (Host/Origin checks, body limit, headers).
 # Design payloads are large, highly repetitive JSON/SVG (8.8 MB → ~450 KB for a
 # 400-load project); compress everything above 1 KB.
 # Level 5: ~8x faster than the default 9 on multi-MB designs for ~15% larger output.
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    init_db()
+app.add_middleware(StaticCacheMiddleware)
+app.add_middleware(EnvCORSMiddleware)
+app.add_middleware(SecurityMiddleware)
+app.add_middleware(LanguageMiddleware)
 
 
 def _content_disposition(filename: str, disposition: str = "attachment") -> str:
@@ -397,15 +416,22 @@ def _compute_full_design_uncached(
 # --- App Version, Auto-Update & GitHub Community Endpoints ---
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
+def health() -> JSONResponse:
+    """Liveness + readiness: 200 when the database answers, 503 otherwise."""
+    db_ok = ping_db()
     db_info = get_db_info()
-    return {
-        "status": "ok",
-        "service": "panelcraft-ai",
-        "version": get_app_version(),
-        "db_backend": db_info["backend"],
-        "mcp_endpoint": "/mcp",
-    }
+    return JSONResponse(
+        status_code=200 if db_ok else 503,
+        content={
+            "status": "ok" if db_ok else "degraded",
+            "service": "panelcraft-ai",
+            "version": get_app_version(),
+            "db": "ok" if db_ok else "error",
+            "db_backend": db_info["backend"],
+            "mcp_endpoint": "/mcp",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # --- Model Context Protocol (MCP) Streamable HTTP Endpoint ---
@@ -416,17 +442,25 @@ def api_mcp_info(request: Request) -> dict:
     return get_mcp_server_metadata(base_url=base_url)
 
 
+MCP_MAX_BATCH = 50
+
+
 @app.post("/mcp")
 async def api_mcp_rpc(request: Request) -> Response:
     try:
         payload = await request.json()
-    except Exception as exc:
+    except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError (body-limit errors propagate)
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
         )
 
     if isinstance(payload, list):
+        if len(payload) > MCP_MAX_BATCH:
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Invalid Request: batch larger than {MCP_MAX_BATCH}."}},
+            )
         responses = [r for item in payload if (r := handle_mcp_jsonrpc(item)) is not None]
         if not responses:
             return Response(status_code=202)
@@ -600,6 +634,8 @@ def api_get_computed_design(project_id: str) -> ComputedDesign:
 @app.post("/api/projects", response_model=ComputedDesign)
 def api_save_and_compute_project(project: Project) -> ComputedDesign:
     actor = local_actor()
+    _check_project_id(project.id)
+    _check_load_count(len(project.loads))
     saved = save_project(project)
     record_audit_log(saved.tenant_id, saved.id, "PROJECT_SAVED", f"Updated '{saved.name}' ({len(saved.loads)} loads, {saved.settings.preferred_vendor}/{saved.settings.plc_vendor})", actor=actor)
     return design_for_client(compute_full_design(saved))
@@ -652,6 +688,62 @@ def api_delete_project(project_id: str) -> dict[str, bool]:
 
 # --- Excel / CSV Importers & Custom Company Catalog (Tenant-Scoped) ---
 
+def _max_project_loads() -> int:
+    raw = env("MAX_PROJECT_LOADS")
+    try:
+        return max(1, int(raw)) if raw else DEFAULT_MAX_PROJECT_LOADS
+    except ValueError:
+        return DEFAULT_MAX_PROJECT_LOADS
+
+
+_BAD_ID_RE = re.compile(r"[\\/\x00-\x1f\x7f]")
+
+
+def _check_project_id(project_id: str) -> None:
+    """IDs end up in URLs, file names and ZIP entry paths: no separators/control chars."""
+    if not project_id.strip() or len(project_id) > 128 or _BAD_ID_RE.search(project_id) or project_id.strip() in (".", ".."):
+        raise HTTPException(status_code=400, detail=tr(
+            "프로젝트 ID는 1~128자이며 '/', '\\', 제어 문자를 포함할 수 없습니다.",
+            "Project ID must be 1–128 characters without '/', '\\' or control characters.",
+        ))
+
+
+def _check_load_count(count: int) -> None:
+    limit = _max_project_loads()
+    if count > limit:
+        raise HTTPException(status_code=400, detail=tr(
+            f"부하 항목이 너무 많습니다 ({count:,}개, 최대 {limit:,}개).",
+            f"Too many loads in one project ({count:,}, max {limit:,}).",
+        ))
+
+
+async def _read_upload(file: UploadFile, kind: str) -> bytes:
+    """Read an uploaded file with a hard size cap (413) and type validation (400)."""
+    limit = max_upload_bytes()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=tr(
+                f"파일이 너무 큽니다 (최대 {limit / (1024 * 1024):g} MB).",
+                f"File too large (max {limit / (1024 * 1024):g} MB).",
+            ))
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    try:
+        if kind == "document":
+            validate_document_upload(file.filename or "", raw)
+        else:
+            validate_tabular_upload(file.filename or "", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return raw
+
+
 @app.post("/api/projects/{project_id}/import/loads", response_model=ImportLoadsResponse)
 async def api_import_loads(
     project_id: str,
@@ -662,13 +754,16 @@ async def api_import_loads(
     prj = get_project(project_id)
     if not prj:
         raise HTTPException(status_code=404, detail="Project not found.")
-    raw = await file.read()
+    if mode not in ("replace", "append"):
+        raise HTTPException(status_code=400, detail=tr("mode는 'replace' 또는 'append'여야 합니다.", "mode must be 'replace' or 'append'."))
+    raw = await _read_upload(file, "tabular")
     try:
         units, skipped, warnings = parse_loads_file(file.filename or "loads.csv", raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not units:
-        raise HTTPException(status_code=400, detail="No valid load rows found. " + "; ".join(warnings))
+        raise HTTPException(status_code=400, detail=tr("유효한 부하 행이 없습니다. ", "No valid load rows found. ") + "; ".join(warnings[:20]))
+    _check_load_count(len(units) + (len(prj.loads) if mode == "append" else 0))
     if mode == "append":
         prj.loads.extend(units)
     else:
@@ -690,13 +785,13 @@ async def api_import_catalog(
     tenant_id: str = Form("TENANT-KBAT"),
 ) -> ImportCatalogResponse:
     actor = local_actor()
-    raw = await file.read()
+    raw = await _read_upload(file, "tabular")
     try:
         items, warnings = parse_catalog_file(file.filename or "catalog.csv", raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not items:
-        raise HTTPException(status_code=400, detail="No valid catalog rows found. " + "; ".join(warnings))
+        raise HTTPException(status_code=400, detail=tr("유효한 카탈로그 행이 없습니다. ", "No valid catalog rows found. ") + "; ".join(warnings[:20]))
     all_items = upsert_custom_catalog_items(items, tenant_id=tenant_id)
     record_audit_log(tenant_id, "CATALOG", "CATALOG_IMPORTED", f"Uploaded {len(items)} company parts from '{file.filename}'", actor=actor)
     return ImportCatalogResponse(imported_count=len(items), total_custom_items=len(all_items), warnings=warnings, items=all_items)
@@ -735,19 +830,64 @@ def api_download_template(kind: str) -> Response:
 
 # --- External / Local LLM Gateway & AI Copilot ---
 
-@app.get("/api/llm/config", response_model=LlmConfig)
-def api_get_llm_config() -> LlmConfig:
-    return get_llm_config()
+def _llm_view(cfg: LlmConfig) -> LlmConfigView:
+    """Never send the stored API key back to the browser."""
+    return LlmConfigView(**{**cfg.model_dump(), "api_key": mask_secret(cfg.api_key)}, has_api_key=bool(cfg.api_key))
 
 
-@app.post("/api/llm/config", response_model=LlmConfig)
-def api_save_llm_config(cfg: LlmConfig) -> LlmConfig:
-    return save_llm_config(cfg)
+def _same_endpoint_origin(a: str, b: str) -> bool:
+    try:
+        pa, pb = urllib.parse.urlsplit(a.strip()), urllib.parse.urlsplit(b.strip())
+        return (pa.scheme.lower(), pa.hostname, pa.port) == (pb.scheme.lower(), pb.hostname, pb.port)
+    except ValueError:
+        return False
+
+
+def _resolve_llm_key(incoming: LlmConfig, stored: LlmConfig, clear: bool = False) -> str:
+    """Pick the API key to use for a client-posted config.
+
+    The UI only ever sees a masked key, so a masked/empty value means "keep the stored
+    key" — but only for the same endpoint origin, so a changed base URL can never be
+    used to send the stored key to another server.
+    """
+    key = incoming.api_key.strip()
+    if clear:
+        return ""
+    if key and not is_masked_placeholder(key):
+        return key
+    if stored.api_key and _same_endpoint_origin(incoming.base_url, stored.base_url):
+        return stored.api_key
+    return ""
+
+
+def _check_llm_url(cfg: LlmConfig) -> None:
+    if cfg.provider != "builtin":
+        err = llm_base_url_error(cfg.base_url)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+
+
+@app.get("/api/llm/config", response_model=LlmConfigView)
+def api_get_llm_config() -> LlmConfigView:
+    return _llm_view(get_llm_config())
+
+
+@app.post("/api/llm/config", response_model=LlmConfigView)
+def api_save_llm_config(cfg: LlmConfigUpdate) -> LlmConfigView:
+    _check_llm_url(cfg)
+    stored = get_llm_config()
+    data = cfg.model_dump(exclude={"clear_api_key"})
+    data["base_url"] = cfg.base_url.strip()
+    data["api_key"] = _resolve_llm_key(cfg, stored, clear=cfg.clear_api_key)
+    return _llm_view(save_llm_config(LlmConfig(**data)))
 
 
 @app.post("/api/llm/test")
-def api_test_llm(cfg: LlmConfig) -> dict:
-    return test_llm_connection(cfg)
+def api_test_llm(cfg: LlmConfigUpdate) -> dict:
+    _check_llm_url(cfg)
+    data = cfg.model_dump(exclude={"clear_api_key"})
+    data["api_key"] = _resolve_llm_key(cfg, get_llm_config(), clear=cfg.clear_api_key)
+    return test_llm_connection(LlmConfig(**data))
 
 
 @app.post("/api/copilot/parse", response_model=CopilotParseResponse)
@@ -761,10 +901,16 @@ async def api_copilot_parse_pdf(
     project_name: Optional[str] = Form(None),
     tenant_id: str = Form("TENANT-KBAT"),
 ) -> CopilotParseResponse:
-    raw = await file.read()
-    extracted = extract_pdf_text(raw)
+    raw = await _read_upload(file, "document")
+    try:
+        extracted = extract_pdf_text(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not extracted or len(extracted.strip()) < 4:
-        raise HTTPException(status_code=400, detail="Could not extract text from uploaded PDF/TXT document.")
+        raise HTTPException(status_code=400, detail=tr(
+            "업로드한 PDF/TXT 문서에서 텍스트를 추출하지 못했습니다 (스캔 이미지 PDF는 지원하지 않습니다).",
+            "Could not extract text from uploaded PDF/TXT document (scanned image PDFs are not supported).",
+        ))
     req = CopilotParseRequest(
         prompt=extracted,
         tenant_id=tenant_id,

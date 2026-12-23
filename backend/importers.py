@@ -12,61 +12,219 @@ import zlib
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from backend.config import env
 from backend.i18n import is_ko, tr
-from backend.models import MAX_LOAD_QUANTITY, CustomCatalogItem, LoadUnit
+from backend.models import MAX_COPILOT_PROMPT_CHARS, MAX_LOAD_QUANTITY, CustomCatalogItem, LoadUnit
 
 
 # ---------------------------------------------------------------------------
 # Generic Excel (.xlsx) & CSV Tabular Reader
 # ---------------------------------------------------------------------------
 
+def _int_setting(name: str, default: int, minimum: int = 1) -> int:
+    raw = env(name)
+    try:
+        return max(minimum, int(raw)) if raw not in (None, "") else default
+    except ValueError:
+        return default
+
+
+# Upload safety limits. Real load schedules / catalogs are a few hundred rows; these
+# bounds stop crafted files (zip bombs, million-row sheets, huge column refs) from
+# exhausting memory or CPU. Override with PANELCRAFT_IMPORT_MAX_ROWS / PANELCRAFT_PDF_MAX_PAGES.
+DEFAULT_IMPORT_MAX_ROWS = 5000
+IMPORT_MAX_COLS = 64
+XLSX_MAX_ENTRIES = 2000
+XLSX_MAX_MEMBER_BYTES = 64 * 1024 * 1024       # one uncompressed XML part
+XLSX_MAX_TOTAL_BYTES = 256 * 1024 * 1024       # whole uncompressed workbook (declared)
+XLSX_MAX_SHARED_STRINGS = 500_000
+DEFAULT_PDF_MAX_PAGES = 200
+PDF_MAX_STREAMS = 20_000
+PDF_MAX_STREAM_INFLATE = 16 * 1024 * 1024      # one decompressed content stream
+PDF_MAX_TOTAL_INFLATE = 128 * 1024 * 1024      # all decompressed streams
+MAX_EXTRACTED_TEXT_CHARS = MAX_COPILOT_PROMPT_CHARS  # extracted RFP text becomes the copilot prompt
+
+TABULAR_EXTENSIONS = (".xlsx", ".xlsm", ".csv")
+DOCUMENT_EXTENSIONS = (".pdf", ".txt", ".md")
+
+
+def import_max_rows() -> int:
+    return _int_setting("IMPORT_MAX_ROWS", DEFAULT_IMPORT_MAX_ROWS)
+
+
+def pdf_max_pages() -> int:
+    return _int_setting("PDF_MAX_PAGES", DEFAULT_PDF_MAX_PAGES)
+
+
+def _too_many_rows(limit: int) -> ValueError:
+    return ValueError(tr(
+        f"행이 너무 많습니다 (최대 {limit:,}행). 파일을 나누어 가져오세요.",
+        f"Too many rows (max {limit:,}). Split the file and import it in parts.",
+    ))
+
+
+def _extension(filename: str) -> str:
+    name = (filename or "").strip().lower()
+    dot = name.rfind(".")
+    return name[dot:] if dot != -1 else ""
+
+
+def validate_tabular_upload(filename: str, data: bytes) -> None:
+    """Reject files that are not a .xlsx/.xlsm workbook or a text .csv (ValueError, localized)."""
+    ext = _extension(filename)
+    if ext == ".xls":
+        raise ValueError(tr(
+            "구형 Excel(.xls) 형식은 지원하지 않습니다. .xlsx 또는 .csv로 저장한 뒤 다시 올려 주세요.",
+            "Legacy Excel (.xls) files are not supported. Save as .xlsx or .csv and upload again.",
+        ))
+    if ext not in TABULAR_EXTENSIONS:
+        raise ValueError(tr(
+            f"지원하지 않는 파일 형식입니다 ('{ext or '확장자 없음'}'). .xlsx 또는 .csv 파일을 올려 주세요.",
+            f"Unsupported file type ('{ext or 'no extension'}'). Upload a .xlsx or .csv file.",
+        ))
+    if not data:
+        raise ValueError(tr("빈 파일입니다.", "The uploaded file is empty."))
+    if ext in (".xlsx", ".xlsm"):
+        if not data.startswith(b"PK"):
+            raise ValueError(tr(
+                "올바른 .xlsx 파일이 아닙니다 (Excel 통합 문서 형식이 아님).",
+                "Not a valid .xlsx file (not an Excel workbook).",
+            ))
+    elif b"\x00" in data[:8192] and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ValueError(tr(
+            "CSV 파일이 텍스트 형식이 아닙니다. Excel에서 'CSV UTF-8'로 저장해 주세요.",
+            "The CSV file is not plain text. Save it from Excel as 'CSV UTF-8'.",
+        ))
+
+
+def validate_document_upload(filename: str, data: bytes) -> None:
+    """Reject anything but a PDF or a plain-text/markdown RFP (ValueError, localized)."""
+    ext = _extension(filename)
+    if ext not in DOCUMENT_EXTENSIONS:
+        raise ValueError(tr(
+            f"지원하지 않는 파일 형식입니다 ('{ext or '확장자 없음'}'). PDF, TXT 또는 MD 파일을 올려 주세요.",
+            f"Unsupported file type ('{ext or 'no extension'}'). Upload a PDF, TXT or MD file.",
+        ))
+    if not data:
+        raise ValueError(tr("빈 파일입니다.", "The uploaded file is empty."))
+    is_pdf = data[:1024].lstrip().startswith(b"%PDF")
+    if ext == ".pdf" and not is_pdf:
+        raise ValueError(tr("올바른 PDF 파일이 아닙니다.", "Not a valid PDF file."))
+    if ext != ".pdf" and (is_pdf or b"\x00" in data[:8192]):
+        raise ValueError(tr(
+            "텍스트 파일이 아닙니다. PDF는 .pdf 확장자로 올려 주세요.",
+            "Not a plain-text file. Upload PDFs with a .pdf extension.",
+        ))
+
+
 def _col_letters_to_index(col_ref: str) -> int:
     letters = "".join(ch for ch in col_ref if ch.isalpha()).upper()
     idx = 0
-    for ch in letters:
+    for ch in letters[:4]:  # Excel's last column is XFD; longer refs are bogus
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
     return max(0, idx - 1)
 
 
-def read_xlsx_rows(data: bytes) -> list[list[str]]:
+def read_xlsx_rows(data: bytes, max_rows: int | None = None) -> list[list[str]]:
     """Parse first worksheet of an .xlsx file using Python standard library only.
 
-    Raises ValueError for files that are not a readable .xlsx workbook.
+    Raises ValueError for files that are not a readable .xlsx workbook, are too large
+    once decompressed, or have more than ``max_rows`` non-empty rows.
     """
+    limit = max_rows if max_rows is not None else import_max_rows()
     try:
-        return _read_xlsx_rows(data)
-    except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, EOFError) as exc:
-        raise ValueError(f"Unreadable .xlsx workbook: {exc}") from exc
+        return _read_xlsx_rows(data, limit)
+    except _XlsxLimit as exc:
+        raise ValueError(str(exc)) from exc
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ET.ParseError, KeyError, ValueError, EOFError, zlib.error, NotImplementedError, RuntimeError) as exc:
+        # RuntimeError/NotImplementedError: encrypted members or unsupported compression.
+        raise ValueError(tr(
+            f"읽을 수 없는 .xlsx 통합 문서입니다: {exc}",
+            f"Unreadable .xlsx workbook: {exc}",
+        )) from exc
 
 
-def _read_xlsx_rows(data: bytes) -> list[list[str]]:
+class _XlsxLimit(Exception):
+    """A safety limit was hit (message is user-facing)."""
+
+
+_XML_FORBIDDEN = (b"<!DOCTYPE", b"<!ENTITY")
+
+
+def _iter_xml(zf: zipfile.ZipFile, name: str, events: tuple[str, ...] = ("end",)):
+    """Stream-parse one archive member, refusing DTDs/entities (XML bombs)."""
+    info = zf.getinfo(name)
+    if info.file_size > XLSX_MAX_MEMBER_BYTES:
+        raise _XlsxLimit(tr(
+            f"통합 문서의 시트가 너무 큽니다 (압축 해제 시 {XLSX_MAX_MEMBER_BYTES // (1024 * 1024)} MB 초과).",
+            f"Workbook part too large (over {XLSX_MAX_MEMBER_BYTES // (1024 * 1024)} MB uncompressed).",
+        ))
+    parser = ET.XMLPullParser(events=events)
+    tail = b""
+    # ZipExtFile never yields more than the declared file_size, so the check above bounds memory.
+    with zf.open(info) as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            window = tail + chunk
+            if any(tok in window for tok in _XML_FORBIDDEN):
+                raise _XlsxLimit(tr(
+                    "보안상 DTD/엔티티가 포함된 통합 문서는 열 수 없습니다.",
+                    "Workbooks containing DTD/entity declarations are not accepted.",
+                ))
+            tail = chunk[-16:]
+            parser.feed(chunk)
+            yield from parser.read_events()
+    parser.close()
+    yield from parser.read_events()
+
+
+def _read_xlsx_rows(data: bytes, max_rows: int) -> list[list[str]]:
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        infos = zf.infolist()
+        if len(infos) > XLSX_MAX_ENTRIES or sum(i.file_size for i in infos) > XLSX_MAX_TOTAL_BYTES:
+            raise _XlsxLimit(tr(
+                "통합 문서가 너무 큽니다 (압축 해제 크기 또는 항목 수 초과).",
+                "Workbook too large (uncompressed size or number of parts exceeds the limit).",
+            ))
+        names = {i.filename for i in infos}
+
         shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
-            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-            for si in root.findall("m:si", ns):
-                texts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
-                shared_strings.append("".join(texts))
+        if "xl/sharedStrings.xml" in names:
+            for _ev, el in _iter_xml(zf, "xl/sharedStrings.xml"):
+                if el.tag.endswith("}si"):
+                    shared_strings.append("".join(t.text or "" for t in el.iter() if t.tag.endswith("}t")))
+                    el.clear()
+                    if len(shared_strings) > XLSX_MAX_SHARED_STRINGS:
+                        raise _XlsxLimit(tr("공유 문자열이 너무 많습니다.", "Too many shared strings in the workbook."))
 
         sheet_candidates = sorted(
-            n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
         )
         if not sheet_candidates:
             return []
 
-        sheet_root = ET.fromstring(zf.read(sheet_candidates[0]))
         rows: list[list[str]] = []
-        for row_el in sheet_root.iter():
-            if not row_el.tag.endswith("}row"):
+        parents: list[ET.Element] = []
+        for ev, el in _iter_xml(zf, sheet_candidates[0], events=("start", "end")):
+            if ev == "start":
+                parents.append(el)
+                continue
+            parents.pop()
+            if not el.tag.endswith("}row"):
                 continue
             row_map: dict[int, str] = {}
             max_col = -1
-            for c_el in row_el:
+            next_col = 0
+            for c_el in el:
                 if not c_el.tag.endswith("}c"):
                     continue
                 ref = c_el.attrib.get("r", "")
-                col_idx = _col_letters_to_index(ref) if ref else (max_col + 1)
+                col_idx = _col_letters_to_index(ref) if ref else next_col
+                next_col = col_idx + 1
+                if col_idx >= IMPORT_MAX_COLS:
+                    continue  # columns far to the right are never mapped to a field
                 max_col = max(max_col, col_idx)
                 cell_type = c_el.attrib.get("t", "")
 
@@ -77,24 +235,34 @@ def _read_xlsx_rows(data: bytes) -> list[list[str]]:
                     v_el = next((ch for ch in c_el if ch.tag.endswith("}v")), None)
                     if v_el is not None and v_el.text is not None:
                         if cell_type == "s":
-                            s_idx = int(v_el.text)
+                            try:
+                                s_idx = int(v_el.text)
+                            except ValueError:
+                                s_idx = -1
                             val = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
                         else:
                             val = v_el.text
                 row_map[col_idx] = val.strip()
+            # Drop the processed row so memory stays flat on long sheets.
+            el.clear()
+            if parents:
+                parents[-1].remove(el)
 
             if max_col >= 0:
                 row_vals = [row_map.get(i, "") for i in range(max_col + 1)]
                 if any(cell != "" for cell in row_vals):
                     rows.append(row_vals)
+                    if len(rows) > max_rows:
+                        raise _XlsxLimit(str(_too_many_rows(max_rows)))
         return rows
 
 
-def read_tabular_rows(filename: str, data: bytes) -> list[list[str]]:
+def read_tabular_rows(filename: str, data: bytes, max_rows: int | None = None) -> list[list[str]]:
     """Read rows from .xlsx or .csv (UTF-8 / UTF-8-BOM / CP949)."""
+    limit = max_rows if max_rows is not None else import_max_rows()
     lower = filename.lower()
-    if lower.endswith(".xlsx") or data[:2] == b"PK":
-        return read_xlsx_rows(data)
+    if lower.endswith((".xlsx", ".xlsm")) or data[:2] == b"PK":
+        return read_xlsx_rows(data, max_rows=limit)
 
     text: str | None = None
     for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
@@ -106,8 +274,17 @@ def read_tabular_rows(filename: str, data: bytes) -> list[list[str]]:
     if text is None:
         text = data.decode("utf-8", errors="replace")
 
-    reader = csv.reader(io.StringIO(text))
-    return [[cell.strip() for cell in row] for row in reader if any(c.strip() for c in row)]
+    rows: list[list[str]] = []
+    try:
+        for row in csv.reader(io.StringIO(text)):
+            if not any(c.strip() for c in row):
+                continue
+            rows.append([cell.strip() for cell in row[:IMPORT_MAX_COLS]])
+            if len(rows) > limit:
+                raise _too_many_rows(limit)
+    except csv.Error as exc:
+        raise ValueError(tr(f"CSV 파일을 읽을 수 없습니다: {exc}", f"Unreadable CSV file: {exc}")) from exc
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -374,27 +551,97 @@ def _decode_pdf_literal(raw: bytes) -> str:
         return out.decode("cp949", errors="ignore")
 
 
-def extract_pdf_text(data: bytes) -> str:
-    """Extract readable text from PDF streams (uncompressed & FlateDecode) without external libraries."""
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
+
+
+def _decode_text_document(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="ignore")
+
+
+def _iter_pdf_streams(data: bytes):
+    """Yield raw ``stream ... endstream`` bodies in a single linear scan.
+
+    (The former ``stream\\r?\\n(.*?)\\r?\\nendstream`` regex rescanned to the end of the
+    file for every unterminated "stream" keyword: quadratic on crafted input.)
+    """
+    pos = 0
+    count = 0
+    while True:
+        i = data.find(b"stream", pos)
+        if i == -1:
+            return
+        if data[max(0, i - 3):i] == b"end":
+            pos = i + 6
+            continue
+        start = i + 6
+        if data[start:start + 2] == b"\r\n":
+            start += 2
+        elif data[start:start + 1] == b"\n":
+            start += 1
+        else:
+            pos = i + 6
+            continue
+        j = data.find(b"endstream", start)
+        if j == -1:
+            return
+        stop = j
+        if data[stop - 2:stop] == b"\r\n":
+            stop -= 2
+        elif data[stop - 1:stop] in (b"\n", b"\r"):
+            stop -= 1
+        count += 1
+        if count > PDF_MAX_STREAMS:
+            raise ValueError(tr("PDF 구조가 너무 복잡합니다 (스트림 수 초과).", "PDF too complex (too many streams)."))
+        yield data[start:stop]
+        pos = j + 9
+
+
+def _bounded_inflate(raw: bytes, limit: int) -> bytes | None:
+    """zlib-decompress at most ``limit`` bytes (decompression-bomb safe); None if not zlib."""
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(raw, limit)
+    except zlib.error:
+        return None
+    return out
+
+
+def extract_pdf_text(data: bytes, max_pages: int | None = None) -> str:
+    """Extract readable text from PDF streams (uncompressed & FlateDecode) without external libraries.
+
+    Plain text / markdown is decoded as-is. Output is capped at ``MAX_EXTRACTED_TEXT_CHARS``;
+    PDFs with more than ``max_pages`` pages raise ValueError (localized).
+    """
     if not data.lstrip().startswith(b"%PDF"):
-        # Plain text / markdown RFP file
-        for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-            try:
-                return data.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return data.decode("utf-8", errors="ignore")
+        return _decode_text_document(data)[:MAX_EXTRACTED_TEXT_CHARS]
+
+    page_limit = max_pages if max_pages is not None else pdf_max_pages()
+    pages = len(_PDF_PAGE_RE.findall(data))
+    if pages > page_limit:
+        raise ValueError(tr(
+            f"PDF 페이지가 너무 많습니다 ({pages}쪽, 최대 {page_limit}쪽). 필요한 부분만 저장해 올려 주세요.",
+            f"PDF has too many pages ({pages}, max {page_limit}). Upload only the relevant pages.",
+        ))
 
     chunks: list[str] = []
+    total_chars = 0
+    inflate_budget = PDF_MAX_TOTAL_INFLATE
 
     # 1. Inspect every stream ... endstream block
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
-        stream_bytes = m.group(1)
+    for stream_bytes in _iter_pdf_streams(data):
+        if total_chars >= MAX_EXTRACTED_TEXT_CHARS:
+            break
         candidates = [stream_bytes]
-        try:
-            candidates.insert(0, zlib.decompress(stream_bytes))
-        except zlib.error:
-            pass
+        if inflate_budget > 0:
+            inflated = _bounded_inflate(stream_bytes, min(PDF_MAX_STREAM_INFLATE, inflate_budget))
+            if inflated is not None:
+                inflate_budget -= len(inflated)
+                candidates.insert(0, inflated)
 
         for content in candidates:
             if b"Tj" not in content and b"TJ" not in content:
@@ -404,8 +651,13 @@ def extract_pdf_text(data: bytes) -> str:
                 txt = _decode_pdf_literal(lit.group(1)).strip()
                 if txt:
                     chunks.append(txt)
+                    total_chars += len(txt) + 1
+                    if total_chars >= MAX_EXTRACTED_TEXT_CHARS:
+                        break
             # Extract UTF-16BE hex strings <FEFF...>
             for hx in re.finditer(rb"<([0-9A-Fa-f]{4,})>", content):
+                if total_chars >= MAX_EXTRACTED_TEXT_CHARS:
+                    break
                 try:
                     raw_hex = bytes.fromhex(hx.group(1).decode("ascii"))
                     if raw_hex.startswith(b"\xfe\xff"):
@@ -414,13 +666,14 @@ def extract_pdf_text(data: bytes) -> str:
                         txt = raw_hex.decode("utf-8", errors="ignore").strip()
                     if txt and any(ch.isalnum() for ch in txt):
                         chunks.append(txt)
+                        total_chars += len(txt) + 1
                 except Exception:
                     continue
             break
 
     extracted = " ".join(chunks)
     extracted = re.sub(r"\s+", " ", extracted).strip()
-    return extracted
+    return extracted[:MAX_EXTRACTED_TEXT_CHARS]
 
 
 # ---------------------------------------------------------------------------

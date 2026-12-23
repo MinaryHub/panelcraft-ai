@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -353,7 +354,9 @@ def export_full_package_zip(design: ComputedDesign, custom_macros: list | None =
     import zipfile
     from backend.engine.macros import generate_eplan_ema_xml
 
-    pid = design.project.id
+    # Entry names embed the project ID: strip separators/".." so a crafted ID (e.g. "..\\x")
+    # cannot create entries that escape the extraction folder (zip-slip) on Windows tools.
+    pid = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", "_", design.project.id).strip(". ") or "project"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"EPLAN/{pid}_EPLAN.aml", export_eplan_aml(design).encode("utf-8"))
