@@ -10,5 +10,11 @@
   "android": {
     "allowMixedContent": false,
     "backgroundColor": "#f3f5f9"
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover"
+    }
   }
 }

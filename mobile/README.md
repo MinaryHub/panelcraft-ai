@@ -2,6 +2,25 @@
 
 `capacitor.config.json` packages the web UI in `../frontend` into an Android app.
 
+## Requirements (Capacitor 9)
+
+| Tool | Version |
+|---|---|
+| Node.js | 24 or newer (`@capacitor/cli` 9 refuses older) |
+| JDK | 21 |
+| Android SDK | platform 37 (compile/target), build tools via Android Studio or `sdkmanager`; devices from Android 8.0 (API 26) |
+| Gradle / AGP | 9.8 / 9.4 — supplied by the generated Gradle wrapper |
+
+```bash
+cd mobile
+npm ci                      # exact versions from package-lock.json
+npx cap add android         # first time only (android/ is generated, not committed)
+npm run android:apk         # or android:aab
+```
+
+**Upgrading from an older checkout:** `android/` created with Capacitor 6 does not build with
+Capacitor 9. Delete it and generate it again: `rm -rf android && npx cap add android`.
+
 ## Security settings (why they are set this way)
 
 | Setting | Value | Reason |
@@ -10,6 +29,7 @@
 | `server.cleartext` | `false` | No plain-HTTP traffic. The app has no login, so its API must never be reached over an unencrypted network. |
 | `android.allowMixedContent` | `false` | An HTTPS page may not load HTTP scripts/API calls. |
 | `loggingBehavior` | `debug` | Capacitor bridge logging only in debug builds, never in release builds. |
+| `plugins.SystemBars` | `insetsHandling: native`, `initialViewportFitValueHint: cover` | Android 15+ draws apps edge-to-edge. The UI declares `viewport-fit=cover` and pads the top bar, toasts and sheets with `env(safe-area-inset-*)`, so nothing sits under the status or navigation bar; the hint avoids a layout jump at start. |
 
 **Backend.** The Android app bundles only the UI; the engine runs on a PanelCraft AI server you
 operate (Docker stack or a desktop install reachable on your network). On first launch the app

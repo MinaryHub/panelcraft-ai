@@ -147,9 +147,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # Capacitor 9: Node >= 24, JDK 21, AGP 9 / Gradle 9 (wrapper), compileSdk/targetSdk 37.
+      # Missing SDK platforms are fetched by AGP once the licences below are accepted.
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
 
       - name: Build APK / AAB
         working-directory: mobile
@@ -164,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund   # exact versions from mobile/package-lock.json
           [[ -d android ]] || npx cap add android
           npm run assets || echo "::warning::Android icon/splash generation failed — default icons used."
           npx cap sync android

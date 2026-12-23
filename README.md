@@ -119,8 +119,8 @@ Projects are stored in the user profile (`<userData>/data/panelcraft.db`), logs 
 - **PWA**: open PanelCraft AI in Chrome on Android and tap **Install App**.
 - **Native Android (Capacitor)** — a companion app that connects to your PanelCraft AI server over HTTPS (set `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` on the server; details in [mobile/README.md](mobile/README.md)):
 ```bash
-cd mobile
-npm install
+cd mobile               # needs Node 24+, JDK 21 and the Android SDK (platform 37)
+npm ci
 npm run cap:add:android
 npm run android:apk   # or npm run android:aab
 ```
