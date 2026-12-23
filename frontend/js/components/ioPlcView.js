@@ -94,7 +94,7 @@ export function renderIoPlcView(container, design, showToast) {
             <button type="button" class="chip-btn" data-il-preset="On E-Stop cut all drives and heaters immediately. If chamber heater exceeds 185C or OTP trips, cut heater SSR output and latch alarm until temperature drops and manual reset PB is pressed.">${isKo ? "히터 과승온(185°C) + EMO 인터록" : "Heater Over-Temp (185°C) + EMO"}</button>
           </div>
           <div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">
-            <textarea id="txtInterlockReq" class="textarea-full" rows="3" style="flex:1;min-width:280px" placeholder="${isKo ? "자연어로 인터록 및 알람 조건을 입력하세요..." : "Describe interlock & alarm rules in English or Korean..."}"></textarea>
+            <textarea id="txtInterlockReq" aria-label="${isKo ? "인터록 요구사항" : "Interlock requirements"}" class="textarea-full" rows="3" style="flex:1;min-width:280px" placeholder="${isKo ? "자연어로 인터록 및 알람 조건을 입력하세요..." : "Describe interlock & alarm rules in English or Korean..."}"></textarea>
             <button id="btnGenInterlock" class="btn btn-primary" type="button" style="height:42px">${t("btnGenIl")}</button>
           </div>
           <div id="interlockOutput" hidden class="stack-gap"></div>
@@ -108,14 +108,14 @@ export function renderIoPlcView(container, design, showToast) {
             <p class="panel-subtitle">${t("v3IoTableSub")}</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
-            <select id="ioTypeFilter" class="input" style="width:110px">
+            <select id="ioTypeFilter" aria-label="${isKo ? "I/O 유형 필터" : "I/O type filter"}" class="input" style="width:110px">
               <option value="ALL">${isKo ? "전체" : "ALL"} (${channels.length})</option>
               <option value="DI">DI (${channels.filter((c) => c.io_type === "DI").length})</option>
               <option value="DO">DO (${channels.filter((c) => c.io_type === "DO").length})</option>
               <option value="AI">AI (${channels.filter((c) => c.io_type === "AI").length})</option>
               <option value="AO">AO (${channels.filter((c) => c.io_type === "AO").length})</option>
             </select>
-            <input id="ioSearchInput" class="input" type="search" placeholder="${isKo ? "주소·태그·신호명 검색..." : "Search address, tag, signal..."}" style="width:200px" />
+            <input id="ioSearchInput" aria-label="${isKo ? "I/O 검색" : "Search I/O"}" class="input" type="search" placeholder="${isKo ? "주소·태그·신호명 검색..." : "Search address, tag, signal..."}" style="width:200px" />
           </div>
         </div>
         <div class="table-wrap sticky-head" style="max-height:420px;overflow-y:auto" data-keep-scroll="io">

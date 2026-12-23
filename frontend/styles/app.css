@@ -42,6 +42,11 @@
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 1px rgba(15, 23, 42, 0.03);
   --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
 
+  --row-hover: hsl(216, 40%, 98.5%);
+  --rack-bg: hsl(216, 20%, 94%);
+  --stage-bg: hsl(216, 20%, 92%);
+  --on-accent: #fff;
+  color-scheme: light;
   --font-sans: "Pretendard", "Noto Sans KR", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
 }
@@ -620,7 +625,7 @@ a.btn {
 
 .input-inline:focus {
   border-color: var(--accent-blue);
-  background: #fff;
+  background: var(--bg-surface);
   outline: none;
 }
 
@@ -656,7 +661,7 @@ table.data-table td {
 }
 
 table.data-table tbody tr:hover {
-  background: hsl(216, 40%, 98.5%);
+  background: var(--row-hover);
 }
 
 table.data-table tr.total-row td {
@@ -711,7 +716,7 @@ table.data-table tr.total-row td {
   gap: 8px;
   overflow-x: auto;
   padding: 14px;
-  background: hsl(216, 20%, 94%);
+  background: var(--rack-bg);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
 }
@@ -797,7 +802,7 @@ table.data-table tr.total-row td {
 }
 
 .schematic-stage {
-  background: hsl(216, 20%, 92%);
+  background: var(--stage-bg);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   overflow: auto;
@@ -1387,4 +1392,118 @@ tr.row-current td { background: var(--accent-blue-soft); }
   .topbar-right { gap: 6px; flex-wrap: nowrap; }
   .topbar-right .btn-sm { padding: 6px 10px; }
   .history-group .btn { padding: 6px 9px; }
+}
+
+/* ==========================================================================
+   Dark theme — follows the OS unless the user picked Light/Dark (Tools menu)
+   ========================================================================== */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+  --bg-canvas: hsl(222, 24%, 9%);
+  --bg-surface: hsl(222, 22%, 13%);
+  --bg-subtle: hsl(222, 20%, 16%);
+  --bg-hover: hsl(222, 18%, 21%);
+  --bg-code: hsl(222, 30%, 7%);
+  --border-subtle: hsl(222, 14%, 24%);
+  --border-strong: hsl(222, 12%, 34%);
+  --ink-primary: hsl(216, 30%, 93%);
+  --ink-secondary: hsl(216, 16%, 72%);
+  --ink-muted: hsl(216, 12%, 58%);
+  --accent-blue: hsl(217, 92%, 66%);
+  --accent-blue-hover: hsl(217, 92%, 74%);
+  --accent-blue-soft: hsl(220, 45%, 22%);
+  --ok-green: hsl(152, 60%, 56%);
+  --ok-green-soft: hsl(160, 40%, 16%);
+  --warn-amber: hsl(38, 92%, 62%);
+  --warn-amber-soft: hsl(36, 50%, 17%);
+  --err-red: hsl(0, 84%, 68%);
+  --err-red-soft: hsl(0, 45%, 19%);
+  --focus-ring: 0 0 0 3px hsla(217, 92%, 66%, 0.45);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --row-hover: hsl(222, 20%, 17%);
+  --rack-bg: hsl(222, 22%, 10%);
+  --stage-bg: hsl(222, 20%, 18%);
+  --on-accent: hsl(222, 40%, 10%);
+  color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg-canvas: hsl(222, 24%, 9%);
+  --bg-surface: hsl(222, 22%, 13%);
+  --bg-subtle: hsl(222, 20%, 16%);
+  --bg-hover: hsl(222, 18%, 21%);
+  --bg-code: hsl(222, 30%, 7%);
+  --border-subtle: hsl(222, 14%, 24%);
+  --border-strong: hsl(222, 12%, 34%);
+  --ink-primary: hsl(216, 30%, 93%);
+  --ink-secondary: hsl(216, 16%, 72%);
+  --ink-muted: hsl(216, 12%, 58%);
+  --accent-blue: hsl(217, 92%, 66%);
+  --accent-blue-hover: hsl(217, 92%, 74%);
+  --accent-blue-soft: hsl(220, 45%, 22%);
+  --ok-green: hsl(152, 60%, 56%);
+  --ok-green-soft: hsl(160, 40%, 16%);
+  --warn-amber: hsl(38, 92%, 62%);
+  --warn-amber-soft: hsl(36, 50%, 17%);
+  --err-red: hsl(0, 84%, 68%);
+  --err-red-soft: hsl(0, 45%, 19%);
+  --focus-ring: 0 0 0 3px hsla(217, 92%, 66%, 0.45);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --row-hover: hsl(222, 20%, 17%);
+  --rack-bg: hsl(222, 22%, 10%);
+  --stage-bg: hsl(222, 20%, 18%);
+  --on-accent: hsl(222, 40%, 10%);
+  color-scheme: dark;
+}
+:root[data-theme="dark"] .btn-primary, :root[data-theme="dark"] .btn-danger, :root[data-theme="dark"] .lang-btn.active, :root[data-theme="dark"] .sheet-tab.active, :root[data-theme="dark"] .chip-btn.active { color: var(--on-accent); }
+:root[data-theme="dark"] .lang-btn.active, :root[data-theme="dark"] .sheet-tab.active, :root[data-theme="dark"] .chip-btn.active { background: var(--ink-primary); }
+:root[data-theme="dark"] .pill-di { background: hsl(220, 45%, 24%); color: hsl(214, 92%, 80%); }
+:root[data-theme="dark"] .pill-do { background: hsl(160, 40%, 18%); color: hsl(156, 60%, 70%); }
+:root[data-theme="dark"] .pill-ai { background: hsl(36, 50%, 20%); color: hsl(42, 90%, 72%); }
+:root[data-theme="dark"] .pill-ao { background: hsl(200, 45%, 20%); color: hsl(200, 80%, 75%); }
+:root[data-theme="dark"] .toast { background: hsl(222, 22%, 22%); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .btn-primary, :root:not([data-theme="light"]) .btn-danger, :root:not([data-theme="light"]) .lang-btn.active, :root:not([data-theme="light"]) .sheet-tab.active, :root:not([data-theme="light"]) .chip-btn.active { color: var(--on-accent); }
+  :root:not([data-theme="light"]) .lang-btn.active, :root:not([data-theme="light"]) .sheet-tab.active, :root:not([data-theme="light"]) .chip-btn.active { background: var(--ink-primary); }
+  :root:not([data-theme="light"]) .pill-di { background: hsl(220, 45%, 24%); color: hsl(214, 92%, 80%); }
+  :root:not([data-theme="light"]) .pill-do { background: hsl(160, 40%, 18%); color: hsl(156, 60%, 70%); }
+  :root:not([data-theme="light"]) .pill-ai { background: hsl(36, 50%, 20%); color: hsl(42, 90%, 72%); }
+  :root:not([data-theme="light"]) .pill-ao { background: hsl(200, 45%, 20%); color: hsl(200, 80%, 75%); }
+  :root:not([data-theme="light"]) .toast { background: hsl(222, 22%, 22%); }
+}
+/* Engineering drawings stay on white "paper" in both themes. */
+.schematic-svg, .interactive-layout-svg { background: #fff; }
+
+/* ==========================================================================
+   Print: clean pages of the current step (BOM, I/O lists, verification …)
+   ========================================================================== */
+@media print {
+  .topbar, .sidebar, .summary-strip, .toast, .progress-line, .skip-link, .btn, .zoom-group, .filter-chips,
+  .loads-toolbar, .btn-row, .history-group, #updateBanner, .btn-row-delete, .file-row, .dropzone .hint-text { display: none !important; }
+  body, .app-shell, .main-canvas { background: #fff !important; color: #000 !important; }
+  .workspace-body { display: block; }
+  .main-canvas { padding: 0; }
+  .panel { box-shadow: none; border-color: #bbb; break-inside: avoid-page; }
+  .table-wrap { max-height: none !important; overflow: visible !important; }
+  table.data-table { font-size: 10pt; }
+  a[href]::after { content: none; }
+}
+
+/* First-run welcome */
+.welcome-card {
+  display: flex; justify-content: space-between; align-items: center; gap: 18px; flex-wrap: wrap;
+  padding: 18px 22px; border-radius: var(--radius-md); border: 1px solid hsl(221, 60%, 80%);
+  background: linear-gradient(135deg, var(--accent-blue-soft), var(--bg-surface));
+}
+.welcome-card h2 { margin: 0 0 8px; font-size: 17px; }
+.welcome-steps { margin: 0; padding-left: 20px; color: var(--ink-secondary); font-size: 13px; line-height: 1.7; }
+.welcome-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Shortcut list */
+.kbd-table td:first-child { white-space: nowrap; width: 42%; }
+kbd {
+  display: inline-block; min-width: 22px; padding: 1px 6px; border-radius: 4px; text-align: center;
+  border: 1px solid var(--border-strong); border-bottom-width: 2px; background: var(--bg-subtle);
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-primary);
 }

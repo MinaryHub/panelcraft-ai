@@ -11,6 +11,16 @@
 
 ---
 
+## Quick Start
+
+```bash
+pip install -r requirements.txt
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
+# open http://127.0.0.1:8000  — no account needed
+```
+
+Documentation: [User Guide](docs/USER_GUIDE.md) · [Privacy Policy (draft)](docs/PRIVACY.md) · [Security](SECURITY.md) · [Store listing copy](docs/STORE_LISTING.md) · [Changelog](CHANGELOG.md) · [Improvement log](docs/IMPROVEMENT_PROPOSALS.md)
+
 ## Key Capabilities
 
 - **English / Korean UI (`v0.9.0`)**: English by default; switch with the `EN | 한` toggle or `Alt+L`. Server-generated text (rule checks, BOM categories, I/O comments, FAT/SAT checklists, CSV templates) follows the same language (`?lang=` / `X-Lang` / `Accept-Language`). Keyboard-first workflow: `Alt+1–7` steps, Enter/Tab through the load table, Undo after deletes, drag-and-drop imports.
@@ -79,7 +89,7 @@ Vector masters live in `assets/icons/src/` (`icon.svg`, plus `icon-small.svg` �
 
 ## Cross-Platform & Cloud SaaS Deployment
 
-### 1. Local Web Server or Cloud Docker Compose (PostgreSQL 16 + FastAPI)
+### 1. Local Web Server or Docker Compose (PostgreSQL 16 + FastAPI)
 ```bash
 # Local (SQLite)
 pip install -r requirements.txt

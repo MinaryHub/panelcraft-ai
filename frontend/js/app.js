@@ -128,6 +128,7 @@ function syncLangButtons() {
   }
   applyStaticTranslations();
   updateLlmBadge(state.llmConfig);
+  if ($("themeMeta")) $("themeMeta").textContent = t(`theme${currentTheme()[0].toUpperCase()}${currentTheme().slice(1)}`);
   elSyncText.textContent = syncDepth > 0 ? t("syncing") : t("syncDone");
 }
 
@@ -693,6 +694,7 @@ function paintProjects() {
             <td class="row-actions">
               <button type="button" class="btn btn-secondary btn-sm" data-proj-open="${esc(p.id)}" ${current ? "disabled" : ""}>${esc(t("projectsOpen"))}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-proj-dup="${esc(p.id)}">${esc(t("projectsDuplicate"))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-proj-exp="${esc(p.id)}">${esc(t("projectsExport"))}</button>
               <button type="button" class="btn-icon btn-row-delete" data-proj-del="${esc(p.id)}" aria-label="${esc(t("btnDelete"))} ${esc(p.name)}" title="${esc(t("btnDelete"))}">✕</button>
             </td>
           </tr>`;
@@ -726,6 +728,12 @@ elProjectsBody.addEventListener("click", async (e) => {
   const openBtn = e.target.closest("[data-proj-open]");
   const dupBtn = e.target.closest("[data-proj-dup]");
   const delBtn = e.target.closest("[data-proj-del]");
+  const expBtn = e.target.closest("[data-proj-exp]");
+  if (expBtn) {
+    const p = state.projects.find((x) => x.id === expBtn.dataset.projExp);
+    if (p) exportProject(p.id === state.activeProjectId && state.design ? state.design.project : p);
+    return;
+  }
   if (openBtn) {
     closeModal(projectsModal);
     elProjectSelect.value = openBtn.dataset.projOpen;
@@ -761,6 +769,131 @@ elProjectsBody.addEventListener("click", async (e) => {
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Theme (System / Light / Dark), shortcuts help, first-run welcome
+// ---------------------------------------------------------------------------
+
+const THEME_KEY = "panelcraft_theme";
+const THEMES = ["system", "light", "dark"];
+function currentTheme() {
+  const v = safeStorage.get(THEME_KEY);
+  return THEMES.includes(v) ? v : "system";
+}
+function applyTheme(theme) {
+  if (theme === "system") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", theme);
+  const dark = theme === "dark" || (theme === "system" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0f1626" : "#0b1b3f");
+  $("themeMeta").textContent = t(`theme${theme[0].toUpperCase()}${theme.slice(1)}`);
+}
+$("lnkTheme").addEventListener("click", (e) => {
+  e.preventDefault();
+  e.stopPropagation(); // keep the menu open so the user can cycle
+  const next = THEMES[(THEMES.indexOf(currentTheme()) + 1) % THEMES.length];
+  safeStorage.set(THEME_KEY, next);
+  applyTheme(next);
+});
+window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => applyTheme(currentTheme()));
+
+const shortcutsModal = $("shortcutsModal");
+$("lnkShortcuts").addEventListener("click", (e) => {
+  e.preventDefault();
+  openModal(shortcutsModal);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "?" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const el = document.activeElement;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+  if ([...document.querySelectorAll(".modal-backdrop")].some((m) => !m.hidden)) return;
+  e.preventDefault();
+  openModal(shortcutsModal);
+});
+
+const WELCOME_KEY = "panelcraft_welcomed";
+function maybeShowWelcome() {
+  if (safeStorage.get(WELCOME_KEY)) return;
+  $("welcomeCard").hidden = false;
+}
+function dismissWelcome() {
+  safeStorage.set(WELCOME_KEY, "1");
+  $("welcomeCard").hidden = true;
+}
+$("btnWelcomeDismiss").addEventListener("click", dismissWelcome);
+$("btnWelcomeDraft").addEventListener("click", () => {
+  dismissWelcome();
+  openModal($("copilotModal"), "#copilotPrompt");
+});
+
+// ---------------------------------------------------------------------------
+// Project backup: export / import a single project as JSON
+// ---------------------------------------------------------------------------
+
+const EXPORT_FORMAT = "panelcraft-project";
+
+function downloadJson(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportProject(project) {
+  const safe = String(project.id).replace(/[^A-Za-z0-9._-]+/g, "_");
+  downloadJson(`${safe}.panelcraft.json`, {
+    format: EXPORT_FORMAT,
+    format_version: 1,
+    app_version: state.versionInfo?.app_version || "",
+    exported_at: new Date().toISOString(),
+    project,
+  });
+  showToast(t("toastExported", { name: project.name }), "success");
+}
+
+$("btnProjectImport").addEventListener("click", () => $("projectImportFile").click());
+$("projectImportFile").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 20 * 1024 * 1024) throw new Error(t("toastImportInvalid"));
+    const data = JSON.parse(await file.text());
+    const project = data?.format === EXPORT_FORMAT ? data.project : null;
+    if (!project || typeof project !== "object" || !Array.isArray(project.loads) || !project.settings) throw new Error(t("toastImportInvalid"));
+    const copy = structuredClone(project);
+    copy.tenant_id = state.activeTenantId || copy.tenant_id;
+    if (state.projects.some((p) => p.id === copy.id)) copy.id = uniqueProjectId(copy.id);
+    const saved = await api.saveProject(copy);
+    closeModal(projectsModal);
+    await refreshProjectList(saved.project.id, saved);
+    showToast(t("toastImported", { name: saved.project.name }), "success");
+  } catch (err) {
+    showToast(err instanceof SyntaxError ? t("toastImportInvalid") : err.message, "error");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Last-resort error reporting: never fail silently
+// ---------------------------------------------------------------------------
+
+let lastUnexpected = 0;
+function reportUnexpected(err) {
+  console.error(err);
+  const now = Date.now();
+  if (now - lastUnexpected < 4000) return;
+  lastUnexpected = now;
+  showToast(t("toastUnexpected"), "error");
+}
+window.addEventListener("error", (e) => {
+  // Resource load errors (img/script) bubble here without e.error — ignore those.
+  if (e.error) reportUnexpected(e.error);
+});
+window.addEventListener("unhandledrejection", (e) => reportUnexpected(e.reason));
 
 // ---------------------------------------------------------------------------
 // AI Copilot & RFP PDF Modal
@@ -1257,6 +1390,8 @@ if ("serviceWorker" in navigator) {
     else b.removeAttribute("aria-current");
   });
   syncLangButtons();
+  applyTheme(currentTheme());
+  maybeShowWelcome();
   try {
     const [llmCfg, verInfo] = await Promise.all([api.getLlmConfig(), api.getVersionInfo()]);
     state.llmConfig = llmCfg;

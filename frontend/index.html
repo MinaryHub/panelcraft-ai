@@ -11,6 +11,7 @@
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles/app.css" />
+  <script src="/js/theme-boot.js"></script>
 </head>
 <body>
   <div class="progress-line" id="progressLine" aria-hidden="true"></div>
@@ -129,6 +130,14 @@
               <span data-i18n="checkUpdates">Version &amp; Auto-Update…</span>
               <span id="menuVersionMeta" class="menu-meta mono"></span>
             </a>
+            <a id="lnkTheme" href="#" role="menuitem" class="menu-row">
+              <span data-i18n="menuTheme">Theme</span>
+              <span id="themeMeta" class="menu-meta"></span>
+            </a>
+            <a id="lnkShortcuts" href="#" role="menuitem" class="menu-row">
+              <span data-i18n="menuShortcuts">Keyboard shortcuts</span>
+              <span class="menu-meta mono">?</span>
+            </a>
             <div class="menu-sep" role="separator"></div>
             <div class="menu-heading" data-i18n="communityBtn">Community</div>
             <a id="lnkGhBug" href="#" target="_blank" rel="noopener" role="menuitem" data-i18n="ghReportBug">Report Bug (GitHub Issues)</a>
@@ -196,6 +205,22 @@
             <button id="btnBannerDismiss" class="btn-icon" type="button" aria-label="Dismiss">✕</button>
           </span>
         </div>
+
+        <!-- First-run welcome (dismissible, remembered) -->
+        <section id="welcomeCard" class="welcome-card" hidden aria-labelledby="welcomeTitle">
+          <div>
+            <h2 id="welcomeTitle" data-i18n="welcomeTitle">Welcome to PanelCraft AI</h2>
+            <ol class="welcome-steps">
+              <li data-i18n="welcomeStep1">Describe the machine or upload an RFP — AI drafts the loads, safety and I/O.</li>
+              <li data-i18n="welcomeStep2">Edit the load schedule; sizing, BOM, PLC I/O, schematics and layout update instantly.</li>
+              <li data-i18n="welcomeStep3">Verify, save a revision and export the engineering package (EPLAN, DXF, PLC, BOM).</li>
+            </ol>
+          </div>
+          <div class="welcome-actions">
+            <button id="btnWelcomeDraft" class="btn btn-primary" type="button" data-i18n="welcomeDraft">Start with an AI draft</button>
+            <button id="btnWelcomeDismiss" class="btn btn-secondary" type="button" data-i18n="welcomeExplore">Explore the demo project</button>
+          </div>
+        </section>
 
         <!-- Compact Live Telemetry Strip -->
         <section class="summary-strip" id="summaryStrip" aria-label="Key Engineering Telemetry"></section>
@@ -435,6 +460,8 @@
         </div>
       </div>
       <div class="modal-footer">
+        <button id="btnProjectImport" class="btn btn-secondary" type="button" style="margin-right:auto" data-i18n="projectsImport">Import .json</button>
+        <input id="projectImportFile" type="file" accept=".json,application/json" hidden />
         <button id="btnProjectsNew" class="btn btn-primary" type="button"><span aria-hidden="true">✦</span> <span data-i18n="aiDraftBtn">AI Spec · RFP Draft</span></button>
       </div>
     </div>
@@ -485,6 +512,32 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard shortcuts -->
+  <div class="modal-backdrop" id="shortcutsModal" hidden role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+    <div class="modal-panel" style="max-width:520px">
+      <div class="modal-header">
+        <div><h2 id="shortcutsTitle" data-i18n="menuShortcuts">Keyboard shortcuts</h2></div>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <table class="data-table kbd-table">
+          <tbody>
+            <tr><td><kbd>Alt</kbd> + <kbd>1</kbd>–<kbd>7</kbd></td><td data-i18n="scSteps">Go to workflow step 1–7</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>Z</kbd></td><td data-i18n="scUndo">Undo</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd></td><td data-i18n="scRedo">Redo</td></tr>
+            <tr><td><kbd>Alt</kbd> + <kbd>L</kbd></td><td data-i18n="scLang">Switch English / Korean</td></tr>
+            <tr><td><kbd>Enter</kbd></td><td data-i18n="scEnter">Load table: save cell and move down</td></tr>
+            <tr><td><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td data-i18n="scArrows">2D layout: move the selected part 10 mm (Shift: 50 mm)</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>Enter</kbd></td><td data-i18n="scCtrlEnter">AI draft: generate</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>Scroll</kbd></td><td data-i18n="scZoom">Schematic / layout: zoom</td></tr>
+            <tr><td><kbd>?</kbd></td><td data-i18n="scHelp">Show this list</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td data-i18n="scEsc">Close dialog or menu</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </div>

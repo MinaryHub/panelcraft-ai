@@ -7,6 +7,7 @@ const SHELL_ASSETS = [
   "/js/api.js",
   "/js/i18n.js",
   "/js/util.js",
+  "/js/theme-boot.js",
   "/js/components/bomView.js",
   "/js/components/ioPlcView.js",
   "/js/components/layoutView.js",
