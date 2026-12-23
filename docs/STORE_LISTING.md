@@ -33,7 +33,9 @@ BUILT FOR WORKING ENGINEERS
 • English and Korean interface, light and dark themes, keyboard shortcuts
 • Model Context Protocol (MCP) server for AI assistants such as Claude Desktop and Cursor
 
-Your projects stay on your device. No ads, no tracking.
+Your projects stay on your device (desktop) or on your own server. No ads, no tracking.
+
+ANDROID: the mobile app is a companion for teams — it connects to a PanelCraft AI server you run (Docker or the desktop app on your network) and does not work on its own.
 
 **Keywords** (Apple 100): `control panel,electrical design,EPLAN,PLC,BOM,schematic,IEC 60204,UL 508A,panel layout,automation`
 
@@ -72,7 +74,9 @@ PanelCraft AI는 제어반 사양을 일관된 엔지니어링 패키지로 바�
 • 한국어·영어 화면, 라이트·다크 테마, 키보드 단축키
 • Claude Desktop, Cursor 등 AI 도구와 연결되는 MCP(Model Context Protocol) 서버
 
-프로젝트는 사용자 기기에만 저장됩니다. 광고·추적이 없습니다.
+프로젝트는 사용자 기기(데스크톱) 또는 직접 운영하는 서버에만 저장됩니다. 광고·추적이 없습니다.
+
+안드로이드: 모바일 앱은 팀용 보조 앱으로, 직접 운영하는 PanelCraft AI 서버(Docker 또는 네트워크의 데스크톱 앱)에 연결해 사용합니다. 단독으로는 동작하지 않습니다.
 
 **키워드** (Apple 100): `제어반,전기설계,EPLAN,PLC,BOM,회로도,IEC 60204,UL 508A,중판 배치,자동화`
 
@@ -83,6 +87,7 @@ PanelCraft AI는 제어반 사양을 일관된 엔지니어링 패키지로 바�
 ## Before submitting
 
 - Privacy policy URL: publish `docs/PRIVACY.md` (after filling in the bracketed fields) and link it in each store.
-- Data-safety form (Google Play): no data collected or shared by the developer; data stays on device; optional LLM endpoint is user-configured.
+- Data-safety form (Google Play): no data collected or shared by the developer. Project data is sent only to the PanelCraft AI server address the user enters (their own server), over HTTPS; optional LLM endpoint is configured on that server.
+- Google Play review: provide reviewers with a test server URL (Play Console → App access), because the Android app needs a server to show content.
 - Content rating: Utility / productivity, no user-generated public content.
 - Screenshots: desktop `screenshots/store/desktop/{en,ko}/` (2880×1800), Android `screenshots/store/android/{en,ko}/` (1080×1920), feature graphic `screenshots/store/feature_graphic_{en,ko}.png` (1024×500).

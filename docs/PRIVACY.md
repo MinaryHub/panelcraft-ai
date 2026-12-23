@@ -26,6 +26,7 @@ Only in these cases, and only to the destination shown:
 2. **External / local LLM (optional, off by default).** If you configure an Ollama or OpenAI-compatible endpoint, the text you submit for AI drafting (RFP/spec text, interlock requirements) and the related project I/O list are sent to **that endpoint**. Its operator's privacy terms apply. The default "Built-in" engine runs fully offline.
 3. **Links you open** (GitHub Issues, Discussions, Releases) open in your browser.
 4. **Desktop auto-update** downloads installers from GitHub Releases.
+5. **Android app.** The mobile app stores only the server address and UI preferences on the phone. Project data is exchanged over HTTPS with **the PanelCraft AI server whose address you enter** (your own or your organization's server); it is not sent anywhere else.
 
 The app does not sell or share data with third parties and does not use your data to train AI models.
 
@@ -77,6 +78,7 @@ PanelCraft AI는 로컬 우선 엔지니어링 도구입니다. **계정·로그
 2. **외부/로컬 LLM(선택, 기본 꺼짐).** Ollama 또는 OpenAI 호환 엔드포인트를 설정하면, AI 초안 작성을 위해 입력한 텍스트(RFP·사양, 인터록 요구사항)와 관련 I/O 목록이 **해당 엔드포인트**로 전송됩니다. 해당 운영자의 개인정보 정책이 적용됩니다. 기본값인 "내장" 엔진은 완전히 오프라인으로 동작합니다.
 3. **사용자가 여는 링크**(GitHub Issues, Discussions, Releases)는 브라우저에서 열립니다.
 4. **데스크톱 자동 업데이트**는 GitHub Releases에서 설치 파일을 내려받습니다.
+5. **안드로이드 앱.** 모바일 앱은 서버 주소와 화면 설정만 휴대폰에 저장합니다. 프로젝트 데이터는 **사용자가 입력한 PanelCraft AI 서버**(본인 또는 소속 조직의 서버)와 HTTPS로만 주고받으며 다른 곳으로 전송되지 않습니다.
 
 데이터를 제3자에게 판매·제공하지 않으며 AI 모델 학습에 사용하지 않습니다.
 

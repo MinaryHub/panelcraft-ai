@@ -2,6 +2,26 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.10.0] - 2026-12-23
+### Security
+- **Local server hardened for a no-login app**: Host-header allowlist (DNS-rebinding defence), cross-site request blocking for every data-changing request including `/mcp`, same-origin CORS, request-body limit, Content-Security-Policy (`script-src 'self'`) and security headers, `X-Request-ID` on every response and JSON 500 errors carrying it. Configure with `PANELCRAFT_ALLOWED_HOSTS` / `PANELCRAFT_ALLOWED_ORIGINS` (see SECURITY.md).
+- **Safe file handling**: 15 MB upload limit with type/signature checks; spreadsheet (no DTD/entities, row/column caps), CSV and PDF (page/size caps, linear scan) parsing bounded; safe ZIP entry names; project id and size validation.
+- **Secrets**: the LLM API key is masked in the API and the UI (new "remove saved key" option), kept only for the same endpoint origin and never forwarded on redirects.
+- **Desktop app**: sandboxed renderer, navigation locked to the app, permission requests denied, single instance, data and logs in the user profile, splash screen while the engine starts, crash dialog with restart.
+### Fixed
+- **Desktop app lost all projects on restart**: the bundled engine stored its database inside PyInstaller's temporary extraction folder. Data now lives in the user profile (`<userData>/data/panelcraft.db`) and survives restarts and updates; logs are in `<userData>/logs` (`~/Library/Logs/PanelCraft AI` on macOS).
+### Added
+- **Android app can connect to your server**: on first launch it asks for the PanelCraft AI server address (*Tools → Server connection*), verified via `/api/health`; requires HTTPS and `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` on the server.
+- Dark theme (System / Light / Dark under *Tools → Theme*), keyboard-shortcut list (`?`), first-run guide, project backup (*Projects → Export / Import .json*), print-friendly pages, global error notice.
+- Docs: User Guide, Privacy Policy (draft), Store listing copy (EN/KO), SECURITY.md.
+- Frontend unit tests (`node --test tests/frontend/*.test.mjs`).
+### Changed
+- `.env.example`: the LLM default is the offline built-in engine.
+- **Desktop**: application menu (EN/KO) with Help → Report an Issue / Open Logs / Check for Updates / About; window size remembered; fixed local port 47821 (falls back to a free port); engine shipped as a one-folder bundle (starts in ~0.6 s, 114 → 69 MB); installer names without spaces so auto-update matches release files; **macOS builds are Apple Silicon (arm64) only**; signing/notarization via `MAC_CSC_*`, `WIN_CSC_*`, `APPLE_API_*` secrets.
+- **Docker**: non-root container, health checks with ordered start-up, read-only API container, log rotation, nginx forwards the original `Host` (port included); requires Docker Compose 2.24+. Volume names and database credentials are unchanged.
+- **CI/CD**: tests on every branch and PR (Python 3.12/3.13, ResourceWarning-clean), frontend unit tests, Playwright end-to-end smoke test (`scripts/e2e_smoke.js`), Docker stack test; releases verify tag = VERSION, smoke-test the bundled engine, sign Android builds when `ANDROID_KEYSTORE_*` secrets exist and publish `SHA256SUMS.txt`. Dependabot for pip, npm and actions.
+- Android: cleartext traffic and mixed content disabled.
+
 ## [0.9.4] - 2026-12-01
 ### Changed
 - **Name restored to PanelCraft AI** (v0.9.0–0.9.3 used the interim name "Circuitect"): app and window titles, installers (`ai.panelcraft.desktop`, `ai.panelcraft.app`), MCP server (`panelcraft-ai-mcp`, `panelcraft://` resources), export file names, drawing title blocks, Docker container names and GitHub links (`MinaryHub/panelcraft-ai`). Settings from the interim versions keep working: `CIRCUITECT_*` environment variables, a `circuitect.db` file, `circuitect://` MCP URIs and saved browser preferences.

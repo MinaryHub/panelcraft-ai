@@ -28,13 +28,17 @@ PanelCraft AI keeps one source of truth for a control panel (the load schedule a
 - **Theme** (*Tools → Theme*): System / Light / Dark.
 - **Shortcuts**: press `?`.
 
-## 4. Data & backup
+## 4. Android app
+
+The Android app is a companion to a PanelCraft AI server you run. On first launch enter the server address (`https://…`); change it later under *Tools → Server connection*. The server needs `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` and its name in `PANELCRAFT_ALLOWED_HOSTS` (see [mobile/README.md](../mobile/README.md)). File exports are best done from the desktop or browser version.
+
+## 5. Data & backup
 
 - Desktop/local: everything is stored in a local database file (`panelcraft.db`; the desktop app keeps it in your user profile). Back up that file, or export projects as `.json`.
 - Server/Docker: data lives in the `panelcraft_data` / `panelcraft_pgdata` volumes.
 - See [PRIVACY.md](PRIVACY.md) for what can leave the device (update check, optional LLM).
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
@@ -51,5 +55,6 @@ PanelCraft AI keeps one source of truth for a control panel (the load schedule a
 - **시작:** `✦ AI 사양 · RFP 초안`으로 사양을 입력하거나 RFP를 올립니다(Ctrl+Enter로 생성). `☰` 프로젝트 관리에서 검색·열기·복제·삭제·**.json 내보내기/가져오기**를 합니다.
 - **7단계(`Alt+1`~`Alt+7`):** 사양·임포트 → 용량·BOM → PLC·I/O·인터록 → 회로도·단자대 → 2D 배치 → 검증 → 버전관리. 부하 표에서 고친 값은 모든 산출물에 즉시 반영됩니다.
 - **편의 기능:** 실행 취소/다시 실행(`Ctrl+Z`/`Ctrl+Shift+Z`), BOM 검색·정렬, 검증 항목 클릭 시 해당 위치로 이동, 배치 부품 키보드 이동(방향키 10mm, Shift 50mm), 언어 전환(`Alt+L`), 테마(도구 → 테마), 단축키 목록(`?`), 현재 화면 인쇄(`Ctrl+P`).
+- **안드로이드:** 직접 운영하는 PanelCraft AI 서버에 연결해 사용합니다. 처음 실행할 때 서버 주소(https://…)를 입력하고, 나중에 도구 → 서버 연결에서 바꿀 수 있습니다.
 - **데이터:** 로컬 DB 파일(`panelcraft.db`)에 저장됩니다. 파일을 백업하거나 프로젝트를 .json으로 내보내세요. 외부 전송 범위는 [PRIVACY.md](PRIVACY.md)를 참고하세요.
 - **문제 해결:** 빨간 칸은 허용 범위를 벗어난 값입니다. 오류가 계속되면 도구 → 버그 제보로 앱 버전과 오류의 요청 ID를 알려 주세요.

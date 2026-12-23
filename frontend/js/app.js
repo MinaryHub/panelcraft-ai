@@ -1,6 +1,6 @@
 /** PanelCraft AI — Main Workspace Controller (EN default / KO toggle, Auto-Updater, GitHub Community, PWA) */
 
-import { api } from "./api.js";
+import { api, getApiBase, isNativeShell, normalizeServerUrl, setApiBase } from "./api.js";
 import { applyStaticTranslations, getLang, setLang, t } from "./i18n.js";
 import { captureViewState, confirmDialog, esc, restoreViewState, withBusy } from "./util.js";
 import { renderBomView } from "./components/bomView.js";
@@ -610,6 +610,7 @@ function openModal(el, focusSel = null) {
 
 function closeModal(el) {
   if (el.hidden) return;
+  if (el.dataset.required === "1") return; // e.g. the first-run server connection
   el.hidden = true;
   if (lastFocusBeforeModal && document.contains(lastFocusBeforeModal)) lastFocusBeforeModal.focus();
 }
@@ -823,6 +824,74 @@ $("btnWelcomeDismiss").addEventListener("click", dismissWelcome);
 $("btnWelcomeDraft").addEventListener("click", () => {
   dismissWelcome();
   openModal($("copilotModal"), "#copilotPrompt");
+});
+
+// ---------------------------------------------------------------------------
+// Server connection (Android/iOS shell only — the web & desktop UIs are same-origin)
+// ---------------------------------------------------------------------------
+
+const serverModal = $("serverModal");
+const elServerUrl = $("serverUrl");
+const elServerResult = $("serverResult");
+
+function updateServerMeta() {
+  const base = getApiBase();
+  $("serverMeta").textContent = base ? new URL(base).host : "—";
+}
+
+async function probeServer(base) {
+  const res = await fetch(`${base}/api/health`, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error(String(res.status));
+  const body = await res.json();
+  if (body?.service !== "panelcraft-ai") throw new Error("not panelcraft");
+  return body;
+}
+
+function openServerModal({ required = false } = {}) {
+  elServerUrl.value = getApiBase();
+  elServerResult.hidden = true;
+  $("btnServerClose").hidden = required; // first run: must connect before using the app
+  serverModal.dataset.required = required ? "1" : "";
+  openModal(serverModal, "#serverUrl");
+}
+
+async function testServer() {
+  let base;
+  try {
+    base = normalizeServerUrl(elServerUrl.value);
+    if (!base) throw new Error();
+  } catch {
+    elServerResult.hidden = false;
+    elServerResult.textContent = t("serverInvalid");
+    return null;
+  }
+  elServerResult.hidden = false;
+  elServerResult.textContent = "…";
+  try {
+    const h = await probeServer(base);
+    elServerResult.innerHTML = `<strong style="color:var(--ok-green)">${esc(t("serverOk", { version: h.version || "?" }))}</strong>`;
+    return base;
+  } catch {
+    elServerResult.innerHTML = `<strong style="color:var(--err-red)">${esc(t("serverBad"))}</strong>`;
+    return null;
+  }
+}
+
+$("btnServerTest").addEventListener("click", (e) => withBusy(e.currentTarget, testServer));
+async function saveServer() {
+  const base = await testServer();
+  if (!base) return;
+  setApiBase(base);
+  location.reload();
+}
+$("btnServerSave").addEventListener("click", (e) => withBusy(e.currentTarget, saveServer));
+$("serverForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  saveServer();
+});
+$("lnkServer").addEventListener("click", (e) => {
+  e.preventDefault();
+  openServerModal();
 });
 
 // ---------------------------------------------------------------------------
@@ -1396,6 +1465,14 @@ if ("serviceWorker" in navigator) {
   });
   syncLangButtons();
   applyTheme(currentTheme());
+  if (isNativeShell()) {
+    $("lnkServer").hidden = false;
+    updateServerMeta();
+    if (!getApiBase()) {
+      openServerModal({ required: true });
+      return; // nothing to load until a server is configured
+    }
+  }
   maybeShowWelcome();
   try {
     const [llmCfg, verInfo] = await Promise.all([api.getLlmConfig(), api.getVersionInfo()]);

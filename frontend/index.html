@@ -130,6 +130,10 @@
               <span data-i18n="checkUpdates">Version &amp; Auto-Update…</span>
               <span id="menuVersionMeta" class="menu-meta mono"></span>
             </a>
+            <a id="lnkServer" href="#" role="menuitem" class="menu-row" hidden>
+              <span data-i18n="menuServer">Server connection</span>
+              <span id="serverMeta" class="menu-meta mono"></span>
+            </a>
             <a id="lnkTheme" href="#" role="menuitem" class="menu-row">
               <span data-i18n="menuTheme">Theme</span>
               <span id="themeMeta" class="menu-meta"></span>
@@ -517,6 +521,30 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Server connection (Android app: the UI is bundled, the engine runs on a PanelCraft AI server) -->
+  <div class="modal-backdrop" id="serverModal" hidden role="dialog" aria-modal="true" aria-labelledby="serverTitle">
+    <div class="modal-panel" style="max-width:560px">
+      <div class="modal-header">
+        <div>
+          <h2 id="serverTitle" data-i18n="serverTitle">Connect to your PanelCraft AI server</h2>
+          <p class="modal-sub" data-i18n="serverSub">The mobile app uses the engine of a PanelCraft AI server you run (desktop app on your network or Docker). Enter its address.</p>
+        </div>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close" id="btnServerClose">✕</button>
+      </div>
+      <form class="modal-body" id="serverForm">
+        <label class="field-label" for="serverUrl" data-i18n="serverUrlLabel">Server address</label>
+        <input id="serverUrl" class="input mono" type="url" inputmode="url" autocomplete="url" placeholder="https://panelcraft.example.com" required />
+        <p class="field-hint" data-i18n="serverHint">On the server, add this app's origin: PANELCRAFT_ALLOWED_ORIGINS=https://localhost and the server name to PANELCRAFT_ALLOWED_HOSTS.</p>
+        <div id="serverResult" class="copilot-preview" hidden></div>
+        <button type="submit" hidden></button>
+      </form>
+      <div class="modal-footer">
+        <button id="btnServerTest" class="btn btn-secondary" type="button" data-i18n="btnTestLlm">Test Connection</button>
+        <button id="btnServerSave" class="btn btn-primary" type="button" data-i18n="serverSave">Connect</button>
       </div>
     </div>
   </div>

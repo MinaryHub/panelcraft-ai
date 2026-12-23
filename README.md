@@ -87,35 +87,37 @@ Vector masters live in `assets/icons/src/` (`icon.svg`, plus `icon-small.svg` �
 
 ---
 
-## Cross-Platform & Cloud SaaS Deployment
+## Cross-Platform Deployment
 
-### 1. Local Web Server or Docker Compose (PostgreSQL 16 + FastAPI)
+### 1. Local web server or self-hosted Docker stack (PostgreSQL 16 + FastAPI + nginx)
 ```bash
-# Local (SQLite)
+# Local (SQLite) — keep it on localhost: the app has no login
 pip install -r requirements.txt
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
-# Cloud SaaS (PostgreSQL 16 + FastAPI)
-docker compose up -d
+# Self-hosted stack (Docker Compose 2.24+): published on http://localhost only
+docker compose up -d --build --wait
 ```
+To serve a team, put it behind an authenticating reverse proxy with HTTPS and add the public host name to `PANELCRAFT_ALLOWED_HOSTS` — see [SECURITY.md](SECURITY.md).
 
-### 2. Desktop Installers — Windows (`.exe`/`.msi`), macOS (`.dmg`), Linux (`.AppImage`/`.deb`)
+### 2. Desktop installers — Windows (`.exe` installer + portable), macOS (`.dmg`/`.zip`, Apple Silicon), Linux (`.AppImage`/`.deb`)
 ```bash
-# Bundle embedded Python backend binary
+# Bundle the embedded Python engine (one-folder bundle)
 pip install pyinstaller
 pyinstaller --clean --distpath dist/backend packaging/panelcraft-backend.spec
 
-# Build platform installer with Electron + Auto-Updater
+# Build the Electron app (auto-update via GitHub Releases)
 cd desktop
 npm install
-npm run dist:win    # Windows NSIS (.exe) & MSI
-npm run dist:mac    # macOS (.dmg arm64 + x64)
-npm run dist:linux  # Linux (.AppImage + .deb)
+npm run dist:win
+npm run dist:mac
+npm run dist:linux
 ```
+Projects are stored in the user profile (`<userData>/data/panelcraft.db`), logs in `<userData>/logs` (*Help → Open Logs*).
 
-### 3. Android Installer (`.apk` / `.aab`) & PWA
-- **PWA**: Open PanelCraft AI in Chrome on Android and tap **Install App** (`manifest.json` + `sw.js`).
-- **Native Android APK/AAB (Capacitor)**:
+### 3. Android (`.apk` / `.aab`) & PWA
+- **PWA**: open PanelCraft AI in Chrome on Android and tap **Install App**.
+- **Native Android (Capacitor)** — a companion app that connects to your PanelCraft AI server over HTTPS (set `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` on the server; details in [mobile/README.md](mobile/README.md)):
 ```bash
 cd mobile
 npm install
@@ -123,12 +125,12 @@ npm run cap:add:android
 npm run android:apk   # or npm run android:aab
 ```
 
-### 4. Automated GitHub Releases & Version Bumping
+### 4. Automated GitHub Releases & version bumping
 ```bash
-python3 scripts/bump_version.py 0.4.0
-git tag v0.4.0 && git push origin v0.4.0
+python3 scripts/bump_version.py 0.10.0
+git tag v0.10.0 && git push origin v0.10.0
 ```
-Pushing a `v*.*.*` tag automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and attach Windows, macOS, Linux, and Android installers to GitHub Releases.
+Pushing a `v*.*.*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it checks that the tag matches `VERSION`, builds Windows, macOS, Linux and Android packages (signed when the signing secrets are configured) and attaches them with `SHA256SUMS.txt`.
 
 ---
 
@@ -138,5 +140,11 @@ Pushing a `v*.*.*` tag automatically triggers [`.github/workflows/release.yml`](
 
 ## Running Tests
 ```bash
-python3 -m unittest discover -s tests -v
+pip install -r requirements.txt httpx
+python3 -X dev -W error::ResourceWarning -m unittest discover -s tests   # backend (incl. security)
+node --test tests/frontend/*.test.mjs                                    # frontend units
+
+# end-to-end smoke (Playwright + Chromium)
+PANELCRAFT_DB_PATH=/tmp/e2e.db uvicorn backend.main:app --port 8877 &
+node scripts/e2e_smoke.js http://127.0.0.1:8877
 ```

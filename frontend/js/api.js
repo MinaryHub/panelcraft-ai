@@ -2,6 +2,49 @@
 
 import { getLang } from "./i18n.js";
 
+// ---------------------------------------------------------------------------
+// Server address. The web UI and the desktop app are served by the backend itself
+// (same origin → empty base). The Android app bundles only the UI, so it talks to a
+// PanelCraft AI server whose URL the user enters once (Tools → Server connection).
+// ---------------------------------------------------------------------------
+
+const API_BASE_KEY = "panelcraft_api_base";
+
+/** True inside the Capacitor Android/iOS shell (UI files bundled in the app). */
+export function isNativeShell() {
+  return Boolean(globalThis.Capacitor?.isNativePlatform?.());
+}
+
+export function normalizeServerUrl(raw) {
+  const v = String(raw || "").trim().replace(/\/+$/, "");
+  if (!v) return "";
+  const url = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`);
+  if (!/^https?:$/.test(url.protocol)) throw new Error("http(s) only");
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
+
+export function getApiBase() {
+  try {
+    return localStorage.getItem(API_BASE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setApiBase(url) {
+  try {
+    if (url) localStorage.setItem(API_BASE_KEY, url);
+    else localStorage.removeItem(API_BASE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/** Prefix an absolute API path ("/api/...", "/mcp") with the configured server, if any. */
+export function apiUrl(path) {
+  return getApiBase() + path;
+}
+
 export class ApiError extends Error {
   constructor(message, status = 0) {
     super(message);
@@ -34,7 +77,7 @@ async function request(url, options = {}) {
 
   let res;
   try {
-    res = await fetch(url, { ...options, headers });
+    res = await fetch(apiUrl(url), { ...options, headers });
   } catch {
     throw new ApiError(
       getLang() === "ko"
@@ -100,9 +143,11 @@ export const api = {
   deleteCustomMacro: (macroId) =>
     request(`/api/macros/custom/${encodeURIComponent(macroId)}`, { method: "DELETE" }),
   exportEmaUrl: (projectId, macroFile = null) =>
-    `/api/projects/${encodeURIComponent(projectId)}/export/eplan_ema?${new URLSearchParams(
-      macroFile ? { macro_file: macroFile, lang: getLang() } : { lang: getLang() }
-    )}`,
+    apiUrl(
+      `/api/projects/${encodeURIComponent(projectId)}/export/eplan_ema?${new URLSearchParams(
+        macroFile ? { macro_file: macroFile, lang: getLang() } : { lang: getLang() }
+      )}`
+    ),
   applyMacro: (projectId, macroId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/macros/${encodeURIComponent(macroId)}`, {
       method: "POST",
@@ -150,7 +195,7 @@ export const api = {
         : `/api/catalog/custom/${encodeURIComponent(itemId)}`,
       { method: "DELETE" }
     ),
-  templateUrl: (kind) => `/api/templates/${encodeURIComponent(kind)}?lang=${getLang()}`,
+  templateUrl: (kind) => apiUrl(`/api/templates/${encodeURIComponent(kind)}?lang=${getLang()}`),
 
   // External / Local LLM Gateway & Copilot
   getLlmConfig: () => request("/api/llm/config"),
@@ -208,6 +253,7 @@ export const api = {
     const qs = new URLSearchParams(
       Object.entries({ ...params, lang: getLang() }).filter(([, v]) => v !== null && v !== undefined && v !== false)
     ).toString();
-    return `${base}?${qs}`;
+    return apiUrl(`${base}?${qs}`);
   },
+  health: () => request("/api/health"),
 };
