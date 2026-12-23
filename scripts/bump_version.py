@@ -30,6 +30,16 @@ def main() -> None:
             data["version"] = new_ver
             pkg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    # Keep committed lockfiles' root version in step (npm ci compares them with package.json).
+    for lock_rel in ("desktop/package-lock.json", "mobile/package-lock.json"):
+        lock_path = ROOT / lock_rel
+        if lock_path.exists():
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            lock["version"] = new_ver
+            if "" in lock.get("packages", {}):
+                lock["packages"][""]["version"] = new_ver
+            lock_path.write_text(json.dumps(lock, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     sw_path = ROOT / "frontend/sw.js"
     if sw_path.exists():
         text = sw_path.read_text(encoding="utf-8")

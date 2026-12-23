@@ -1,7 +1,7 @@
 {
   "name": "panelcraft-ai-desktop",
   "productName": "PanelCraft AI",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "description": "Industrial electrical & control panel SSOT design automation desktop application",
   "main": "main.js",

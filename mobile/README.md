@@ -23,9 +23,18 @@ asks for the server address (*Tools → Server connection* to change it later) a
 Only for a lab build against a trusted LAN server over plain HTTP, temporarily set
 `server.cleartext` to `true` — never ship such a build.
 
-**Known limitation:** file exports open the export URL; inside the Android WebView a native
-download handler (e.g. a Capacitor filesystem/share plugin) is needed for files to be saved.
-Until then, use exports from the desktop or browser version.
+**File exports.** The Android WebView cannot save downloads by itself, so the app routes every
+export, template and backup through `frontend/js/files.js`:
+
+1. the file is fetched from the server (original file name from `Content-Disposition`, UTF-8 safe);
+2. it is written with `@capacitor/filesystem` to **Documents/PanelCraft AI/** and a toast offers
+   **Share** (Files, Drive, mail, other apps) via `@capacitor/share`;
+3. where shared Documents is not writable (Android 9 and older without storage permission,
+   Android 10 scoped storage), the file goes to the app cache and the share sheet opens
+   immediately so the user picks the destination.
+
+No extra Android permissions are required. Both plugins are listed in `package.json`;
+`npx cap sync android` registers them.
 
 ## Backups
 

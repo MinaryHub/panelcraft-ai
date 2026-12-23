@@ -2,6 +2,10 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.10.1] - 2026-12-23
+### Added
+- **Android app: file exports work.** Every export (ZIP package, EPLAN AML/.ema, PLCopen, ST, DXF, SVG, CSV lists, FAT/SAT, dossier), template and project backup is fetched, saved to *Documents/PanelCraft AI* with `@capacitor/filesystem` and can be shared via `@capacitor/share` (Files, Drive, mail…); falls back to the app cache + share sheet where shared storage isn't writable. Original file names (incl. Korean) are kept. Browser and desktop downloads are unchanged.
+
 ## [0.10.0] - 2026-12-23
 ### Security
 - **Local server hardened for a no-login app**: Host-header allowlist (DNS-rebinding defence), cross-site request blocking for every data-changing request including `/mcp`, same-origin CORS, request-body limit, Content-Security-Policy (`script-src 'self'`) and security headers, `X-Request-ID` on every response and JSON 500 errors carrying it. Configure with `PANELCRAFT_ALLOWED_HOSTS` / `PANELCRAFT_ALLOWED_ORIGINS` (see SECURITY.md).

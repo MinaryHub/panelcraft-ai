@@ -30,7 +30,7 @@ PanelCraft AI keeps one source of truth for a control panel (the load schedule a
 
 ## 4. Android app
 
-The Android app is a companion to a PanelCraft AI server you run. On first launch enter the server address (`https://…`); change it later under *Tools → Server connection*. The server needs `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` and its name in `PANELCRAFT_ALLOWED_HOSTS` (see [mobile/README.md](../mobile/README.md)). File exports are best done from the desktop or browser version.
+The Android app is a companion to a PanelCraft AI server you run. On first launch enter the server address (`https://…`); change it later under *Tools → Server connection*. The server needs `PANELCRAFT_ALLOWED_ORIGINS=https://localhost` and its name in `PANELCRAFT_ALLOWED_HOSTS` (see [mobile/README.md](../mobile/README.md)). Exports, templates and project backups are saved to *Documents/PanelCraft AI* on the phone; tap **Share** in the message to send them to Files, Drive, mail or another app (on older phones the share sheet opens directly).
 
 ## 5. Data & backup
 

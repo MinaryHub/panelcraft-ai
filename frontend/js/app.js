@@ -3,6 +3,7 @@
 import { api, getApiBase, isNativeShell, normalizeServerUrl, setApiBase } from "./api.js";
 import { applyStaticTranslations, getLang, setLang, t } from "./i18n.js";
 import { captureViewState, confirmDialog, esc, restoreViewState, withBusy } from "./util.js";
+import { downloadUrl, installFileHandling, saveBlob } from "./files.js";
 import { renderBomView } from "./components/bomView.js";
 import { renderIoPlcView } from "./components/ioPlcView.js";
 import { renderLayoutView } from "./components/layoutView.js";
@@ -585,10 +586,13 @@ menuExport.querySelectorAll("[data-export]").forEach((link) => {
     e.preventDefault();
     closeAllMenus();
     if (!state.activeProjectId) return;
-    const url = api.exportUrl(state.activeProjectId, link.dataset.export);
-    if (link.dataset.export === "dossier_html") window.open(url, "_blank", "noopener");
-    else window.location.href = url;
-    showToast(t("toastDownloadStarted"), "success");
+    const fmt = link.dataset.export;
+    const url = api.exportUrl(state.activeProjectId, fmt);
+    downloadUrl(url, { fallbackName: `${state.activeProjectId}_${fmt}`, newTab: fmt === "dossier_html" }).catch((err) =>
+      showToast(err.message, "error")
+    );
+    // In the app shell downloadUrl() reports progress and the saved location itself.
+    if (!isNativeShell()) showToast(t("toastDownloadStarted"), "success");
   });
 });
 
@@ -902,14 +906,7 @@ const EXPORT_FORMAT = "panelcraft-project";
 
 function downloadJson(filename, data) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveBlob(blob, filename).catch((err) => showToast(err.message, "error"));
 }
 
 function exportProject(project) {
@@ -1465,6 +1462,7 @@ if ("serviceWorker" in navigator) {
   });
   syncLangButtons();
   applyTheme(currentTheme());
+  installFileHandling({ showToast });
   if (isNativeShell()) {
     $("lnkServer").hidden = false;
     updateServerMeta();

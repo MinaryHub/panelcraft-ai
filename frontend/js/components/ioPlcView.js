@@ -3,6 +3,7 @@
 import { api } from "../api.js";
 import { getLang, t } from "../i18n.js";
 import { esc, virtualTable, won } from "../util.js";
+import { saveBlob } from "../files.js";
 
 /**
  * Interlock requirement text and the last generated result, per project, so they
@@ -212,12 +213,7 @@ export function renderIoPlcView(container, design, showToast) {
     outDiv.querySelector("#ilCodePre").textContent = res.st_code;
     outDiv.querySelector("#btnDownloadIlSt").addEventListener("click", () => {
       const blob = new Blob([res.st_code], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${project.id}_FB_InterlockAndAlarm.st`;
-      a.click();
-      URL.revokeObjectURL(url);
+      saveBlob(blob, `${project.id}_FB_InterlockAndAlarm.st`).catch((err) => showToast(err.message, "error"));
     });
   };
   if (ilState.res) showResult(ilState.res);
