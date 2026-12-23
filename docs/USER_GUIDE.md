@@ -40,7 +40,7 @@ PanelCraft AI keeps one source of truth for a control panel (the load schedule a
 | --- | --- |
 | "Network error — check that the backend is running" | Start the server (`uvicorn backend.main:app`) or restart the desktop app. |
 | A cell turns red | The value is out of range (e.g. quantity 1–1000); the message says the limit. |
-| `403 Cross-origin request blocked` from scripts/tools | The local server only accepts same-origin browser requests; call it without an `Origin` header or add the origin to `PANELCRAFT_ALLOWED_ORIGINS`. |
+| `403 Cross-site request blocked` from another web page or tool | The local server only accepts same-origin browser requests; call it without an `Origin` header or add the origin to `PANELCRAFT_ALLOWED_ORIGINS`. |
 | Reach the server under another host name | Add it to `PANELCRAFT_ALLOWED_HOSTS`. |
 | Report a bug | *Tools → Report Bug* (GitHub Issues). Include the app version (top-left) and the request ID from the error if shown. |
 
