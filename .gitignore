@@ -5,12 +5,17 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.coverage
+htmlcov/
 
 # Local SQLite database & environment secrets
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 .env
+.env.*
+!.env.example
 
 # Node / Electron / Capacitor builds
 node_modules/
@@ -20,8 +25,27 @@ desktop/dist/
 mobile/android/
 mobile/ios/
 mobile/www/
+# ...but keep the committed macOS signing entitlements (icons are staged by the release workflow)
+!desktop/build/
+desktop/build/*
+!desktop/build/entitlements.mac.plist
+!desktop/build/entitlements.mac.inherit.plist
+
+# Test artifacts
+e2e-artifacts/
+playwright-report/
+test-results/
+
+# Code-signing material must never be committed
+*.p12
+*.pfx
+*.keystore
+*.jks
+*.mobileprovision
 
 # OS / IDE
 .DS_Store
 Thumbs.db
 *.swp
+.idea/
+.vscode/

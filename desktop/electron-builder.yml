@@ -1,17 +1,37 @@
+# electron-builder configuration — https://www.electron.build/configuration
+#
+# Code signing is driven entirely by environment variables, so unsigned local builds keep
+# working (electron-builder skips signing when no certificate is configured):
+#   Windows (Authenticode):  CSC_LINK (path/URL/base64 of .pfx) + CSC_KEY_PASSWORD
+#                            (or WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD when also building macOS)
+#   macOS (Developer ID):    CSC_LINK (.p12) + CSC_KEY_PASSWORD
+#   macOS notarization:      APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER   (App Store Connect API key)
+#                            or APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
+#                            electron-builder notarizes automatically when these are set.
+# Artifact names contain no spaces so the URLs written into latest*.yml match the
+# GitHub release asset names exactly (GitHub rewrites spaces), keeping auto-update working.
+
 appId: ai.panelcraft.desktop
 productName: PanelCraft AI
 copyright: Copyright © 2026 PanelCraft AI Contributors
+artifactName: PanelCraft-AI-${version}-${os}-${arch}.${ext}
 
 directories:
   output: ../dist/desktop
   buildResources: build
 
+asar: true
+compression: normal
 files:
   - main.js
   - preload.js
-  - build/**/*
+  - splash.html
+  - package.json
+  - build/icon.png
+  - "!**/*.map"
 
 extraResources:
+  # PyInstaller one-folder bundle: dist/backend/panelcraft-backend/{panelcraft-backend[.exe], _internal/}
   - from: ../dist/backend
     to: backend
     filter:
@@ -21,6 +41,7 @@ publish:
   - provider: github
     owner: MinaryHub
     repo: panelcraft-ai
+    releaseType: release
 
 win:
   icon: build/icon.ico
@@ -29,24 +50,57 @@ win:
       arch: [x64]
     - target: portable
       arch: [x64]
+  # After the first signed release, pin the certificate subject (electron-builder >= 25) so electron-updater refuses
+  # updates signed by anyone else (leave unset while releases are unsigned):
+  # signtoolOptions:
+  #   publisherName: ["PanelCraft AI Contributors"]
+  #   signingHashAlgorithms: [sha256]
+  #   rfc3161TimeStampServer: http://timestamp.digicert.com
 
 nsis:
+  artifactName: PanelCraft-AI-Setup-${version}.${ext}
   oneClick: false
+  perMachine: false
+  allowElevation: true
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  shortcutName: PanelCraft AI
+  # Project data lives in %APPDATA%\PanelCraft AI and is never removed by the uninstaller.
+  deleteAppDataOnUninstall: false
+
+portable:
+  artifactName: PanelCraft-AI-Portable-${version}.${ext}
 
 mac:
   icon: build/icon.png
   category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  # Entitlements are picked up from build/entitlements.mac.plist (app) and
+  # build/entitlements.mac.inherit.plist (helpers + the bundled Python engine), the
+  # electron-builder default locations; both are committed (see .gitignore).
+  # Apple Silicon only: the bundled Python engine is native to the machine that runs
+  # PyInstaller (the arm64 macos-latest runner), so an x64 build would ship an engine Intel
+  # Macs cannot run. To support Intel Macs, build a second backend on an Intel runner and
+  # package it with `--x64` (then merge the two latest-mac.yml files).
   target:
     - target: dmg
-      arch: [arm64, x64]
+      arch: [arm64]
+    # electron-updater installs macOS updates from the .zip; keep it next to the .dmg.
+    - target: zip
+      arch: [arm64]
 
 linux:
   icon: build/icon.png
   maintainer: PanelCraft AI Contributors <dev@panelcraft.ai>
-  category: Development;Engineering
+  vendor: PanelCraft AI Contributors
+  synopsis: Electrical & control panel design automation
+  category: Development
+  # electron-builder 25 writes these keys straight into the .desktop entry.
+  desktop:
+    Categories: Development;Engineering;
+    Keywords: electrical;control panel;schematic;PLC;BOM;EPLAN;
   target:
     - target: AppImage
       arch: [x64]

@@ -1,0 +1,35 @@
+# Weekly dependency update PRs (grouped to keep the noise down).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /desktop
+    schedule:
+      interval: weekly
+    groups:
+      electron:
+        patterns: ["electron", "electron-*"]
+  - package-ecosystem: npm
+    directory: /mobile
+    schedule:
+      interval: weekly
+    groups:
+      capacitor:
+        patterns: ["@capacitor/*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

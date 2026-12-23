@@ -1,0 +1,41 @@
+# Build context for the Dockerfile: only requirements.txt, VERSION, CHANGELOG.md,
+# backend/, frontend/ and deploy/ are needed. Everything else stays out of the image
+# and out of the context upload.
+**/.git
+**/.github
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.venv
+**/venv
+**/node_modules
+
+# Local data and secrets — never bake them into an image
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/.env
+**/.env.*
+**/*.p12
+**/*.pfx
+**/*.keystore
+**/*.jks
+
+# Not used by the server image
+assets
+desktop
+mobile
+packaging
+scripts
+screenshots
+tests
+docs
+dist
+build
+e2e-artifacts
+docker-compose*.yml
+Dockerfile
+.dockerignore
+*.md
+!CHANGELOG.md

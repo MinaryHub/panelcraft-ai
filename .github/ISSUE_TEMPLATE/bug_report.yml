@@ -1,41 +1,86 @@
-name: Bug Report
-description: Report a calculation, schematic, EPLAN AML, layout, or UI bug in PanelCraft AI
+name: Bug report
+description: Something in PanelCraft AI is wrong (calculation, drawing, export, UI, install or update)
 title: "[Bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please **do not paste secrets or confidential data**: remove API keys
+        (LLM settings, `.env`), customer names, project files and internal URLs from anything you attach.
+        Security vulnerabilities: please use [private reporting](https://github.com/MinaryHub/panelcraft-ai/security/advisories/new) instead of a public issue.
   - type: input
     id: version
     attributes:
-      label: PanelCraft AI Version
-      placeholder: "v0.3.0"
+      label: PanelCraft AI version
+      description: Shown in the version pill at the top of the app, or Help → About in the desktop app.
+      placeholder: "v0.9.4"
     validations:
       required: true
   - type: dropdown
     id: platform
     attributes:
-      label: Platform / Installer
+      label: How do you run it?
       options:
-        - Windows (.exe / .msi)
+        - Windows installer (.exe)
+        - Windows portable (.exe)
         - macOS (.dmg)
-        - Linux (.AppImage / .deb)
-        - Android (.apk / PWA)
-        - Web / Python Local Server
+        - Linux AppImage
+        - Linux .deb
+        - Android (.apk / Play)
+        - Docker / docker compose
+        - Python server from source (uvicorn)
+        - Browser PWA
     validations:
       required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: "Windows 11 23H2 · macOS 15.2 (Apple Silicon) · Ubuntu 24.04 · Android 14"
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser (web / Docker only)
+      placeholder: "Chrome 131, Edge 131, Firefox 133…"
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: Describe the issue and expected electrical/control engineering behavior.
+      description: What did you see, and what did you expect instead (including the engineering result you expected, e.g. breaker rating or cable size)?
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
-      label: Steps to Reproduce
+      label: Steps to reproduce
       placeholder: |
-        1. Open project / import Excel load table
-        2. Switch vendor or PLC type
-        3. Observe error...
+        1. Open the demo project (or import a load table with …)
+        2. Change vendor / PLC / quantity …
+        3. Open the BOM tab → …
     validations:
       required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error messages
+      description: |
+        Desktop app: Help → Open Logs Folder (`backend.log`, `main.log`). Docker: `docker compose logs panelcraft-api`.
+        Paste only the relevant lines and check them for API keys or customer data first.
+      render: shell
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or additional context
+      description: Drag screenshots here. Blur customer or project details.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed API keys, passwords and confidential customer data from this report.
+          required: true

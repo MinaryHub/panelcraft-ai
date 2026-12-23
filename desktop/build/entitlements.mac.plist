@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for PanelCraft AI (used only when the app is code-signed).
+  * allow-jit / allow-unsigned-executable-memory: required by V8 (Electron) and by the
+    bundled Python runtime (ctypes/libffi trampolines).
+  * disable-library-validation: lets the bundled Python load its own extension modules.
+  No network-server, camera, microphone or file-access entitlements are requested; the app
+  is not sandboxed for the Mac App Store.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

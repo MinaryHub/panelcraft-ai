@@ -2,12 +2,13 @@
   "appId": "ai.panelcraft.app",
   "appName": "PanelCraft AI",
   "webDir": "../frontend",
+  "loggingBehavior": "debug",
   "server": {
     "androidScheme": "https",
-    "cleartext": true
+    "cleartext": false
   },
   "android": {
-    "allowMixedContent": true,
+    "allowMixedContent": false,
     "backgroundColor": "#f3f5f9"
   }
 }

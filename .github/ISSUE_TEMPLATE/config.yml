@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: GitHub Discussions (Q&A, Ideas & Showcases)
+  - name: Security vulnerability (private)
+    url: https://github.com/MinaryHub/panelcraft-ai/security/advisories/new
+    about: Report security issues privately. Please do not open a public issue.
+  - name: Questions & ideas (GitHub Discussions)
     url: https://github.com/MinaryHub/panelcraft-ai/discussions
-    about: Ask questions about IEC/UL sizing, EPLAN integration, local LLM setup, or discuss new control panel engineering ideas.
+    about: Ask about IEC/UL sizing, EPLAN integration, local LLM setup, or share ideas.

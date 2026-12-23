@@ -1,3 +1,19 @@
+# PanelCraft AI — self-hosted stack: PostgreSQL + API (FastAPI) + nginx.
+#
+#   cp .env.example .env      # optional; every value below has a default
+#   docker compose up -d --build --wait
+#   open http://localhost
+#
+# Volume names and the default database credentials are unchanged from earlier releases
+# so existing installations keep their data. Change POSTGRES_PASSWORD only for a fresh
+# database (it is applied when the volume is first initialised).
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -10,20 +26,36 @@ services:
     volumes:
       - panelcraft_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U panelcraft"]
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    logging: *default-logging
 
   panelcraft-api:
     build: .
+    image: panelcraft-ai:latest
     container_name: panelcraft-ai-saas
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - PANELCRAFT_DB_PATH=/data/panelcraft.db
-      - DATABASE_URL=${DATABASE_URL:-postgresql://panelcraft:panelcraft_secret@postgres:5432/panelcraft}
+      PANELCRAFT_DB_PATH: /data/panelcraft.db
+      DATABASE_URL: ${DATABASE_URL:-postgresql://panelcraft:panelcraft_secret@postgres:5432/panelcraft}
+      # Host names the app may be reached by (localhost, 127.0.0.1 and [::1] are always
+      # allowed). To serve it under a public name, append it, e.g.
+      #   PANELCRAFT_ALLOWED_HOSTS=localhost,127.0.0.1,panel.example.com
+      # and put an authenticating reverse proxy in front: the app has no login.
+      PANELCRAFT_ALLOWED_HOSTS: ${PANELCRAFT_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      # Only nginx on the internal network can reach this container, so trust its
+      # X-Forwarded-For / X-Forwarded-Proto headers.
+      FORWARDED_ALLOW_IPS: "*"
+      UVICORN_WORKERS: ${PANELCRAFT_WORKERS:-2}
     volumes:
       - panelcraft_data:/data
     depends_on:
@@ -31,6 +63,27 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    cap_add:
+      # Only used by the entrypoint to hand a root-owned volume from older images to the
+      # unprivileged user; all capabilities are gone once it drops to that user.
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+    logging: *default-logging
 
   nginx:
     image: nginx:1.27-alpine
@@ -43,7 +96,17 @@ services:
     volumes:
       - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
-      - panelcraft-api
+      panelcraft-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
 
 volumes:
   panelcraft_data:

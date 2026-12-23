@@ -1,15 +1,26 @@
 {
   "name": "panelcraft-ai-desktop",
   "productName": "PanelCraft AI",
-  "version": "0.9.4",
+  "version": "0.10.0",
+  "private": true,
   "description": "Industrial electrical & control panel SSOT design automation desktop application",
   "main": "main.js",
   "homepage": "https://github.com/MinaryHub/panelcraft-ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MinaryHub/panelcraft-ai.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MinaryHub/panelcraft-ai/issues"
+  },
   "author": {
     "name": "PanelCraft AI Contributors",
     "email": "dev@panelcraft.ai"
   },
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "electron .",
     "dist:win": "electron-builder --win --config electron-builder.yml",

@@ -3,6 +3,9 @@ description: Propose a new CAD/PLC export format, vendor catalog, electrical rul
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: Please do not include confidential customer data or API keys in this request.
   - type: dropdown
     id: area
     attributes:
@@ -14,6 +17,9 @@ body:
         - 2D Mounting Plate Layout & Thermal
         - AI Copilot / External & Local LLM
         - Desktop / Android Packaging & Auto-Update
+        - Docker / Self-hosting
+        - User interface & usability
+        - Other
     validations:
       required: true
   - type: textarea
