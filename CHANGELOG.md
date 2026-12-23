@@ -21,6 +21,7 @@ All notable changes to **PanelCraft AI** are documented in this file.
 - **Docker**: non-root container, health checks with ordered start-up, read-only API container, log rotation, nginx forwards the original `Host` (port included); requires Docker Compose 2.24+. Volume names and database credentials are unchanged.
 - **CI/CD**: tests on every branch and PR (Python 3.12/3.13, ResourceWarning-clean), frontend unit tests, Playwright end-to-end smoke test (`scripts/e2e_smoke.js`), Docker stack test; releases verify tag = VERSION, smoke-test the bundled engine, sign Android builds when `ANDROID_KEYSTORE_*` secrets exist and publish `SHA256SUMS.txt`. Dependabot for pip, npm and actions.
 - Android: cleartext traffic and mixed content disabled.
+- **Electron 33 → 45** (Chromium 156, Node 24; 33 was out of support), electron-builder 25 → 26, electron-updater 6.3 → 6.8. `desktop/package-lock.json` is now committed and release builds use `npm ci`; the runtime dependency tree has 0 known vulnerabilities (a `semver` ReDoS in electron-updater is patched via an override). Verified by building the Linux AppImage/.deb and running the packaged app: sandbox, navigation lock, permission denial, data in the user profile, no deprecation warnings.
 
 ## [0.9.4] - 2026-12-01
 ### Changed

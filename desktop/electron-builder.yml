@@ -50,7 +50,7 @@ win:
       arch: [x64]
     - target: portable
       arch: [x64]
-  # After the first signed release, pin the certificate subject (electron-builder >= 25) so electron-updater refuses
+  # After the first signed release, pin the certificate subject (electron-builder >= 26) so electron-updater refuses
   # updates signed by anyone else (leave unset while releases are unsigned):
   # signtoolOptions:
   #   publisherName: ["PanelCraft AI Contributors"]
@@ -97,10 +97,11 @@ linux:
   vendor: PanelCraft AI Contributors
   synopsis: Electrical & control panel design automation
   category: Development
-  # electron-builder 25 writes these keys straight into the .desktop entry.
+  # electron-builder >= 26: extra keys for the [Desktop Entry] section go under `entry`.
+  # (Categories come from `category` above.)
   desktop:
-    Categories: Development;Engineering;
-    Keywords: electrical;control panel;schematic;PLC;BOM;EPLAN;
+    entry:
+      Keywords: electrical;control panel;schematic;PLC;BOM;EPLAN;
   target:
     - target: AppImage
       arch: [x64]

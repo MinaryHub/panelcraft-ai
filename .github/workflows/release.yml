@@ -55,6 +55,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
 
       - name: Install Python dependencies & PyInstaller
         shell: bash
@@ -115,7 +117,7 @@ jobs:
           unset APPLE_API_KEY_BASE64
           [[ -z "${CSC_LINK:-}" ]] && unset CSC_LINK CSC_KEY_PASSWORD
           [[ -z "${APPLE_API_KEY_ID:-}" ]] && unset APPLE_API_KEY_ID APPLE_API_ISSUER
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund   # exact versions from desktop/package-lock.json
           npm run ${{ matrix.dist_cmd }} -- --publish never
 
       - name: Upload installers
