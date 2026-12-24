@@ -19,7 +19,40 @@ export function setAuthToken(token) {
   }
 }
 
-async function request(url, options = {}) {
+/** Inside the Android app the page is bundled, so the company server has to be configured. */
+export function isNativeApp() {
+  return Boolean(globalThis.Capacitor?.isNativePlatform?.());
+}
+
+const SERVER_KEY = "panelcraft_server";
+
+export function getServerUrl() {
+  if (!isNativeApp()) return "";
+  try {
+    return localStorage.getItem(SERVER_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setServerUrl(url) {
+  const clean = url.trim().replace(/\/+$/, "");
+  if (!/^https:\/\/[^/\s]+$/.test(clean)) throw new Error("서버 주소는 https:// 로 시작해야 합니다. (Server address must start with https://)");
+  localStorage.setItem(SERVER_KEY, clean);
+}
+
+function errorText(status, body) {
+  try {
+    const { detail } = JSON.parse(body);
+    if (Array.isArray(detail)) return detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join(" / ");
+    if (detail) return String(detail);
+  } catch {
+    // not JSON
+  }
+  return `(${status}) ${body.slice(0, 200)}`;
+}
+
+async function send(url, options = {}) {
   const isFormData = options.body instanceof FormData;
   const token = getAuthToken();
   const headers = {
@@ -27,19 +60,37 @@ async function request(url, options = {}) {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(options.headers || {}),
   };
-
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(getServerUrl() + url, { ...options, headers });
   if (!res.ok) {
-    let msg = await res.text();
-    try {
-      const parsed = JSON.parse(msg);
-      if (parsed.detail) msg = parsed.detail;
-    } catch {
-      // keep raw
+    const err = new Error(errorText(res.status, await res.text()));
+    err.status = res.status;
+    if (res.status === 401 && !url.startsWith("/api/auth/login")) {
+      document.dispatchEvent(new CustomEvent("panelcraft:signed-out", { detail: err.message }));
     }
-    throw new Error(`(${res.status}) ${msg}`);
+    throw err;
   }
-  return res.json();
+  return res;
+}
+
+async function request(url, options = {}) {
+  return (await send(url, options)).json();
+}
+
+/** Download through fetch: a plain link cannot carry the access token. */
+export async function download(url) {
+  const res = await send(url);
+  const disposition = res.headers.get("Content-Disposition") || "";
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const name = utf8 ? decodeURIComponent(utf8) : /filename="([^"]+)"/i.exec(disposition)?.[1] || "download";
+  const href = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  return name;
 }
 
 export const api = {
@@ -51,6 +102,16 @@ export const api = {
   authMe: () => request("/api/auth/me"),
   listUsers: (tenantId = null) =>
     request(tenantId ? `/api/auth/users?tenant_id=${encodeURIComponent(tenantId)}` : "/api/auth/users"),
+
+  createUser: (payload) => request("/api/auth/users", { method: "POST", body: JSON.stringify(payload) }),
+  updateUser: (userId, changes) =>
+    request(`/api/auth/users/${encodeURIComponent(userId)}`, { method: "PATCH", body: JSON.stringify(changes) }),
+  deleteUser: (userId) => request(`/api/auth/users/${encodeURIComponent(userId)}`, { method: "DELETE" }),
+  changePassword: (currentPassword, newPassword) =>
+    request("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
 
   // Interactive 2D Mounting Plate Layout Drag & Reset
   saveLayoutPositions: (projectId, positions) =>
@@ -125,7 +186,7 @@ export const api = {
   },
   listCustomCatalog: (tenantId = null) =>
     request(tenantId ? `/api/catalog/custom?tenant_id=${encodeURIComponent(tenantId)}` : "/api/catalog/custom"),
-  importCatalogFile: (file, tenantId = "TENANT-KBAT") => {
+  importCatalogFile: (file, tenantId) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("tenant_id", tenantId);
@@ -155,7 +216,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  parsePdfCopilot: (file, projectName = "", tenantId = "TENANT-KBAT") => {
+  parsePdfCopilot: (file, projectName, tenantId) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("tenant_id", tenantId);
@@ -179,10 +240,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateRevisionStatus: (projectId, revId, status) =>
+  updateRevisionStatus: (projectId, revId, status, waiverReason = "") =>
     request(`/api/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revId)}/status`, {
       method: "PATCH",
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, waiver_reason: waiverReason }),
     }),
   restoreRevision: (projectId, revId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revId)}/restore`, {

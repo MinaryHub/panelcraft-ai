@@ -1,6 +1,7 @@
 /** View 05: Interactive Drag-and-Drop 2D Control Panel Mounting Plate Layout, Collision Check & Wire Duct Routing */
 
 import { api } from "../api.js";
+import { html, raw } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 let thermalMode = false;
@@ -23,25 +24,24 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
     : { POWER: "Zone 1 · Power / MCCB", DRIVE: "Zone 2 · VFD / Servo", CONTROL: "Zone 3 · Control / PLC", TERMINAL: "Zone 4 · Terminals" };
 
   const issuesHtml = issues.length
-    ? `<div style="display:flex;flex-direction:column;gap:6px">
+    ? html`<div style="display:flex;flex-direction:column;gap:6px">
         ${issues
           .map(
-            (iss) => `
+            (iss) => html`
           <div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:var(--radius-sm);background:${iss.severity === "ERROR" ? "var(--err-red-soft)" : "var(--warn-amber-soft)"};border:1px solid ${iss.severity === "ERROR" ? "#fca5a5" : "#fcd34d"};font-size:12.5px">
             <span class="sev-badge sev-${iss.severity}">${iss.code}</span>
             <strong>${iss.targets.join(" ↔ ")}</strong>
             <span>${iss.message}</span>
           </div>`
-          )
-          .join("")}
+          )}
        </div>`
-    : `<div style="padding:8px 12px;border-radius:var(--radius-sm);background:var(--ok-green-soft);border:1px solid #a7f3d0;color:var(--ok-green);font-size:12.5px;font-weight:600">
+    : html`<div style="padding:8px 12px;border-radius:var(--radius-sm);background:var(--ok-green-soft);border:1px solid #a7f3d0;color:var(--ok-green);font-size:12.5px;font-weight:600">
         ✓ ${isKo ? "물리적 충돌 없음 · 중판 경계 및 100mm 방열 이격거리 정상 (드래그하여 부품을 자유롭게 이동할 수 있습니다)" : "Zero collisions · Mounting plate bounds & thermal clearance verified (Drag any component directly on the plate to reposition)"}
        </div>`;
 
   const wireRows = wireList
     .map(
-      (w) => `
+      (w) => html`
       <tr>
         <td class="mono" style="font-weight:700">${w.wire_sq} SQ (${w.wire_awg})</td>
         <td>${w.purpose}</td>
@@ -50,12 +50,11 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
         <td class="num">${won(w.unit_price_per_m_krw)}/m</td>
         <td class="num">${won(w.total_price_krw)}</td>
       </tr>`
-    )
-    .join("");
+    );
 
   const compRows = layout.components
     .map(
-      (c) => `
+      (c) => html`
       <tr>
         <td class="mono" style="font-weight:700">${c.tag}</td>
         <td><span class="tag-pill">${ZONE_LABELS[c.zone] || c.zone}</span></td>
@@ -66,10 +65,9 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
         <td class="num">${c.clearance_mm > 0 ? `${Math.round(c.clearance_mm)} mm` : "-"}</td>
         <td class="num" style="color:${c.heat_w >= 45 ? "var(--err-red)" : c.heat_w >= 20 ? "var(--warn-amber)" : "var(--ink-primary)"}">${c.heat_w} W</td>
       </tr>`
-    )
-    .join("");
+    );
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">
@@ -80,7 +78,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button id="btnModeStandard" class="sheet-tab ${!thermalMode ? "active" : ""}" type="button">${t("btnEmcMode")}</button>
             <button id="btnModeThermal" class="sheet-tab ${thermalMode ? "active" : ""}" type="button">${t("btnThermalMode")}</button>
-            ${hasOverrides ? `<button id="btnResetLayout" class="btn btn-secondary btn-sm" type="button">${isKo ? "자동 배치 초기화" : "Auto-Reset Layout"}</button>` : ""}
+            ${hasOverrides ? html`<button id="btnResetLayout" class="btn btn-secondary btn-sm" type="button">${isKo ? "자동 배치 초기화" : "Auto-Reset Layout"}</button>` : ""}
             <button id="btnLayZoomOut" class="btn btn-secondary btn-sm" type="button">−</button>
             <button id="btnLayZoomReset" class="btn btn-secondary btn-sm mono" type="button">${Math.round(layoutZoom * 100)}%</button>
             <button id="btnLayZoomIn" class="btn btn-secondary btn-sm" type="button">+</button>
@@ -104,7 +102,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
             <span class="mono" style="color:var(--accent-blue)">Snap: 10mm · ${layout.components.length} ${isKo ? "부품" : "parts"}</span>
           </div>
 
-          <div class="schematic-stage" id="layoutStage">${activeSvg}</div>
+          <div class="schematic-stage" id="layoutStage">${raw(activeSvg)}</div>
         </div>
       </div>
 
@@ -270,7 +268,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
         const svgX = marginLeft + (plateOffX + nextX) * scale;
         const svgY = marginTop + (plateOffY + nextY) * scale;
         el.setAttribute("transform", `translate(${svgX.toFixed(1)},${svgY.toFixed(1)})`);
-        inspector.innerHTML = `
+        inspector.innerHTML = html`
           <span><strong class="mono" style="color:var(--accent-blue)">${dragState.tag}</strong> → Moving to <strong class="mono">(${nextX}, ${nextY}) mm</strong></span>
           <span class="tag-pill">Snap 10mm · Drop to Check Collisions &amp; Wire Length</span>
         `;
@@ -288,7 +286,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
         dragState = null;
 
         if (!finished.moved) {
-          inspector.innerHTML = `
+          inspector.innerHTML = html`
             <span><strong class="mono" style="color:var(--accent-blue)">${finished.tag}</strong> — ${finished.desc}</span>
             <span class="tag-pill">1:1 mm Synced</span>
           `;

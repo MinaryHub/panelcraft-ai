@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from backend.models import CircuitMacroTemplate, LoadUnit, Project
@@ -201,7 +202,7 @@ def generate_eplan_ema_xml(
             ET.SubElement(vs, "Value", {"Variable": var_name}).text = resolved
 
     pretty = minidom.parseString(ET.tostring(root, encoding="utf-8")).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
-    safe_fname = macro_name.replace("\\", "/").split("/")[-1]
+    safe_fname = re.sub(r'[\x00-\x1f<>:"|?*]+', "_", macro_name.replace("\\", "/").split("/")[-1])
     if not safe_fname.lower().endswith(".ema"):
         safe_fname += ".ema"
     return safe_fname, pretty

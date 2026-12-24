@@ -6,6 +6,13 @@ Electrical Vendors (7):
 PLC Vendors (6):
 - Mitsubishi Electric (MELSEC iQ-R), LS Electric (XGT XGI), Siemens (SIMATIC S7-1500),
   Rockwell Automation (ControlLogix 5580), Omron (Sysmac NX102), Beckhoff (TwinCAT CX/EL)
+
+IMPORTANT: this built-in table is a *reference* catalog used for sizing and budget estimates.
+Part numbers, prices and lead times are not synchronised with the manufacturers and must be
+confirmed before purchasing. Items imported through the company catalog always take priority.
+
+Every ``select_*`` function returns ``None`` when no entry is large enough. Callers must report
+that to the engineer; they must never fall back to the largest (undersized) entry.
 """
 
 from __future__ import annotations
@@ -59,6 +66,9 @@ class SmpsSpec:
     spec: str
     price_krw: int
     lead_days: int
+    input_v_min: int = 100
+    input_v_max: int = 240
+    input_phases: int = 1
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,9 @@ WIRE_AMPACITY_TABLE: list[tuple[float, float]] = [
     (95.0, 164.0),
     (120.0, 188.0),
     (150.0, 216.0),
+    (185.0, 234.0),
+    (240.0, 273.0),
+    (300.0, 311.0),
 ]
 
 SQ_TO_AWG: dict[float, str] = {
@@ -106,6 +119,9 @@ SQ_TO_AWG: dict[float, str] = {
     95.0: "3/0 AWG",
     120.0: "4/0 AWG",
     150.0: "300 kcmil",
+    185.0: "400 kcmil",
+    240.0: "500 kcmil",
+    300.0: "600 kcmil",
 }
 
 
@@ -132,11 +148,11 @@ CONTROL_TRANSFORMERS: list[TransformerSpec] = [
 ]
 
 
-def select_control_transformer(required_kva: float) -> TransformerSpec:
+def select_control_transformer(required_kva: float) -> TransformerSpec | None:
     for tr in CONTROL_TRANSFORMERS:
         if tr.kva >= required_kva:
             return tr
-    return CONTROL_TRANSFORMERS[-1]
+    return None
 
 
 TEMP_DERATING: list[tuple[float, float]] = [
@@ -361,8 +377,8 @@ DRIVES = _make_drives()
 SMPS_LIST: list[SmpsSpec] = [
     SmpsSpec("Omron", "S8VK-G12024", 5.0, 120, "DIN Rail SMPS DC 24V 5A (120W)", 54000, 2),
     SmpsSpec("Omron", "S8VK-G24024", 10.0, 240, "DIN Rail SMPS DC 24V 10A (240W)", 82000, 2),
-    SmpsSpec("MeanWell", "NDR-480-24", 20.0, 480, "DIN Rail SMPS DC 24V 20A (480W)", 128000, 3),
-    SmpsSpec("MeanWell", "TDR-960-24", 40.0, 960, "3P DIN Rail SMPS DC 24V 40A (960W)", 285000, 5),
+    SmpsSpec("MeanWell", "NDR-480-24", 20.0, 480, "DIN Rail SMPS DC 24V 20A (480W)", 128000, 3, 90, 264, 1),
+    SmpsSpec("MeanWell", "TDR-960-24", 40.0, 960, "3P DIN Rail SMPS DC 24V 40A (960W)", 285000, 5, 340, 550, 3),
 ]
 
 
@@ -418,78 +434,164 @@ PLC_CATALOG: dict[str, dict[str, PlcCatalogItem]] = {
 }
 
 
-SAFETY_RELAY_BY_VENDOR: dict[str, tuple[str, str, int, int]] = {
-    "LS Electric": ("Pilz PNOZ s4 (24VDC)", "Safety Relay PL e / Cat.4 (3NO+1NC)", 245000, 5),
-    "Schneider Electric": ("XPSUS12AP", "Preventa Safety Module PL e / Cat.4", 265000, 7),
-    "Siemens": ("3SK1111-1AB30", "SIRIUS 3SK1 Safety Relay PL e / Cat.4", 280000, 7),
-    "Mitsubishi Electric": ("WS0-XTDI80202", "MELSEC Safety Controller PL e", 310000, 7),
-    "ABB": ("Sentry BSR23", "ABB Jokab Safety Relay PL e / Cat.4", 255000, 6),
-    "Fuji Electric": ("Pilz PNOZ s4 (24VDC)", "Safety Relay PL e / Cat.4 (3NO+1NC)", 245000, 5),
-    "Omron": ("G9SE-201 DC24V", "Omron Compact Safety Relay PL e / Cat.4", 235000, 4),
+# (manufacturer, part number, spec, price, lead days). Vendors without a stand-alone safety relay fall back to Pilz.
+SAFETY_RELAY_BY_VENDOR: dict[str, tuple[str, str, str, int, int]] = {
+    "LS Electric": ("Pilz", "PNOZ s4 (24VDC)", "Safety Relay PL e / Cat.4 (3NO+1NC)", 245000, 5),
+    "Schneider Electric": ("Schneider Electric", "XPSUS12AP", "Preventa Safety Module PL e / Cat.4", 265000, 7),
+    "Siemens": ("Siemens", "3SK1111-1AB30", "SIRIUS 3SK1 Safety Relay PL e / Cat.4", 280000, 7),
+    "Mitsubishi Electric": ("Pilz", "PNOZ s4 (24VDC)", "Safety Relay PL e / Cat.4 (3NO+1NC)", 245000, 5),
+    "ABB": ("ABB", "Sentry BSR23", "ABB Jokab Safety Relay PL e / Cat.4", 255000, 6),
+    "Fuji Electric": ("Pilz", "PNOZ s4 (24VDC)", "Safety Relay PL e / Cat.4 (3NO+1NC)", 245000, 5),
+    "Omron": ("Omron", "G9SE-201 DC24V", "Omron Compact Safety Relay PL e / Cat.4", 235000, 4),
 }
 
 
-def select_breaker(vendor: str, required_a: float) -> BreakerSpec:
-    options = BREAKERS_3P.get(vendor, BREAKERS_3P["LS Electric"])
-    for b in options:
+STANDARD_BREAKER_RATINGS_A = [15, 20, 30, 40, 50, 60, 75, 100, 125, 150, 175, 200, 225, 250, 300, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6300]
+
+# Schaffner FN 3258 three-phase input filter frame ratings.
+EMI_FILTER_PARTS: list[tuple[int, str]] = [
+    (7, "FN3258-7-44"),
+    (16, "FN3258-16-44"),
+    (30, "FN3258-30-33"),
+    (42, "FN3258-42-33"),
+    (55, "FN3258-55-34"),
+    (75, "FN3258-75-34"),
+    (100, "FN3258-100-35"),
+    (130, "FN3258-130-35"),
+    (180, "FN3258-180-40"),
+]
+
+# Thermal overload relay series that belongs to each contactor vendor.
+OVERLOAD_RELAY_SERIES: dict[str, str] = {
+    "LS Electric": "Metasol MT",
+    "Schneider Electric": "TeSys LRD",
+    "Siemens": "SIRIUS 3RU2",
+    "Mitsubishi Electric": "TH-T",
+    "ABB": "TF/TA",
+    "Fuji Electric": "TR",
+    "Omron": "J7TC",
+}
+
+
+def max_available(category: str, vendor: str = "", kind: str = "") -> float:
+    """Largest rating offered by the built-in catalog (used in out-of-range messages)."""
+    if category == "MCCB":
+        return float(BREAKERS_3P.get(vendor, BREAKERS_3P["LS Electric"])[-1].rated_a)
+    if category == "MC":
+        return float(CONTACTORS.get(vendor, CONTACTORS["LS Electric"])[-1].rated_a)
+    if category in ("INVERTER", "SERVO"):
+        return max(d.rated_kw for d in DRIVES.get(vendor, DRIVES["LS Electric"]) if d.drive_kind == kind)
+    if category == "SMPS":
+        return SMPS_LIST[-1].output_a
+    if category == "TRANSFORMER":
+        return CONTROL_TRANSFORMERS[-1].kva
+    if category == "WIRE":
+        return WIRE_AMPACITY_TABLE[-1][0]
+    return 0.0
+
+
+def next_standard_breaker_rating(required_a: float) -> int:
+    for r in STANDARD_BREAKER_RATINGS_A:
+        if r >= required_a:
+            return r
+    return int(required_a) + 1
+
+
+def select_breaker(vendor: str, required_a: float) -> BreakerSpec | None:
+    for b in BREAKERS_3P.get(vendor, BREAKERS_3P["LS Electric"]):
         if b.rated_a >= required_a:
             return b
-    return options[-1]
+    return None
 
 
-def select_contactor(vendor: str, required_a: float) -> ContactorSpec:
-    options = CONTACTORS.get(vendor, CONTACTORS["LS Electric"])
-    for c in options:
+def select_contactor(vendor: str, required_a: float) -> ContactorSpec | None:
+    for c in CONTACTORS.get(vendor, CONTACTORS["LS Electric"]):
         if c.rated_a >= required_a:
             return c
-    return options[-1]
+    return None
 
 
-def select_drive(vendor: str, kind: str, required_kw: float) -> DriveSpec:
-    options = [d for d in DRIVES.get(vendor, DRIVES["LS Electric"]) if d.drive_kind == kind]
-    for d in options:
-        if d.rated_kw >= required_kw:
+def select_drive(vendor: str, kind: str, required_kw: float) -> DriveSpec | None:
+    for d in DRIVES.get(vendor, DRIVES["LS Electric"]):
+        if d.drive_kind == kind and d.rated_kw >= required_kw:
             return d
-    return options[-1]
+    return None
 
 
-def select_smps(required_a: float) -> SmpsSpec:
+def select_smps(required_a: float, supply_v: int = 220, supply_phases: int = 3) -> SmpsSpec | None:
+    """Pick an SMPS whose *input* range can also be fed from this panel.
+
+    Single-phase 100-240V units are fed from 220V mains or from the control transformer secondary.
+    Three-phase units are only usable when the mains voltage is inside their input window.
+    """
     for s in SMPS_LIST:
-        if s.output_a >= required_a:
-            return s
-    return SMPS_LIST[-1]
+        if s.output_a < required_a:
+            continue
+        if s.input_phases == 3 and not (supply_phases == 3 and s.input_v_min <= supply_v <= s.input_v_max):
+            continue
+        return s
+    return None
+
+
+def select_emi_filter(required_a: float) -> tuple[int, str] | None:
+    for rating, part in EMI_FILTER_PARTS:
+        if rating >= required_a:
+            return rating, part
+    return None
+
+
+# Minimum copper cross-section of power circuits (mechanical strength / installation rules):
+# IEC 60204-1 Table 5 1.5 SQ, KEC 231.3.1 2.5 SQ, UL 508A field wiring 14 AWG.
+MIN_POWER_WIRE_SQ: dict[str, float] = {"IEC 60204-1": 1.5, "KS C IEC 60364": 2.5, "UL 508A": 2.5}
 
 
 def get_temp_derating(ambient_temp_c: float) -> float:
     for temp, factor in TEMP_DERATING:
         if ambient_temp_c <= temp:
             return factor
-    return 0.61
+    return TEMP_DERATING[-1][1]
 
 
-def select_wire_sq(
+def allowable_ampacity(sq: float, ambient_temp_c: float) -> float:
+    """Current-carrying capacity Iz after temperature and grouping (0.85) derating."""
+    base = next((amp for s, amp in WIRE_AMPACITY_TABLE if s == sq), 0.0)
+    return base * get_temp_derating(ambient_temp_c) * 0.85
+
+
+def voltage_drop_pct(sq: float, current_a: float, voltage_v: int, phases: int, length_m: float) -> float:
+    k_factor = 1.73205 if phases == 3 else 2.0
+    rho_op = 0.0178 * 1.18
+    return (k_factor * rho_op * length_m * current_a) / sq / max(voltage_v, 1) * 100.0
+
+
+@dataclass(frozen=True)
+class WireChoice:
+    sq: float
+    vdrop_pct: float
+    iz_a: float
+    ok: bool  # False when even the largest catalog cross-section fails a criterion
+
+
+def select_wire(
     design_current_a: float,
     voltage_v: int,
     phases: int,
     length_m: float,
     ambient_temp_c: float,
     max_vdrop_pct: float = 3.0,
-) -> tuple[float, float]:
-    """Select minimum IEC/KS wire cross-section satisfying both ampacity & voltage drop."""
-    derating = get_temp_derating(ambient_temp_c) * 0.85
-    k_factor = 1.73205 if phases == 3 else 2.0
-    rho_op = 0.0178 * 1.18
-
-    selected_sq = WIRE_AMPACITY_TABLE[-1][0]
-    selected_vd = 0.0
-
-    for sq, base_amp in WIRE_AMPACITY_TABLE:
-        allowable_amp = base_amp * derating
-        vdrop_v = (k_factor * rho_op * length_m * design_current_a) / sq
-        vdrop_pct = (vdrop_v / max(voltage_v, 1)) * 100.0
-        selected_sq = sq
-        selected_vd = vdrop_pct
-        if allowable_amp >= design_current_a and vdrop_pct <= max_vdrop_pct:
-            return sq, round(vdrop_pct, 2)
-
-    return selected_sq, round(selected_vd, 2)
+    protective_rating_a: float = 0.0,
+    min_sq: float = 0.0,
+) -> WireChoice:
+    """Smallest copper cross-section with Iz >= Ib, Iz >= In (if given) and voltage drop within limit."""
+    required = max(design_current_a, protective_rating_a)
+    choice = WireChoice(0.0, 0.0, 0.0, False)
+    for sq, _ in WIRE_AMPACITY_TABLE:
+        if sq < min_sq:
+            continue
+        iz = allowable_ampacity(sq, ambient_temp_c)
+        vd = voltage_drop_pct(sq, design_current_a, voltage_v, phases, length_m)
+        ok = iz >= required and vd <= max_vdrop_pct
+        choice = WireChoice(sq, round(vd, 2), round(iz, 1), ok)
+        if ok:
+            break
+    return choice

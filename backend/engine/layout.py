@@ -15,6 +15,8 @@ import re
 from collections import defaultdict
 
 from backend.catalog import sq_to_awg
+from backend.engine.dxf import DxfDrawing
+from backend.engine.placement import build_device_rows, pack, plate_size, terminal_lengths
 from backend.models import (
     LayoutComponent,
     LayoutIssue,
@@ -168,29 +170,37 @@ def _estimate_duct_wire_lengths(
     g1 = comp_map.get("-G1")
 
     # 1. Power feeders: Main MCCB -> Branch MCCBs -> Drives/MCs -> Power Terminal Strip -X1
-    power_calcs = [c for c in calcs if c.load_type in ("motor_dol", "motor_inv", "servo", "heater")]
-    for idx, calc in enumerate(power_calcs, start=1):
-        q_comp = comp_map.get(f"-Q{idx}")
-        d_comp = comp_map.get(calc.tag)
+    power_circuits = [
+        (calc, calc.breaker_tags[i], (calc.drive_tags or calc.contactor_tags)[i])
+        for calc in calcs
+        if calc.load_type in ("motor_dol", "motor_inv", "servo", "heater")
+        for i in range(calc.quantity)
+    ]
+    for calc, q_tag, d_tag in power_circuits:
+        q_comp = comp_map.get(q_tag)
+        d_comp = comp_map.get(d_tag)
         sq = calc.wire_sq
+        supply_cores = 3 if calc.phases == 3 else 2
+        output_cores = 4 if calc.phases == 3 or calc.drive_tags else 3  # incl. PE
         if q0 and q_comp:
-            sq_acc[summary.main_wire_sq]["length_m"] += duct_route_m(q0, q_comp) * 3.0  # 3-phase L1/L2/L3
-            sq_acc[summary.main_wire_sq]["routes"] += 3
+            sq_acc[summary.main_wire_sq]["length_m"] += duct_route_m(q0, q_comp) * supply_cores
+            sq_acc[summary.main_wire_sq]["routes"] += supply_cores
             sq_acc[summary.main_wire_sq]["purpose"].add("Main Bus Distribution")
         if q_comp and d_comp:
-            sq_acc[sq]["length_m"] += duct_route_m(q_comp, d_comp) * 3.0
-            sq_acc[sq]["routes"] += 3
+            sq_acc[sq]["length_m"] += duct_route_m(q_comp, d_comp) * supply_cores
+            sq_acc[sq]["routes"] += supply_cores
             sq_acc[sq]["purpose"].add("Power Feeder (MCCB→Drive)")
         if d_comp and x1:
-            sq_acc[sq]["length_m"] += duct_route_m(d_comp, x1) * 4.0  # U/V/W/PE
-            sq_acc[sq]["routes"] += 4
+            sq_acc[sq]["length_m"] += duct_route_m(d_comp, x1) * output_cores
+            sq_acc[sq]["routes"] += output_cores
             sq_acc[sq]["purpose"].add("Drive Output (Drive→-X1)")
 
     # 2. Control & PLC I/O wires: SMPS / Safety / PLC Slots -> Control Terminal Strip -X2
     ctrl_sq = 0.75
     for c in components:
         if c.zone == "CONTROL" and x2:
-            conductors = 16 if c.tag.startswith("S") else 6
+            # PLC module, relay (switched output and common) or other control device
+            conductors = 16 if c.tag.startswith("S") else 2 if c.tag.startswith("-KR") else 6
             sq_acc[ctrl_sq]["length_m"] += duct_route_m(c, x2) * conductors
             sq_acc[ctrl_sq]["routes"] += conductors
             sq_acc[ctrl_sq]["purpose"].add("Control / PLC I/O (DC24V)")
@@ -291,7 +301,7 @@ def _render_layout_svg(
     parts.append(
         f'<rect x="{sx(plate_off_x + plate_w - 190):.1f}" y="{sy(plate_off_y + 8):.1f}" '
         f'width="{130 * scale:.1f}" height="{24 * scale:.1f}" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.2"/>'
-        f'<text x="{sx(plate_off_x + plate_w - 125):.1f}" y="{sy(plate_off_y + 24):.1f}" text-anchor="middle" '
+        f'<text x="{sx(plate_off_x + plate_w - 200):.1f}" y="{sy(plate_off_y + 26):.1f}" text-anchor="end" '
         f'font-size="8.5" font-weight="700" fill="#0369a1" font-family="monospace">COOLING ({summary.total_heat_loss_w}W)</text>'
     )
 
@@ -319,15 +329,23 @@ def _render_layout_svg(
             f"{comp.label} | P/N: {comp.part_number} | Pos: ({int(comp.x_mm)}, {int(comp.y_mm)}) mm | "
             f"Size: {int(comp.w_mm)}×{int(comp.h_mm)}×{int(comp.d_mm)} mm | Heat: {comp.heat_w}W"
         )
+        # Narrow devices: shrink the tag and drop the size (it stays in the tooltip and DXF) instead of overlapping neighbours
+        tag_text = comp.tag[:12]
+        tag_size = max(5.0, min(9.0, (cw - 2) / (len(tag_text) * 0.6)))
+        info = f"{comp.heat_w}W" if thermal_mode else f"{int(comp.w_mm)}×{int(comp.h_mm)}"
+        info_size = (cw - 2) / (len(info) * 0.6)
+        info_svg = (
+            f'<text x="{cw / 2:.1f}" y="{ch / 2 + 10:.1f}" text-anchor="middle" font-size="{min(7.5, info_size):.1f}" fill="#334155" font-family="monospace" pointer-events="none">{info}</text>'
+            if info_size >= 5.0 else ""
+        )
         parts.append(
             f'<g class="sch-device layout-comp" transform="translate({cx:.1f},{cy:.1f})" '
             f'data-device="{esc(comp.tag)}" data-desc="{esc(desc)}" '
             f'data-x-mm="{comp.x_mm:.1f}" data-y-mm="{comp.y_mm:.1f}" data-w-mm="{comp.w_mm:.1f}" data-h-mm="{comp.h_mm:.1f}">'
             f'{cl_svg}'
             f'<rect x="0" y="0" width="{cw:.1f}" height="{ch:.1f}" rx="3" fill="{fill}" stroke="{stroke}" stroke-width="{2.6 if is_col else 1.4}"/>'
-            f'<text x="{cw / 2:.1f}" y="{ch / 2 - 2:.1f}" text-anchor="middle" font-size="9" font-weight="700" fill="#0f172a" font-family="monospace" pointer-events="none">{esc(comp.tag[:12])}</text>'
-            f'<text x="{cw / 2:.1f}" y="{ch / 2 + 10:.1f}" text-anchor="middle" font-size="7.5" fill="#334155" font-family="monospace" pointer-events="none">'
-            f'{f"{comp.heat_w}W" if thermal_mode else f"{int(comp.w_mm)}×{int(comp.h_mm)}"}</text>'
+            f'<text x="{cw / 2:.1f}" y="{ch / 2 - 2:.1f}" text-anchor="middle" font-size="{tag_size:.1f}" font-weight="700" fill="#0f172a" font-family="monospace" pointer-events="none">{esc(tag_text)}</text>'
+            f'{info_svg}'
             f'</g>'
         )
 
@@ -390,128 +408,52 @@ def build_panel_layout(
 ) -> PanelLayout:
     """Compute physical 2D layout, apply user drag overrides, validate collisions/clearance & route wires."""
     enc_w, enc_h, enc_d = _parse_enclosure_dims(summary.enclosure_size_mm)
-    plate_w = enc_w - 100
-    plate_h = enc_h - 140
+    plate_w, plate_h = plate_size(enc_w, enc_h)
 
-    components: list[LayoutComponent] = []
-    usable_x = 75.0
-    max_x = plate_w - 75.0
-
-    y_row1 = 70.0
-    duct1_y = y_row1 + 210.0
-
-    cur_x = usable_x
-    components.append(
-        LayoutComponent(
-            tag="-Q0", label="Main MCCB", part_number=summary.main_breaker_part, zone="POWER",
-            x_mm=cur_x, y_mm=y_row1, w_mm=105, h_mm=165, d_mm=95,
-            heat_w=round(2.5 + summary.main_breaker_rating_a * 0.06, 1),
-        )
+    rows = build_device_rows(
+        calcs,
+        plc_modules,
+        summary.main_breaker_rating_a,
+        summary.plate_devices,
+        main_breaker_part=summary.main_breaker_part,
+        smps_part=summary.smps_selected_part,
+        smps_heat_w=round(summary.total_dc24v_current_a * 24.0 * 0.14, 1),
+        smps_a=summary.smps_capacity_a,
     )
-    cur_x += 120
-
-    components.append(
+    x1_len, x2_len = terminal_lengths(calcs, sum(m.used_channels for m in plc_modules))
+    placed, duct_ys, unplaced = pack(rows, plate_w, plate_h, x1_len, x2_len)
+    components = [
         LayoutComponent(
-            tag="-F0", label="3P Surge Protector (SPD)", part_number="VAL-MS 320/3+1", zone="POWER",
-            x_mm=cur_x, y_mm=y_row1 + 35, w_mm=72, h_mm=95, d_mm=65, heat_w=1.0,
+            tag=d.tag, label=d.label, part_number=d.part_number, zone=d.zone,  # type: ignore[arg-type]
+            x_mm=round(d.x, 1), y_mm=round(d.y, 1), w_mm=d.w, h_mm=d.h, d_mm=d.d,
+            heat_w=d.heat_w, clearance_mm=d.clearance,
         )
-    )
-    cur_x += 88
-
-    power_calcs = [c for c in calcs if c.load_type in ("motor_dol", "motor_inv", "servo", "heater")]
-    for idx, c in enumerate(power_calcs, start=1):
-        if cur_x + 78 > max_x:
-            break
-        components.append(
-            LayoutComponent(
-                tag=f"-Q{idx}", label=f"{c.name} MCCB", part_number=c.breaker_part, zone="POWER",
-                x_mm=cur_x, y_mm=y_row1 + 20, w_mm=75, h_mm=130, d_mm=80,
-                heat_w=round(min(c.heat_loss_w * 0.15, 8.0), 1),
-            )
-        )
-        cur_x += 86
-
-    y_row2 = duct1_y + 95.0
-    duct2_y = y_row2 + 235.0
-    cur_x = usable_x
-    for c in power_calcs:
-        is_drive = c.load_type in ("motor_inv", "servo")
-        w_mm = 115.0 if c.load_type == "motor_inv" else (85.0 if c.load_type == "servo" else 68.0)
-        h_mm = 185.0 if is_drive else 115.0
-        if cur_x + w_mm > max_x:
-            break
-        components.append(
-            LayoutComponent(
-                tag=c.tag, label=f"{c.name} ({'Drive' if is_drive else 'MC'})",
-                part_number=c.drive_part or c.contactor_part or c.breaker_part,
-                zone="DRIVE" if is_drive else "POWER",
-                x_mm=cur_x, y_mm=y_row2, w_mm=w_mm, h_mm=h_mm, d_mm=155 if is_drive else 95,
-                heat_w=c.heat_loss_w, clearance_mm=100.0 if is_drive else 0.0,
-            )
-        )
-        cur_x += w_mm + (26 if is_drive else 16)
-
-    y_row3 = min(duct2_y + 75.0, plate_h - 330.0)
-    duct3_y = y_row3 + 175.0
-    cur_x = usable_x
-
-    components.append(
-        LayoutComponent(
-            tag="-G1", label="DC 24V SMPS", part_number=summary.smps_selected_part, zone="CONTROL",
-            x_mm=cur_x, y_mm=y_row3, w_mm=85, h_mm=130, d_mm=125,
-            heat_w=round(summary.total_dc24v_current_a * 24.0 * 0.14, 1), clearance_mm=40.0,
-        )
-    )
-    cur_x += 105
-
-    if any(l.load_type == "safety_circuit" for l in project.loads):
-        components.append(
-            LayoutComponent(
-                tag="-K_SAF1", label="Safety Relay + Dual MC", part_number="Safety PLd/e Module", zone="CONTROL",
-                x_mm=cur_x, y_mm=y_row3 + 10, w_mm=110, h_mm=115, d_mm=110, heat_w=10.5,
-            )
-        )
-        cur_x += 126
-
-    for mod in plc_modules:
-        mw = 44.0 if mod.module_type in ("PSU", "CPU") else 34.0
-        if cur_x + mw > max_x:
-            break
-        components.append(
-            LayoutComponent(
-                tag=f"S{mod.slot}", label=f"PLC {mod.module_type} (Slot {mod.slot})",
-                part_number=mod.part_number, zone="CONTROL",
-                x_mm=cur_x, y_mm=y_row3 + 6, w_mm=mw, h_mm=124, d_mm=110,
-                heat_w=6.5 if mod.module_type in ("PSU", "CPU") else 4.2,
-            )
-        )
-        cur_x += mw + 3
-
-    y_row4 = min(duct3_y + 70.0, plate_h - 115.0)
-    half_w = (max_x - usable_x - 30) / 2.0
-    components.append(
-        LayoutComponent(
-            tag="-X1", label="Power Terminal Strip", part_number="Phoenix UT 4 / UT 10", zone="TERMINAL",
-            x_mm=usable_x, y_mm=y_row4, w_mm=half_w, h_mm=65, d_mm=50, heat_w=2.0,
-        )
-    )
-    components.append(
-        LayoutComponent(
-            tag="-X2", label="Control / PLC I/O Terminal Strip", part_number="Phoenix PT 2.5 Push-In", zone="TERMINAL",
-            x_mm=usable_x + half_w + 30, y_mm=y_row4, w_mm=half_w, h_mm=65, d_mm=45, heat_w=1.5,
-        )
-    )
+        for d in placed
+    ]
 
     # Apply persisted user drag-and-drop overrides (10mm grid snapped)
     overrides = project.layout_overrides or {}
+    legacy = {d.tag: d.legacy_tag for d in placed if d.legacy_tag}
     for comp in components:
-        ov = overrides.get(comp.tag)
+        ov = overrides.get(comp.tag) or overrides.get(legacy.get(comp.tag, ""))
         if ov and "x_mm" in ov and "y_mm" in ov:
             comp.x_mm = round(float(ov["x_mm"]), 1)
             comp.y_mm = round(float(ov["y_mm"]), 1)
 
-    duct_ys = [duct1_y, duct2_y, duct3_y]
     layout_issues, colliding_tags = _detect_layout_issues(components, plate_w, plate_h)
+    if unplaced:
+        layout_issues.append(
+            LayoutIssue(
+                severity="ERROR",
+                code="LAY-004",
+                targets=[d.tag for d in unplaced],
+                message=(
+                    f"중판({plate_w}×{plate_h} mm)에 배치하지 못한 기기 {len(unplaced)}개: "
+                    f"{', '.join(d.tag for d in unplaced[:12])}{' …' if len(unplaced) > 12 else ''}. "
+                    "제어반을 분할하거나 더 큰 외함을 지정하세요."
+                ),
+            )
+        )
     wire_summary, total_wire_m = _estimate_duct_wire_lengths(components, calcs, summary, duct_ys, plate_w)
 
     comp_area = sum(c.w_mm * c.h_mm for c in components)
@@ -532,53 +474,33 @@ def build_panel_layout(
         layout_issues=layout_issues,
         wire_length_summary=wire_summary,
         total_panel_wire_m=total_wire_m,
+        duct_ys_mm=[round(y, 1) for y in duct_ys],
         svg=svg_std,
         svg_thermal=svg_thm,
     )
 
 
-def export_layout_dxf(project: Project, layout: PanelLayout) -> str:
+def export_layout_dxf(project: Project, layout: PanelLayout, status: str = "") -> str:
     """Export physical 1:1 millimeter Mounting Plate 2D CAD Layout as AutoCAD R12 DXF."""
-    entities: list[str] = []
-
-    def add_line(x1: float, y1: float, x2: float, y2: float, layer: str) -> None:
-        entities.extend([
-            "0", "LINE", "8", layer,
-            "10", f"{x1:.2f}", "20", f"{y1:.2f}", "30", "0.0",
-            "11", f"{x2:.2f}", "21", f"{y2:.2f}", "31", "0.0",
-        ])
-
-    def add_rect(x: float, y: float, w: float, h: float, layer: str) -> None:
-        add_line(x, y, x + w, y, layer)
-        add_line(x + w, y, x + w, y + h, layer)
-        add_line(x + w, y + h, x, y + h, layer)
-        add_line(x, y + h, x, y, layer)
-
-    def add_text(x: float, y: float, text: str, h: float, layer: str) -> None:
-        safe = text.encode("ascii", "replace").decode("ascii")
-        entities.extend([
-            "0", "TEXT", "8", layer,
-            "10", f"{x:.2f}", "20", f"{y:.2f}", "30", "0.0",
-            "40", f"{h:.2f}", "1", safe,
-        ])
-
+    dwg = DxfDrawing()
     eh = float(layout.enclosure_h_mm)
-    add_rect(0, 0, layout.enclosure_w_mm, layout.enclosure_h_mm, "ENCLOSURE")
+    dwg.rect(0, 0, layout.enclosure_w_mm, layout.enclosure_h_mm, "ENCLOSURE")
     off_x = (layout.enclosure_w_mm - layout.plate_w_mm) / 2.0
     off_y = (layout.enclosure_h_mm - layout.plate_h_mm) / 2.0
-    add_rect(off_x, off_y, layout.plate_w_mm, layout.plate_h_mm, "MOUNTING_PLATE")
-    add_text(off_x + 20, eh - 35, f"PANELCRAFT 2D LAYOUT - {project.id} ({layout.enclosure_w_mm}x{layout.enclosure_h_mm}x{layout.enclosure_d_mm}mm)", 18.0, "TEXT")
-
+    dwg.rect(off_x, off_y, layout.plate_w_mm, layout.plate_h_mm, "MOUNTING_PLATE")
+    dwg.text(
+        off_x + 20, eh - 35,
+        f"PANELCRAFT 2D LAYOUT - {project.id} {project.name} "
+        f"({layout.enclosure_w_mm}x{layout.enclosure_h_mm}x{layout.enclosure_d_mm}mm)",
+        18.0,
+    )
+    if status:
+        dwg.text(off_x + 20, eh + 15, status[:150], 14.0)
+    for dy in layout.duct_ys_mm:
+        dwg.rect(off_x + 25, eh - (off_y + dy + 50), layout.plate_w_mm - 50, 50, "WIRE_DUCT")
     for c in layout.components:
         cad_x = off_x + c.x_mm
         cad_y = eh - (off_y + c.y_mm + c.h_mm)
-        add_rect(cad_x, cad_y, c.w_mm, c.h_mm, f"ZONE_{c.zone}")
-        add_text(cad_x + 4, cad_y + c.h_mm / 2.0, c.tag, 12.0, "TEXT")
-
-    lines = [
-        "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009", "0", "ENDSEC",
-        "0", "SECTION", "2", "ENTITIES",
-        *entities,
-        "0", "ENDSEC", "0", "EOF",
-    ]
-    return "\n".join(lines) + "\n"
+        dwg.rect(cad_x, cad_y, c.w_mm, c.h_mm, f"ZONE_{c.zone}")
+        dwg.text(cad_x + 4, cad_y + c.h_mm / 2.0, c.tag, 12.0)
+    return dwg.render()

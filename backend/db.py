@@ -8,13 +8,50 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
-DEFAULT_SQLITE_PATH = Path(
-    os.getenv("PANELCRAFT_DB_PATH", str(Path(__file__).resolve().parent.parent / "panelcraft.db"))
-)
+def user_data_dir() -> Path:
+    """Per-user folder that survives app updates and restarts."""
+    if sys.platform == "win32":
+        base = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "PanelCraft AI"
+
+
+def _default_sqlite_path() -> Path:
+    configured = os.getenv("PANELCRAFT_DB_PATH", "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+    elif getattr(sys, "frozen", False):
+        # A PyInstaller one-file build unpacks the package into a temporary folder that is deleted on exit.
+        path = user_data_dir() / "panelcraft.db"
+    else:
+        path = Path(__file__).resolve().parent.parent / "panelcraft.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+DEFAULT_SQLITE_PATH = _default_sqlite_path()
+
+
+def is_missing_table(exc: BaseException) -> bool:
+    """True when a query ran before ``init_db`` created the schema (either dialect)."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return "no such table" in str(exc)
+    return getattr(exc, "sqlstate", None) == "42P01" or getattr(exc, "pgcode", None) == "42P01"
+
+
+def is_unique_violation(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "UNIQUE" in str(exc)
+    return getattr(exc, "sqlstate", None) == "23505" or getattr(exc, "pgcode", None) == "23505"
 
 
 def is_postgres_enabled(db_path: Optional[Path] = None) -> bool:
@@ -42,8 +79,9 @@ class DatabaseSession:
 
                 self._conn = psycopg2.connect(url, cursor_factory=RealDictCursor)
         else:
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(str(db_path), timeout=15.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
             self._conn = conn
 
     def _adapt_sql(self, sql: str) -> str:
@@ -81,8 +119,30 @@ class DatabaseSession:
         else:
             try:
                 self._conn.rollback()
-            except Exception:
-                pass
+            finally:
+                self.close()
+
+
+STARTUP_LOCK_ID = 0x50414E45  # any constant shared by every PanelCraft process on the same PostgreSQL database
+
+
+@contextmanager
+def startup_lock(db_path: Path = DEFAULT_SQLITE_PATH) -> Iterator[None]:
+    """Schema creation and first-run seeding run in one process at a time (uvicorn starts several workers at once)."""
+    if is_postgres_enabled(db_path):
+        session = DatabaseSession(db_path)
+        try:
+            session.execute("SELECT pg_advisory_lock(?)", (STARTUP_LOCK_ID,))
+            yield
+        finally:
+            session.close()  # ends the session, which releases the advisory lock
+        return
+    conn = sqlite3.connect(f"{db_path}.lock", timeout=60.0, isolation_level=None)
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+        yield
+    finally:
+        conn.close()
 
 
 def get_db_info() -> dict[str, str]:

@@ -1,19 +1,37 @@
 /** View 01: Project Settings, Excel/CSV Load Schedule & Company Catalog Importer, and Load Editor */
 
 import { api } from "../api.js";
+import { askConfirm, askForm } from "../dialog.js";
+import { html, raw } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 const LOAD_TYPE_KEYS = ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"];
 
-function esc(val) {
-  return String(val ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+const SETTING_INPUTS = {
+  inpAmbient: "ambient_temp_c",
+  inpMaxTemp: "max_internal_temp_c",
+  inpTxKva: "supply_transformer_kva",
+  inpTxZ: "supply_impedance_pct",
+  inpFeederM: "feeder_length_m",
+};
+
+const TAG_PREFIX = { motor_inv: "INV", motor_dol: "MTR", servo: "SRV", heater: "HTR", solenoid_group: "SOL", sensor_group: "SEN", safety_circuit: "SAFETY" };
+
+const POWER_TYPES = ["motor_dol", "motor_inv", "servo", "heater"];
+
+const supplyOf = (settings) => {
+  const [, phases, volts] = /^(\d)P_(\d+)V/.exec(settings.power_system) || [];
+  return { phases: Number(phases) || 3, voltage: Number(volts) || 380 };
+};
+
+function uniqueTag(loads, prefix) {
+  const used = new Set(loads.map((u) => u.tag));
+  let n = 1;
+  while (used.has(`${prefix}_${String(n).padStart(2, "0")}`)) n += 1;
+  return `${prefix}_${String(n).padStart(2, "0")}`;
 }
 
-export async function renderLoadsView(container, design, onUpdateProject, onReloadDesign, showToast) {
+export async function renderLoadsView(container, design, onUpdateProject, onReloadDesign, showToast, showNotice) {
   const { project, load_calculations } = design;
   const calcMap = new Map(load_calculations.map((c) => [c.unit_id, c]));
   const [customCatalog, macros, customMacros] = await Promise.all([
@@ -22,67 +40,80 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
     api.listCustomMacros(project.tenant_id),
   ]);
   const isKo = getLang() === "ko";
+  const supply = supplyOf(project.settings);
   const isUL = project.settings.standard_profile === "UL 508A";
 
   const rowsHtml = project.loads
     .map((u, idx) => {
       const calc = calcMap.get(u.id);
-      const isPower = ["motor_dol", "motor_inv", "servo", "heater"].includes(u.load_type);
+      const isPower = POWER_TYPES.includes(u.load_type);
+      const volts = [...new Set([`${supply.voltage}/${supply.phases}`, `${supply.voltage}/1`, "220/3", "220/1", `${u.voltage}/${u.phases}`])];
       const isSafety = u.load_type === "safety_circuit";
       const isSol = u.load_type === "solenoid_group";
       const isInv = u.load_type === "motor_inv";
 
-      let optCell = '<span style="color:var(--ink-muted);font-size:12px">-</span>';
+      let optCell = raw('<span style="color:var(--ink-muted);font-size:12px">-</span>');
       if (isSafety) {
-        optCell = `
+        optCell = html`
           <select class="input-inline mono" data-field="safety_level" data-idx="${idx}">
             <option value="PLc" ${u.safety_level === "PLc" ? "selected" : ""}>PLc</option>
             <option value="PLd" ${(u.safety_level || "PLd") === "PLd" ? "selected" : ""}>PLd</option>
             <option value="PLe" ${u.safety_level === "PLe" ? "selected" : ""}>PLe</option>
           </select>`;
       } else if (isInv) {
-        optCell = `
+        optCell = html`
           <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer">
             <input type="checkbox" data-field="has_emi_filter" data-idx="${idx}" ${u.has_emi_filter ? "checked" : ""}/>
             ${t("optEmi")}
           </label>`;
       } else if (isSol) {
-        optCell = `
+        optCell = html`
           <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer">
             <input type="checkbox" data-field="has_surge_suppressor" data-idx="${idx}" ${u.has_surge_suppressor ? "checked" : ""}/>
             ${t("optSurge")}
           </label>`;
       }
 
-      return `
+      return html`
         <tr>
-          <td><input class="input-inline mono" data-field="tag" data-idx="${idx}" value="${esc(u.tag)}" style="width:105px;font-weight:700" /></td>
-          <td><input class="input-inline" data-field="name" data-idx="${idx}" value="${esc(u.name)}" style="min-width:170px" /></td>
+          <td><input class="input-inline mono" data-field="tag" data-idx="${idx}" value="${(u.tag)}" style="width:98px;font-weight:700" /></td>
+          <td><input class="input-inline" data-field="name" data-idx="${idx}" value="${u.name}" style="min-width:130px" />
+            ${u.notes ? html`<div class="load-note ${u.notes.includes("[가정]") ? "assumed" : ""}">${u.notes}</div>` : ""}</td>
           <td>
-            <select class="input-inline" data-field="load_type" data-idx="${idx}" style="min-width:140px">
-              ${LOAD_TYPE_KEYS.map((k) => `<option value="${k}" ${u.load_type === k ? "selected" : ""}>${t("lt_" + k)}</option>`).join("")}
+            <select class="input-inline" data-field="load_type" data-idx="${idx}" style="width:122px">
+              ${LOAD_TYPE_KEYS.map((k) => html`<option value="${k}" ${u.load_type === k ? "selected" : ""}>${t("lt_" + k)}</option>`)}
             </select>
           </td>
           <td class="num">
             ${
               isPower
-                ? `<input class="input-inline num" type="number" step="0.1" min="0" data-field="power_kw" data-idx="${idx}" value="${u.power_kw}" style="width:72px" />`
-                : '<span style="color:var(--ink-muted)">DC24V</span>'
+                ? html`<input class="input-inline num" type="number" step="0.1" min="0" data-field="power_kw" data-idx="${idx}" value="${u.power_kw}" style="width:76px" />`
+                : "-"
             }
           </td>
-          <td class="num"><input class="input-inline num" type="number" min="1" max="128" data-field="quantity" data-idx="${idx}" value="${u.quantity}" style="width:58px" /></td>
-          <td class="num"><input class="input-inline num" type="number" min="1" max="200" data-field="cable_length_m" data-idx="${idx}" value="${u.cable_length_m}" style="width:60px" /></td>
+          <td>
+            ${
+              isPower
+                ? html`<select class="input-inline mono" data-field="supply" data-idx="${idx}" style="width:94px">
+                    ${volts.map((v) => html`<option value="${v}" ${v === `${u.voltage}/${u.phases}` ? "selected" : ""}>${v.replace("/", "V ")}φ</option>`)}
+                  </select>`
+                : html`<span class="mono" style="color:var(--ink-muted)">DC${u.voltage}V</span>`
+            }
+          </td>
+          <td class="num"><input class="input-inline num" type="number" min="1" max="1000" data-field="quantity" data-idx="${idx}" value="${u.quantity}" style="width:58px" /></td>
+          <td class="num"><input class="input-inline num" type="number" min="1" max="5000" data-field="cable_length_m" data-idx="${idx}" value="${u.cable_length_m}" style="width:60px" /></td>
           <td>${optCell}</td>
           <td class="num">${calc ? `${calc.rated_current_a} A` : "-"}</td>
           <td class="num">${calc ? (isUL ? `${calc.wire_sq}SQ / ${calc.wire_awg}` : `${calc.wire_sq} SQ`) : "-"}</td>
-          <td class="num" title="${esc(calc?.formula_trace || "")}">${calc ? `${calc.breaker_rating_a}A` : "-"}</td>
-          <td><button class="btn btn-danger-ghost" data-remove="${idx}" type="button">${t("btnDelete")}</button></td>
+          <td class="num" title="${(calc?.formula_trace || "")}">${calc ? `${calc.breaker_rating_a}A` : "-"}</td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-secondary btn-sm" data-detail="${idx}" type="button">${isKo ? "상세" : "Details"}</button>
+            <button class="btn btn-danger-ghost" data-remove="${idx}" type="button">${t("btnDelete")}</button></td>
         </tr>`;
-    })
-    .join("");
+    });
 
   const catalogListHtml = customCatalog.length
-    ? `
+    ? html`
       <div class="table-wrap" style="margin-top:10px;max-height:190px;overflow-y:auto">
         <table class="data-table">
           <thead>
@@ -99,25 +130,24 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
           <tbody>
             ${customCatalog
               .map(
-                (it) => `
+                (it) => html`
               <tr>
-                <td><span class="tag-pill">${esc(it.category)}</span></td>
-                <td>${esc(it.manufacturer)}</td>
-                <td class="mono" style="font-weight:700;color:var(--ok-green)">${esc(it.part_number)}</td>
-                <td class="num">${it.rated_value} ${it.category === "INVERTER" || it.category === "SERVO" ? "kW" : "A"}</td>
-                <td>${esc(it.spec)}</td>
+                <td><span class="tag-pill">${(it.category)}</span></td>
+                <td>${(it.manufacturer)}</td>
+                <td class="mono" style="font-weight:700;color:var(--ok-green)">${(it.part_number)}</td>
+                <td class="num">${it.rated_value} ${it.category === "INVERTER" || it.category === "SERVO" ? "kW" : it.category === "TRANSFORMER" ? "kVA" : "A"}${it.icu_ka ? ` · Icu ${it.icu_ka}kA` : ""}</td>
+                <td>${(it.spec)}</td>
                 <td class="num">₩${Number(it.unit_price_krw).toLocaleString()}</td>
-                <td><button class="btn btn-danger-ghost" data-del-cat="${esc(it.id)}" type="button">${t("btnDelete")}</button></td>
+                <td><button class="btn btn-danger-ghost" data-del-cat="${(it.id)}" type="button">${t("btnDelete")}</button></td>
               </tr>`
-              )
-              .join("")}
+              )}
           </tbody>
         </table>
       </div>`
-    : `<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted)">${t("catEmpty")}</p>`;
+    : html`<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted)">${t("catEmpty")}</p>`;
 
   const customMacrosHtml = customMacros.length
-    ? `
+    ? html`
       <div class="table-wrap" style="margin-top:10px">
         <table class="data-table">
           <thead>
@@ -133,26 +163,25 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
           <tbody>
             ${customMacros
               .map(
-                (cm) => `
+                (cm) => html`
               <tr>
-                <td class="mono" style="font-weight:700">${esc(cm.macro_code)}</td>
-                <td><span class="tag-pill">${esc(t("lt_" + cm.target_load_type))}</span></td>
-                <td class="mono" style="font-size:11.5px;color:var(--accent-blue)">${esc(cm.eplan_file)}</td>
-                <td class="mono">Var ${esc(cm.variant)} · ${esc(cm.representation_type)}</td>
-                <td>${esc(cm.name)}</td>
+                <td class="mono" style="font-weight:700">${(cm.macro_code)}</td>
+                <td><span class="tag-pill">${(t("lt_" + cm.target_load_type))}</span></td>
+                <td class="mono" style="font-size:11.5px;color:var(--accent-blue)">${(cm.eplan_file)}</td>
+                <td class="mono">Var ${(cm.variant)} · ${(cm.representation_type)}</td>
+                <td>${(cm.name)}</td>
                 <td style="white-space:nowrap">
                   <a class="btn btn-secondary btn-sm" href="${api.exportEmaUrl(project.id, cm.eplan_file)}" style="margin-right:4px">.ema XML</a>
-                  <button class="btn btn-danger-ghost" data-del-macro="${esc(cm.id)}" type="button">${t("btnDelete")}</button>
+                  <button class="btn btn-danger-ghost" data-del-macro="${(cm.id)}" type="button">${t("btnDelete")}</button>
                 </td>
               </tr>`
-              )
-              .join("")}
+              )}
           </tbody>
         </table>
       </div>`
-    : `<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted)">${isKo ? "등록된 사내 커스텀 .ema 매크로가 없습니다. 아래에서 등록하면 해당 부하유형의 EPLAN AML / 회로도 / .ema XML에 자동 매핑됩니다." : "No company custom .ema overrides yet. Add one below to override default EPLAN macro mappings across AML, schematics, and .ema XML exports."}</p>`;
+    : html`<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted)">${isKo ? "등록된 사내 커스텀 .ema 매크로가 없습니다. 아래에서 등록하면 해당 부하유형의 EPLAN AML / 회로도 / .ema XML에 자동 매핑됩니다." : "No company custom .ema overrides yet. Add one below to override default EPLAN macro mappings across AML, schematics, and .ema XML exports."}</p>`;
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">
@@ -160,24 +189,23 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             <h2 class="panel-title">${t("v1ProfileTitle")}</h2>
             <p class="panel-subtitle">${t("v1ProfileSub")}</p>
           </div>
-          <span class="tag-pill">${esc(project.id)}</span>
+          <span class="tag-pill">${(project.id)}</span>
         </div>
         <div class="panel-body">
           <div class="settings-grid">
             <div class="field-group">
               <label class="field-label" for="inpProjName">${t("lblProjectName")}</label>
-              <input id="inpProjName" class="input" value="${esc(project.name)}" />
+              <input id="inpProjName" class="input" value="${(project.name)}" />
             </div>
             <div class="field-group">
               <label class="field-label" for="inpClient">${t("lblClient")}</label>
-              <input id="inpClient" class="input" value="${esc(project.client)}" />
+              <input id="inpClient" class="input" value="${(project.client)}" />
             </div>
             <div class="field-group">
               <label class="field-label" for="selStandard">${t("lblStandard")}</label>
               <select id="selStandard" class="input">
                 ${["IEC 60204-1", "KS C IEC 60364", "UL 508A"]
-                  .map((s) => `<option value="${s}" ${project.settings.standard_profile === s ? "selected" : ""}>${s}</option>`)
-                  .join("")}
+                  .map((s) => html`<option value="${s}" ${project.settings.standard_profile === s ? "selected" : ""}>${s}</option>`)}
               </select>
             </div>
             <div class="field-group">
@@ -192,7 +220,11 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             </div>
             <div class="field-group">
               <label class="field-label" for="inpAmbient">${t("lblAmbient")}</label>
-              <input id="inpAmbient" class="input mono" type="number" min="15" max="50" value="${project.settings.ambient_temp_c}" />
+              <input id="inpAmbient" class="input mono" type="number" min="10" max="55" value="${project.settings.ambient_temp_c}" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="inpMaxTemp">${isKo ? "반내 최고 허용온도 (°C)" : "Max Internal Temp (°C)"}</label>
+              <input id="inpMaxTemp" class="input mono" type="number" min="25" max="60" value="${project.settings.max_internal_temp_c}" />
             </div>
             <div class="field-group">
               <label class="field-label" for="inpSpare">${t("lblSpare")}</label>
@@ -200,14 +232,22 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             </div>
             <div class="field-group">
               <label class="field-label" for="inpTxKva">${isKo ? "수전 변압기 (kVA · IEC 60909)" : "Supply Tx (kVA · IEC 60909)"}</label>
-              <input id="inpTxKva" class="input mono" type="number" min="50" max="5000" step="50" value="${project.settings.supply_transformer_kva || 500}" />
+              <input id="inpTxKva" class="input mono" type="number" min="50" max="5000" step="50" value="${project.settings.supply_transformer_kva}" />
             </div>
             <div class="field-group">
               <label class="field-label" for="inpTxZ">${isKo ? "변압기 %Z / 간선(m)" : "Tx %Z / Feeder (m)"}</label>
               <div style="display:flex;gap:6px">
-                <input id="inpTxZ" class="input mono" type="number" min="2" max="12" step="0.5" value="${project.settings.supply_impedance_pct || 4.5}" style="width:50%" title="Transformer %Z" />
-                <input id="inpFeederM" class="input mono" type="number" min="1" max="500" step="5" value="${project.settings.feeder_length_m || 25}" style="width:50%" title="Main Feeder Length (m)" />
+                <input id="inpTxZ" class="input mono" type="number" min="2" max="12" step="0.5" value="${project.settings.supply_impedance_pct}" style="width:50%" title="Transformer %Z" />
+                <input id="inpFeederM" class="input mono" type="number" min="1" max="500" step="5" value="${project.settings.feeder_length_m}" style="width:50%" title="Main Feeder Length (m)" />
               </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="inpFeederSq">${isKo ? "인입 간선 굵기 (SQ)" : "Supply Feeder (mm²)"}</label>
+              <input id="inpFeederSq" class="input mono" type="number" min="1.5" max="1000" step="any" value="${project.settings.feeder_sq_mm2 ?? ""}" placeholder="${isKo ? "미입력 시 계산값 가정" : "empty: calculated size assumed"}" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="inpSccr">${isKo ? "인증 SCCR (kA, UL 508A)" : "Certified SCCR (kA, UL 508A)"}</label>
+              <input id="inpSccr" class="input mono" type="number" min="0.1" max="200" step="any" value="${project.settings.declared_sccr_ka ?? ""}" placeholder="${isKo ? "시험·인증값이 있을 때만" : "only if tested or certified"}" />
             </div>
             <div class="field-group">
               <label class="field-label" for="selInstallType">${isKo ? "외함 설치형태 (IEC 60890)" : "Enclosure Install (IEC 60890)"}</label>
@@ -250,7 +290,7 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             </div>
             <div style="display:flex;gap:6px">
               <a class="btn btn-secondary btn-sm" href="${api.templateUrl("catalog_csv")}">${t("btnCatTpl")}</a>
-              ${customCatalog.length ? `<button id="btnClearCatalog" class="btn btn-danger-ghost" type="button">${t("btnReset")}</button>` : ""}
+              ${customCatalog.length ? html`<button id="btnClearCatalog" class="btn btn-danger-ghost" type="button">${t("btnReset")}</button>` : ""}
             </div>
           </div>
           <div class="panel-body">
@@ -267,7 +307,7 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
         <div class="panel-header">
           <div>
             <h2 class="panel-title">${isKo ? "표준 EPLAN 회로 매크로 라이브러리 (1-Click 모듈 조립)" : "Standard EPLAN Circuit Macro Library (1-Click Module Assembly)"}</h2>
-            <p class="panel-subtitle">${isKo ? "검증된 표준 전장·제어 모듈(.ema)을 클릭해 부하·I/O·BOM·회로도를 즉시 조립합니다." : "Insert standardized EPLAN circuit macros (.ema) with pre-configured protection, I/O, and BOM specs."}</p>
+            <p class="panel-subtitle">${isKo ? "자주 쓰는 전장·제어 회로를 클릭해 부하·I/O·BOM·회로도를 즉시 조립합니다." : "Insert standardized EPLAN circuit macros (.ema) with pre-configured protection, I/O, and BOM specs."}</p>
           </div>
           <span class="tag-pill">${macros.length} ${isKo ? "개 표준 매크로" : "Standard Macros"}</span>
         </div>
@@ -275,18 +315,17 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px">
             ${macros
               .map(
-                (m) => `
+                (m) => html`
               <div style="border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:10px 12px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                  <span class="tag-pill">${esc(m.category)}</span>
-                  <span class="mono" style="font-size:10.5px;color:var(--accent-blue)">${esc(m.eplan_file)}</span>
+                  <span class="tag-pill">${(m.category)}</span>
+                  <span class="mono" style="font-size:10.5px;color:var(--accent-blue)">${(m.eplan_file)}</span>
                 </div>
-                <strong style="font-size:13px">${esc(isKo ? m.name_ko : m.name_en)}</strong>
-                <span style="font-size:11.5px;color:var(--ink-secondary);flex:1">${esc(isKo ? m.description_ko : m.description_en)}</span>
-                <button class="btn btn-secondary btn-sm" data-apply-macro="${esc(m.macro_id)}" type="button">+ ${isKo ? "프로젝트에 삽입" : "Insert Macro"}</button>
+                <strong style="font-size:13px">${(isKo ? m.name_ko : m.name_en)}</strong>
+                <span style="font-size:11.5px;color:var(--ink-secondary);flex:1">${(isKo ? m.description_ko : m.description_en)}</span>
+                <button class="btn btn-secondary btn-sm" data-apply-macro="${(m.macro_id)}" type="button">+ ${isKo ? "프로젝트에 삽입" : "Insert Macro"}</button>
               </div>`
-              )
-              .join("")}
+              )}
           </div>
         </div>
       </div>
@@ -308,7 +347,7 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             <div class="field-group">
               <label class="field-label" for="emaLoadType">${isKo ? "대상 부하유형" : "Load Type"}</label>
               <select id="emaLoadType" class="input">
-                ${LOAD_TYPE_KEYS.map((k) => `<option value="${k}">${t("lt_" + k)}</option>`).join("")}
+                ${LOAD_TYPE_KEYS.map((k) => html`<option value="${k}">${t("lt_" + k)}</option>`)}
               </select>
             </div>
             <div class="field-group">
@@ -318,7 +357,7 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             <div class="field-group">
               <label class="field-label" for="emaVar">Variant</label>
               <select id="emaVar" class="input mono">
-                ${["A", "B", "C", "D", "E", "F"].map((v) => `<option value="${v}">${v}</option>`).join("")}
+                ${["A", "B", "C", "D", "E", "F"].map((v) => html`<option value="${v}">${v}</option>`)}
               </select>
             </div>
             <div class="field-group">
@@ -338,21 +377,18 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
             <p class="panel-subtitle">${t("v1LoadListSub")}</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button id="btnAddMotorInv" class="btn btn-secondary btn-sm" type="button">${t("btnAddInv")}</button>
-            <button id="btnAddServo" class="btn btn-secondary btn-sm" type="button">${t("btnAddServo")}</button>
-            <button id="btnAddHeater" class="btn btn-secondary btn-sm" type="button">${t("btnAddHeater")}</button>
-            <button id="btnAddSolenoid" class="btn btn-secondary btn-sm" type="button">${t("btnAddSol")}</button>
-            <button id="btnAddSafety" class="btn btn-secondary btn-sm" type="button">${t("btnAddSafety")}</button>
+            ${LOAD_TYPE_KEYS.map((k) => html`<button class="btn btn-secondary btn-sm" data-add-load="${k}" type="button">+ ${t("lt_" + k)}</button>`)}
           </div>
         </div>
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table load-table">
             <thead>
               <tr>
                 <th>${t("thTag")}</th>
                 <th>${t("thName")}</th>
                 <th>${t("thType")}</th>
                 <th class="num">${t("thKw")}</th>
+                <th>${isKo ? "전압" : "Voltage"}</th>
                 <th class="num">${t("thQty")}</th>
                 <th class="num">${t("thCable")}</th>
                 <th>${t("thOptions")}</th>
@@ -369,23 +405,44 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
     </div>
   `;
 
+  const value = (id) => container.querySelector(`#${id}`).value.trim();
   const commitSettings = () => {
-    const next = structuredClone(project);
-    next.name = container.querySelector("#inpProjName").value.trim() || next.name;
-    next.client = container.querySelector("#inpClient").value.trim();
-    next.settings.standard_profile = container.querySelector("#selStandard").value;
-    next.settings.power_system = container.querySelector("#selPowerSys").value;
-    next.settings.ambient_temp_c = Number(container.querySelector("#inpAmbient").value) || 35;
-    next.settings.io_spare_ratio = Math.max(0, Math.min(0.5, (Number(container.querySelector("#inpSpare").value) || 20) / 100));
-    next.settings.supply_transformer_kva = Math.max(50, Number(container.querySelector("#inpTxKva").value) || 500);
-    next.settings.supply_impedance_pct = Math.max(2, Math.min(12, Number(container.querySelector("#inpTxZ").value) || 4.5));
-    next.settings.feeder_length_m = Math.max(1, Number(container.querySelector("#inpFeederM").value) || 25);
-    next.settings.enclosure_install_type = container.querySelector("#selInstallType").value;
-    onUpdateProject(next);
+    const form = {
+      name: value("inpProjName"),
+      client: value("inpClient"),
+      standard: value("selStandard"),
+      power: value("selPowerSys"),
+      spare: value("inpSpare"),
+      feederSq: value("inpFeederSq"),
+      sccr: value("inpSccr"),
+      install: value("selInstallType"),
+      numbers: Object.entries(SETTING_INPUTS).map(([id, key]) => [key, value(id)]),
+    };
+    onUpdateProject((next) => {
+      const s = next.settings;
+      const before = supplyOf(s);
+      next.name = form.name || next.name;
+      next.client = form.client;
+      s.standard_profile = form.standard;
+      s.power_system = form.power;
+      s.enclosure_install_type = form.install;
+      // Out-of-range numbers are refused by the server with a message instead of being changed silently
+      if (form.spare !== "") s.io_spare_ratio = Number(form.spare) / 100;
+      for (const [key, text] of form.numbers) if (text !== "") s[key] = Number(text);
+      s.feeder_sq_mm2 = form.feederSq === "" ? null : Number(form.feederSq);
+      s.declared_sccr_ka = form.sccr === "" ? null : Number(form.sccr);
+      // Loads connected directly to the supply follow a change of the supply voltage
+      const after = supplyOf(s);
+      for (const load of next.loads) {
+        if (!POWER_TYPES.includes(load.load_type) || load.voltage !== before.voltage) continue;
+        load.voltage = after.voltage;
+        load.phases = Math.min(load.phases, after.phases);
+      }
+    });
   };
 
-  ["#inpProjName", "#inpClient", "#selStandard", "#selPowerSys", "#inpAmbient", "#inpSpare", "#inpTxKva", "#inpTxZ", "#inpFeederM", "#selInstallType"].forEach((sel) => {
-    container.querySelector(sel).addEventListener("change", commitSettings);
+  ["inpProjName", "inpClient", "selStandard", "selPowerSys", "inpSpare", "inpFeederSq", "inpSccr", "selInstallType", ...Object.keys(SETTING_INPUTS)].forEach((id) => {
+    container.querySelector(`#${id}`).addEventListener("change", commitSettings);
   });
 
   container.querySelector("#btnSaveCustomMacro").addEventListener("click", async () => {
@@ -440,10 +497,19 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
       showToast(isKo ? "Excel(.xlsx) 또는 CSV 부하표 파일을 선택하세요." : "Please select an Excel (.xlsx) or CSV load schedule file.");
       return;
     }
+    const mode = container.querySelector("#selImportMode").value;
+    if (mode === "replace" && project.loads.length) {
+      const ok = await askConfirm(
+        isKo ? "기존 부하를 모두 바꿀까요?" : "Replace every existing load?",
+        isKo ? `현재 부하 ${project.loads.length}건이 삭제되고 파일 내용으로 바뀝니다.` : `The current ${project.loads.length} loads are removed and replaced by the file.`,
+        isKo ? "바꾸기" : "Replace"
+      );
+      if (!ok) return;
+    }
     try {
-      const mode = container.querySelector("#selImportMode").value;
       const res = await api.importLoadsFile(project.id, file, mode);
       showToast(isKo ? `부하표 임포트 완료 (${res.imported_count}개 유닛)` : `Imported ${res.imported_count} load units.`);
+      showNotice(isKo ? `부하표 가져오기: 확인할 항목 (제외 ${res.skipped_rows}행)` : `Load import: items to check (${res.skipped_rows} rows skipped)`, res.warnings);
       await onReloadDesign(res.design);
     } catch (err) {
       showToast(err.message);
@@ -459,6 +525,7 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
     try {
       const res = await api.importCatalogFile(file, project.tenant_id);
       showToast(isKo ? `사내 부품 DB ${res.imported_count}건 등록 완료` : `Registered ${res.imported_count} custom catalog items.`);
+      showNotice(isKo ? "부품 DB 가져오기: 확인할 항목" : "Catalog import: items to check", res.warnings);
       await onReloadDesign();
     } catch (err) {
       showToast(err.message);
@@ -468,16 +535,30 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
   const btnClear = container.querySelector("#btnClearCatalog");
   if (btnClear) {
     btnClear.addEventListener("click", async () => {
-      await api.deleteCustomCatalogItem("__ALL__", project.tenant_id);
-      showToast(isKo ? "사내 부품 DB를 초기화했습니다." : "Cleared custom company catalog.");
-      await onReloadDesign();
+      const ok = await askConfirm(
+        isKo ? "사내 부품 DB를 모두 삭제할까요?" : "Delete the whole company catalog?",
+        isKo ? `조직 전체가 쓰는 부품 ${customCatalog.length}건이 삭제되고, 모든 프로젝트의 선정 결과가 바뀔 수 있습니다.` : `${customCatalog.length} items used by the whole organization are deleted. Selections in every project may change.`,
+        t("btnDelete")
+      );
+      if (!ok) return;
+      try {
+        await api.deleteCustomCatalogItem("__ALL__", project.tenant_id);
+        showToast(isKo ? "사내 부품 DB를 초기화했습니다." : "Cleared custom company catalog.");
+        await onReloadDesign();
+      } catch (err) {
+        showToast(err.message);
+      }
     });
   }
 
   container.querySelectorAll("[data-del-cat]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api.deleteCustomCatalogItem(btn.dataset.delCat);
-      await onReloadDesign();
+      try {
+        await api.deleteCustomCatalogItem(btn.dataset.delCat);
+        await onReloadDesign();
+      } catch (err) {
+        showToast(err.message);
+      }
     });
   });
 
@@ -495,66 +576,124 @@ export async function renderLoadsView(container, design, onUpdateProject, onRelo
     });
   });
 
+  // Loads are found by id: the list may have changed while an earlier edit was being saved
+  const editLoad = (idx, change) => {
+    const { id } = project.loads[idx];
+    onUpdateProject((next) => {
+      const load = next.loads.find((u) => u.id === id);
+      if (load) change(load);
+    });
+  };
+
+  const changeType = (load, type) => {
+    load.load_type = type;
+    if (!POWER_TYPES.includes(type)) {
+      Object.assign(load, { power_kw: 0, voltage: 24, phases: 0 });
+      if (type === "safety_circuit") load.safety_level ||= "PLd";
+      return;
+    }
+    if (load.phases === 0) Object.assign(load, type === "servo" ? { voltage: 220, phases: 1 } : supply);
+    if (type === "heater") Object.assign(load, { power_factor: 1, efficiency: 1 });
+  };
+
   container.querySelectorAll("[data-field]").forEach((el) => {
     el.addEventListener("change", () => {
-      const idx = Number(el.dataset.idx);
-      const field = el.dataset.field;
-      const next = structuredClone(project);
-      const item = next.loads[idx];
-      if (!item) return;
+      const { field } = el.dataset;
+      const text = el.value.trim();
+      const { checked } = el;
+      editLoad(Number(el.dataset.idx), (load) => {
+        if (el.type === "checkbox") load[field] = checked;
+        else if (el.type === "number") load[field] = text === "" ? load[field] : Number(text);
+        else if (field === "supply") [load.voltage, load.phases] = text.split("/").map(Number);
+        else if (field === "load_type") changeType(load, text);
+        else load[field] = text;
+      });
+    });
+  });
 
-      if (el.type === "checkbox") item[field] = el.checked;
-      else if (field === "power_kw" || field === "cable_length_m") item[field] = Math.max(0, Number(el.value) || 0);
-      else if (field === "quantity") item[field] = Math.max(1, parseInt(el.value, 10) || 1);
-      else {
-        item[field] = el.value;
-        if (field === "load_type") {
-          if (["solenoid_group", "sensor_group", "safety_circuit"].includes(el.value)) {
-            item.power_kw = 0; item.voltage = 24; item.phases = 0;
-            if (el.value === "safety_circuit" && !item.safety_level) item.safety_level = "PLd";
-          } else if (el.value === "servo") {
-            item.power_kw = item.power_kw || 0.75; item.voltage = 220; item.phases = 1;
-          } else {
-            item.power_kw = item.power_kw || 1.5; item.voltage = 380; item.phases = 3;
-          }
-        }
-      }
-      onUpdateProject(next);
+  container.querySelectorAll("[data-detail]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.dataset.detail);
+      const load = project.loads[idx];
+      const power = POWER_TYPES.includes(load.load_type);
+      const v = await askForm({
+        title: `${load.tag} · ${load.name}`,
+        fields: [
+          ...(power
+            ? [
+                { name: "power_factor", label: isKo ? "역률 (명판값)" : "Power factor (nameplate)", type: "number", value: load.power_factor, required: true },
+                { name: "efficiency", label: isKo ? "효율 (명판값)" : "Efficiency (nameplate)", type: "number", value: load.efficiency, required: true },
+                { name: "demand_factor", label: isKo ? "수용률 (0.1 초과, 1 이하)" : "Demand factor (above 0.1, up to 1)", type: "number", value: load.demand_factor, required: true },
+              ]
+            : []),
+          {
+            name: "notes",
+            label: isKo ? "비고" : "Notes",
+            type: "textarea",
+            value: load.notes,
+            hint: load.notes.includes("[가정]") ? (isKo ? "값을 확인했으면 [가정] 문구를 지우세요. 검증 경고에서 빠집니다." : "Once the value is confirmed, delete the [가정] text to clear the warning.") : "",
+          },
+        ],
+        submitLabel: isKo ? "저장" : "Save",
+      });
+      if (!v) return;
+      editLoad(idx, (next) => {
+        next.notes = v.notes.trim();
+        if (power) for (const key of ["power_factor", "efficiency", "demand_factor"]) next[key] = Number(v[key]);
+      });
     });
   });
 
   container.querySelectorAll("[data-remove]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = structuredClone(project);
-      next.loads.splice(Number(btn.dataset.remove), 1);
-      onUpdateProject(next);
+    btn.addEventListener("click", async () => {
+      const { id, tag, name } = project.loads[Number(btn.dataset.remove)];
+      if (!(await askConfirm(isKo ? "이 부하를 삭제할까요?" : "Delete this load?", `${tag} · ${name}`, t("btnDelete")))) return;
+      onUpdateProject((next) => {
+        next.loads = next.loads.filter((u) => u.id !== id);
+      });
     });
   });
 
-  const addPreset = (preset) => {
-    const next = structuredClone(project);
-    next.loads.push({
-      id: `u_${Date.now().toString(36)}_${next.loads.length + 1}`,
-      cable_length_m: 15, power_factor: 0.85, efficiency: 0.88, demand_factor: 0.85,
-      has_surge_suppressor: true, has_emi_filter: true, notes: "",
-      ...preset,
+  // The dialog asks for the engineering values, so a new load never starts with invented ones
+  container.querySelectorAll("[data-add-load]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const type = btn.dataset.addLoad;
+      const power = POWER_TYPES.includes(type);
+      const v = await askForm({
+        title: `+ ${t("lt_" + type)}`,
+        fields: [
+          { name: "tag", label: t("thTag"), value: uniqueTag(project.loads, TAG_PREFIX[type]), required: true },
+          { name: "name", label: t("thName"), required: true },
+          ...(power ? [{ name: "power_kw", label: t("thKw"), type: "number", required: true }] : []),
+          { name: "quantity", label: t("thQty"), type: "number", value: 1, required: true },
+          { name: "cable_length_m", label: t("thCable"), type: "number", required: true },
+          ...(type === "safety_circuit" ? [{ name: "safety_level", label: "PL", options: ["PLc", "PLd", "PLe"].map((x) => [x, x]), value: "PLd", hint: isKo ? "위험성 평가(ISO 13849-1)로 정한 요구 등급" : "Required level from the risk assessment (ISO 13849-1)" }] : []),
+        ],
+        submitLabel: isKo ? "추가" : "Add",
+        onSubmit: (form) => {
+          if (project.loads.some((u) => u.tag === form.tag.trim())) throw new Error(isKo ? "이미 있는 태그입니다." : "This tag already exists.");
+          return form;
+        },
+      });
+      if (!v) return;
+      const resistive = type === "heater";
+      onUpdateProject((next) => {
+        next.loads.push({
+          id: `u_${crypto.getRandomValues(new Uint32Array(2)).join("")}`,
+          tag: v.tag.trim(),
+          name: v.name.trim(),
+          load_type: type,
+          power_kw: power ? Number(v.power_kw) : 0,
+          quantity: Number(v.quantity),
+          cable_length_m: Number(v.cable_length_m),
+          ...(!power ? { voltage: 24, phases: 0 } : type === "servo" ? { voltage: 220, phases: 1 } : supply),
+          power_factor: resistive ? 1 : 0.85,
+          efficiency: resistive ? 1 : 0.88,
+          demand_factor: 0.85,
+          safety_level: v.safety_level ?? null,
+          notes: "",
+        });
+      });
     });
-    onUpdateProject(next);
-  };
-
-  container.querySelector("#btnAddMotorInv").addEventListener("click", () =>
-    addPreset({ tag: `INV_${project.loads.length + 1}`, name: isKo ? "신규 컨베이어 인버터" : "Conveyor VFD Motor", load_type: "motor_inv", power_kw: 1.5, quantity: 1, voltage: 380, phases: 3 })
-  );
-  container.querySelector("#btnAddServo").addEventListener("click", () =>
-    addPreset({ tag: `SRV_${project.loads.length + 1}`, name: isKo ? "신규 AC 서보 축" : "AC Servo Axis", load_type: "servo", power_kw: 0.75, quantity: 1, voltage: 220, phases: 1 })
-  );
-  container.querySelector("#btnAddHeater").addEventListener("click", () =>
-    addPreset({ tag: `HTR_${project.loads.length + 1}`, name: isKo ? "신규 공정 히터" : "Process Heater Zone", load_type: "heater", power_kw: 3.0, quantity: 1, voltage: 380, phases: 3, power_factor: 1.0, efficiency: 1.0 })
-  );
-  container.querySelector("#btnAddSolenoid").addEventListener("click", () =>
-    addPreset({ tag: `SOL_${project.loads.length + 1}`, name: isKo ? "신규 솔레노이드 그룹" : "Pneumatic Solenoid Group", load_type: "solenoid_group", power_kw: 0, quantity: 8, voltage: 24, phases: 0 })
-  );
-  container.querySelector("#btnAddSafety").addEventListener("click", () =>
-    addPreset({ tag: "SAFETY_01", name: isKo ? "비상정지 안전 회로" : "E-Stop Safety Circuit", load_type: "safety_circuit", power_kw: 0, quantity: 2, voltage: 24, phases: 0, safety_level: "PLd" })
-  );
+  });
 }

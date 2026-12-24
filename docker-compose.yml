@@ -1,29 +1,35 @@
+# Shared company server: nginx (HTTPS) -> API -> PostgreSQL. Copy .env.example to .env and fill it in first.
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: panelcraft-ai-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-panelcraft}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-panelcraft_secret}
-      POSTGRES_DB: ${POSTGRES_DB:-panelcraft}
+      POSTGRES_USER: panelcraft
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: panelcraft
     volumes:
       - panelcraft_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U panelcraft"]
+      test: ["CMD-SHELL", "pg_isready -U panelcraft -d panelcraft"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   panelcraft-api:
     build: .
-    container_name: panelcraft-ai-saas
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      - PANELCRAFT_DB_PATH=/data/panelcraft.db
-      - DATABASE_URL=${DATABASE_URL:-postgresql://panelcraft:panelcraft_secret@postgres:5432/panelcraft}
+      DATABASE_URL: postgresql://panelcraft:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/panelcraft
+      PANELCRAFT_AUTH_REQUIRED: "true"
+      PANELCRAFT_JWT_SECRET: ${PANELCRAFT_JWT_SECRET:?set PANELCRAFT_JWT_SECRET in .env}
+      PANELCRAFT_ADMIN_EMAIL: ${PANELCRAFT_ADMIN_EMAIL:?set PANELCRAFT_ADMIN_EMAIL in .env}
+      PANELCRAFT_ADMIN_PASSWORD: ${PANELCRAFT_ADMIN_PASSWORD:?set PANELCRAFT_ADMIN_PASSWORD in .env}
+      # Port 8000 is not published, so the only client is nginx, which overwrites X-Forwarded-For.
+      # Never publish port 8000 with this setting: callers could then fake their address.
+      FORWARDED_ALLOW_IPS: "*"
+      TZ: ${TZ:-Asia/Seoul}
     volumes:
       - panelcraft_data:/data
     depends_on:
@@ -34,14 +40,16 @@ services:
 
   nginx:
     image: nginx:1.27-alpine
-    container_name: panelcraft-ai-proxy
     restart: unless-stopped
     ports:
-      - "80:80"
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
     volumes:
       - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/certs:/etc/nginx/certs:ro
     depends_on:
-      - panelcraft-api
+      panelcraft-api:
+        condition: service_healthy
 
 volumes:
   panelcraft_data:

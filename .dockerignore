@@ -1,0 +1,14 @@
+.git
+.github
+**/__pycache__
+*.db
+*.db-*
+*.db.lock
+.env
+deploy/certs
+desktop
+mobile
+dist
+build
+screenshots
+tests

@@ -60,11 +60,11 @@ class LoadUnit(BaseModel):
     tag: str = Field(..., description="Functional unit tag e.g. CONV_01")
     name: str = Field(..., description="Descriptive Korean/English name")
     load_type: LoadType
-    power_kw: float = Field(default=0.0, ge=0.0, description="Rated power in kW")
-    quantity: int = Field(default=1, ge=1, description="Number of identical channels or sub-loads")
-    voltage: int = Field(default=380, description="Operating voltage (480, 440, 380, 220, 24)")
-    phases: int = Field(default=3, description="3 for 3-phase, 1 for 1-phase, 0 for DC")
-    cable_length_m: float = Field(default=15.0, ge=1.0, description="Cable run length in meters")
+    power_kw: float = Field(default=0.0, ge=0.0, le=5000.0, description="Rated power in kW")
+    quantity: int = Field(default=1, ge=1, le=1000, description="Number of identical channels or sub-loads")
+    voltage: int = Field(default=380, ge=5, le=1000, description="Operating voltage (480, 440, 380, 220, 24)")
+    phases: int = Field(default=3, ge=0, le=3, description="3 for 3-phase, 1 for 1-phase, 0 for DC")
+    cable_length_m: float = Field(default=15.0, ge=1.0, le=5000.0, description="Cable run length in meters")
     power_factor: float = Field(default=0.85, gt=0.1, le=1.0)
     efficiency: float = Field(default=0.88, gt=0.1, le=1.0)
     demand_factor: float = Field(default=0.85, gt=0.1, le=1.0)
@@ -86,6 +86,14 @@ class ProjectSettings(BaseModel):
     supply_transformer_kva: float = Field(default=500.0, ge=50.0, le=5000.0)
     supply_impedance_pct: float = Field(default=4.5, ge=2.0, le=12.0)
     feeder_length_m: float = Field(default=25.0, ge=1.0, le=500.0)
+    feeder_sq_mm2: Optional[float] = Field(
+        default=None, ge=1.5, le=1000.0,
+        description="Actual supply feeder cross-section. When empty the calculated main cable size is assumed.",
+    )
+    declared_sccr_ka: Optional[float] = Field(
+        default=None, gt=0.0, le=200.0,
+        description="Tested/certified panel SCCR (UL 508A SB) that replaces the conservative default.",
+    )
     enclosure_install_type: Literal["freestanding_all_open", "wall_mounted", "bayed_side_by_side"] = "freestanding_all_open"
 
 
@@ -101,7 +109,7 @@ class Project(BaseModel):
         default_factory=dict,
         description="Custom user-dragged 2D mounting plate coordinates {tag: {x_mm, y_mm}}",
     )
-    updated_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    updated_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="milliseconds"))
 
 
 class CustomCatalogItem(BaseModel):
@@ -109,10 +117,11 @@ class CustomCatalogItem(BaseModel):
 
     id: str
     tenant_id: str = "TENANT-KBAT"
-    category: Literal["MCCB", "MC", "INVERTER", "SERVO", "SMPS"]
+    category: Literal["MCCB", "MC", "INVERTER", "SERVO", "SMPS", "TRANSFORMER"]
     manufacturer: str
     part_number: str
-    rated_value: float = Field(..., description="Rated Amps (MCCB/MC/SMPS) or Rated kW (INVERTER/SERVO)")
+    rated_value: float = Field(..., gt=0, description="Rated A (MCCB/MC/SMPS), kW (INVERTER/SERVO) or kVA (TRANSFORMER)")
+    icu_ka: Optional[float] = Field(default=None, ge=0, description="MCCB breaking capacity Icu at the system voltage")
     spec: str
     unit_price_krw: int = Field(default=0, ge=0)
     lead_time_days: int = Field(default=3, ge=0)
@@ -125,6 +134,17 @@ class LoadCalculationResult(BaseModel):
     name: str
     load_type: LoadType
     iec_device_tag: str
+    quantity: int = 1
+    voltage_v: int = 0
+    phases: int = 3
+    source_tag: str = Field(default="-Q0", description="Upstream supply: -Q0 (mains), -T1 (220V transformer) or -G1 (DC24V)")
+    breaker_tags: list[str] = Field(default_factory=list)
+    contactor_tags: list[str] = Field(default_factory=list)
+    overload_tags: list[str] = Field(default_factory=list)
+    drive_tags: list[str] = Field(default_factory=list)
+    filter_tags: list[str] = Field(default_factory=list)
+    device_tags: list[str] = Field(default_factory=list)
+    wire_iz_a: float = 0.0
     eplan_macro: str = "EPLAN_M_GENERIC.ema"
     eplan_macro_variant: str = "A"
     rated_current_a: float
@@ -143,6 +163,17 @@ class LoadCalculationResult(BaseModel):
     formula_trace: str = ""
 
 
+class SelectionIssue(BaseModel):
+    """A component that could not be selected from the available catalogs."""
+
+    tag: str
+    category: str
+    required: float
+    available_max: float
+    unit: str
+    message: str
+
+
 class SelectivityBranchItem(BaseModel):
     """IEC 60909 branch fault level & IEC 60364-5-53 upstream/downstream breaker selectivity."""
 
@@ -157,6 +188,9 @@ class SelectivityBranchItem(BaseModel):
     selectivity_ratio: float
     coordination_status: Literal["TOTAL", "PARTIAL", "NON_SELECTIVE"]
     breaking_ok: bool
+    ik1_min_end_a: Optional[float] = Field(
+        default=None, description="Minimum line-to-PE fault current at the load end (directly fed circuits only)"
+    )
     note: str = ""
 
 
@@ -176,7 +210,19 @@ class ThermalAnalysis(BaseModel):
     cooling_mode: Literal["NATURAL", "FILTER_FAN", "PANEL_AC"]
     recommended_cooling_part: str
     recommended_cooling_capacity_w: int
+    cooling_unit_count: int = 1
     thermal_margin_c: float
+
+
+class PlateDevice(BaseModel):
+    """A device on the mounting plate that is not a branch breaker, contactor or drive of a load."""
+
+    tag: str
+    label: str
+    part_number: str
+    kind: Literal["breaker", "contactor", "safety_relay", "transformer", "emi_filter", "circuit_protector", "relay"]
+    rating: float = Field(default=0.0, description="A, or kVA for a transformer; selects the typical outline")
+    heat_w: float = 0.0
 
 
 class PowerSummary(BaseModel):
@@ -192,7 +238,19 @@ class PowerSummary(BaseModel):
     main_wire_sq: float
     main_wire_awg: str = "10 AWG"
     panel_sccr_ka: int = 18
+    sccr_basis: str = ""
     ik3_main_ka: float = 0.0
+    ik3_upper_bound_ka: float = 0.0
+    feeder_sq_used_mm2: float = 0.0
+    feeder_sq_assumed: bool = True
+    selection_issues: list[SelectionIssue] = Field(default_factory=list)
+    plate_devices: list[PlateDevice] = Field(default_factory=list)
+    main_wire_iz_a: float = 0.0
+    safety_contactor_part: Optional[str] = None
+    safety_contactor_tags: list[str] = Field(default_factory=list)
+    smps_feed: str = "-Q0"
+    smps_input_v: int = 220
+    reference_part_count: int = 0
     ip_peak_ka: float = 0.0
     ik1_min_ka: float = 0.0
     main_breaking_margin_pct: float = 0.0
@@ -224,7 +282,8 @@ class BomItem(BaseModel):
     unit_price_krw: int
     total_price_krw: int
     lead_time_days: int
-    lifecycle_status: str = "Active"
+    lifecycle_status: str = "참고품목 (형번·단가 확인 필요)"
+    source: Literal["company", "reference", "unselected", "calculated"] = "reference"
 
 
 class PlcModule(BaseModel):
@@ -250,6 +309,8 @@ class PlcChannel(BaseModel):
     unit_tag: str
     signal_name: str
     voltage: str = "DC 24V"
+    role: str = ""
+    symbol: str = ""
 
 
 class TerminalRow(BaseModel):
@@ -296,7 +357,7 @@ class LayoutComponent(BaseModel):
 
 
 class LayoutIssue(BaseModel):
-    severity: Literal["ERROR", "WARNING"]
+    severity: Literal["ERROR", "WARNING", "INFO"]
     code: str
     targets: list[str]
     message: str
@@ -324,6 +385,7 @@ class PanelLayout(BaseModel):
     layout_issues: list[LayoutIssue] = Field(default_factory=list)
     wire_length_summary: list[WireLengthEstimate] = Field(default_factory=list)
     total_panel_wire_m: float = 0.0
+    duct_ys_mm: list[float] = Field(default_factory=list)
     svg: str
     svg_thermal: str
 
@@ -342,6 +404,7 @@ class ComputedDesign(BaseModel):
     rule_checks: list[RuleCheckItem]
     schematic_sheets: list[SchematicSheet]
     panel_layout: PanelLayout
+    document_status: str = Field(default="작업본 (미발행)", description="Printed on every exported document")
 
 
 class RevisionRecord(BaseModel):
@@ -356,13 +419,18 @@ class RevisionRecord(BaseModel):
     total_io_points: int
     error_count: int
     snapshot_json: dict[str, Any]
+    waiver_reason: str = Field(default="", description="Why the design was released despite open ERROR findings")
+    released_by: str = ""
+    released_at: str = ""
+    has_design: bool = Field(default=False, description="The computed design was archived with this revision")
 
 
 class LlmConfig(BaseModel):
     provider: LlmProvider = "builtin"
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
-    api_key: str = ""
+    api_key: str = Field(default="", description="Write-only: the API never returns a stored key")
+    api_key_set: bool = False
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
     timeout_sec: int = Field(default=25, ge=5, le=120)
 
@@ -481,10 +549,21 @@ class UserPublic(BaseModel):
 
 class AuthRegisterRequest(BaseModel):
     email: str
-    password: str = Field(..., min_length=6)
+    password: str
     full_name: str
     role: UserRole = "designer"
     tenant_id: str = "TENANT-KBAT"
+
+
+class UserUpdateRequest(BaseModel):
+    role: Optional[UserRole] = None
+    full_name: Optional[str] = None
+    new_password: Optional[str] = None
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
 
 
 class AuthLoginRequest(BaseModel):

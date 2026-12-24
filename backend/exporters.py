@@ -8,15 +8,67 @@ import uuid
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
+from backend.engine.io_plc import build_st_program
 from backend.engine.layout import export_layout_dxf
 from backend.engine.schematic import export_dxf
 from backend.models import ComputedDesign
+from backend.version import get_app_version
+
+
+class _CsvBuffer:
+    """CSV writer whose text cells are never evaluated by Excel (``=A1+P1``, ``-Q0``, ``+24V``, ``@...``).
+
+    IEC tags legitimately start with ``=``, ``+`` or ``-``; a leading apostrophe marks the cell as text. Files that other
+    software imports (EPLAN parts, label printers) use ``spreadsheet=False`` so that tags stay byte-exact.
+    """
+
+    def __init__(self, spreadsheet: bool = True) -> None:
+        self._buf = io.StringIO()
+        self._writer = csv.writer(self._buf)
+        self._spreadsheet = spreadsheet
+
+    def writerow(self, row: list) -> None:
+        self._writer.writerow([self._cell(v) for v in row])
+
+    def _cell(self, value: object) -> object:
+        if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            if self._spreadsheet and value != "-":
+                return "'" + value
+        return value
+
+    def text(self) -> str:
+        return "\ufeff" + self._buf.getvalue()
+
+
+BOM_SOURCE_LABEL = {
+    "company": "사내 카탈로그",
+    "reference": "내장 참고품목 (형번·단가 확인 필요)",
+    "unselected": "미선정",
+    "calculated": "계산값",
+}
+
+
+def review_notes(design: ComputedDesign) -> list[str]:
+    """What a reader must know before treating the document as final."""
+    s = design.power_summary
+    errors = [r for r in design.rule_checks if r.severity == "ERROR"]
+    warnings = [r for r in design.rule_checks if r.severity == "WARNING"]
+    notes = []
+    if errors:
+        notes.append(f"미해결 ERROR {len(errors)}건: 제작·발주에 사용할 수 없습니다. ({', '.join(sorted({r.rule_id for r in errors}))})")
+    if warnings:
+        notes.append(f"확인이 필요한 WARNING {len(warnings)}건 ({', '.join(sorted({r.rule_id for r in warnings}))})")
+    if s.selection_issues:
+        notes.append(f"용량에 맞는 기기를 찾지 못한 항목 {len(s.selection_issues)}건은 '미선정'으로 표시했습니다.")
+    if s.reference_part_count:
+        notes.append(f"BOM {s.reference_part_count}개 품목은 내장 참고 카탈로그에서 골랐습니다. 형번·정격·단가를 제조사 자료로 확인하세요.")
+    notes.append("자동 계산 결과이며, 자격 있는 엔지니어의 검토와 서명을 대신하지 않습니다.")
+    return notes
 
 
 def export_bom_csv(design: ComputedDesign) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["No", "Category", "IEC Tags", "Manufacturer", "Part Number", "Specification", "Status", "Qty", "Unit", "Unit Price (KRW)", "Total Price (KRW)", "Lead Time (Days)"])
+    writer = _CsvBuffer()
+    writer.writerow(["No", "Category", "IEC Tags", "Manufacturer", "Part Number", "Specification", "Status", "Source", "Qty", "Unit", "Unit Price (KRW)", "Total Price (KRW)", "Lead Time (Days)"])
     for b in design.bom:
         writer.writerow([
             b.line_no,
@@ -26,20 +78,25 @@ def export_bom_csv(design: ComputedDesign) -> str:
             b.part_number,
             b.spec,
             b.lifecycle_status,
+            BOM_SOURCE_LABEL.get(b.source, b.source),
             b.quantity,
             b.unit,
             b.unit_price_krw,
             b.total_price_krw,
             b.lead_time_days,
         ])
-    writer.writerow(["", "", "", "", "", "TOTAL", "", "", "", "", design.bom_total_krw, ""])
-    return "\ufeff" + buf.getvalue()
+    unpriced = sum(1 for b in design.bom if b.unit_price_krw == 0)
+    total_label = f"TOTAL (단가 미확정 {unpriced}건 제외)" if unpriced else "TOTAL"
+    writer.writerow(["", "", "", "", "", total_label, "", "", "", "", "", design.bom_total_krw, ""])
+    writer.writerow(["", "NOTE", "", "", "", f"문서 상태: {design.document_status}"])
+    for note in review_notes(design):
+        writer.writerow(["", "NOTE", "", "", "", note])
+    return writer.text()
 
 
 def export_io_csv(design: ComputedDesign) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["IO Type", "PLC Address", "Rack Slot", "Point", "Terminal", "Wire No", "Unit Tag", "Signal Name", "Voltage"])
+    writer = _CsvBuffer()
+    writer.writerow(["IO Type", "PLC Address", "Rack Slot", "Point", "Terminal", "Wire No", "Unit Tag", "Signal Name", "Voltage", "Symbol"])
     for ch in design.plc_channels:
         writer.writerow([
             ch.io_type,
@@ -51,17 +108,17 @@ def export_io_csv(design: ComputedDesign) -> str:
             ch.unit_tag,
             ch.signal_name,
             ch.voltage,
+            ch.symbol,
         ])
-    return "\ufeff" + buf.getvalue()
+    return writer.text()
 
 
 def export_terminals_csv(design: ComputedDesign) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
+    writer = _CsvBuffer()
     writer.writerow(["Strip", "Terminal No", "Wire No", "SQ (mm2)", "Color", "From Device", "To Device", "Signal"])
     for t in design.terminals:
         writer.writerow([t.strip, t.terminal_no, t.wire_number, t.wire_sq, t.wire_color, t.from_device, t.to_device, t.signal])
-    return "\ufeff" + buf.getvalue()
+    return writer.text()
 
 
 def export_eplan_aml(design: ComputedDesign) -> str:
@@ -93,7 +150,7 @@ def export_eplan_aml(design: ComputedDesign) -> str:
     ET.SubElement(writer_hdr, "WriterName").text = "PanelCraft AI SSOT Engine"
     ET.SubElement(writer_hdr, "WriterID").text = "PanelCraft-AI"
     ET.SubElement(writer_hdr, "WriterVendor").text = "PanelCraft"
-    ET.SubElement(writer_hdr, "WriterVersion").text = "0.2.0"
+    ET.SubElement(writer_hdr, "WriterVersion").text = get_app_version()
 
     ih = ET.SubElement(caex, "InstanceHierarchy", {"Name": f"PanelCraft_{p.id}"})
     panel_el = ET.SubElement(ih, "InternalElement", {"Name": "=A1+P1", "ID": _uid()})
@@ -152,7 +209,8 @@ def export_eplan_aml(design: ComputedDesign) -> str:
             _add_attr(ch_el, "LogicalAddress", ch.plc_address)
             _add_attr(ch_el, "TerminalDesignation", ch.terminal_tag)
             _add_attr(ch_el, "WireNumber", ch.wire_number)
-            _add_attr(ch_el, "SymbolicName", ch.unit_tag)
+            _add_attr(ch_el, "SymbolicName", ch.symbol)
+            _add_attr(ch_el, "FunctionalUnit", ch.unit_tag)
             _add_attr(ch_el, "Comment", ch.signal_name)
 
     # 4. Mounting Plate 2D Layout Coordinates (EPLAN Pro Panel Exchange)
@@ -175,47 +233,77 @@ def export_eplan_aml(design: ComputedDesign) -> str:
 
 
 def export_plcopen_xml(design: ComputedDesign) -> str:
-    """Export IEC 61131-3 PLCopen TC6 XML compatible with TIA Portal, TwinCAT, Sysmac, GX Works, XG5000, Studio 5000."""
+    """Export the I/O map and control scaffold as PLCopen TC6 v2.01 XML.
+
+    Variable names match the ``.st`` file. Importing into each vendor tool has not been verified here.
+    """
     p = design.project
-    proj = ET.Element(
-        "project",
-        {"xmlns": "http://www.plcopen.org/xml/tc6_0201"},
-    )
+    prog = build_st_program(p, design.plc_channels)
+    proj = ET.Element("project", {"xmlns": "http://www.plcopen.org/xml/tc6_0201"})
     ET.SubElement(
         proj,
         "fileHeader",
         {
             "companyName": design.tenant_name,
             "productName": "PanelCraft AI",
-            "productVersion": "0.4.0",
+            "productVersion": get_app_version(),
             "creationDateTime": p.updated_at,
         },
     )
-    ET.SubElement(proj, "contentHeader", {"name": f"{p.id}_{p.settings.plc_vendor}"})
+    header = ET.SubElement(proj, "contentHeader", {"name": f"{p.id}_{p.settings.plc_vendor}"})
+    coords = ET.SubElement(header, "coordinateInfo")
+    for lang in ("fbd", "ld", "sfc"):
+        ET.SubElement(ET.SubElement(coords, lang), "scaling", {"x": "1", "y": "1"})
+
+    def add_doc(parent: ET.Element, text: str) -> None:
+        if text:
+            doc = ET.SubElement(parent, "documentation")
+            ET.SubElement(doc, "xhtml", {"xmlns": "http://www.w3.org/1999/xhtml"}).text = text
+
+    def add_vars(parent: ET.Element, variables: list) -> None:
+        for v in variables:
+            var = ET.SubElement(parent, "variable", {"name": v.name, **({"address": v.address} if v.address else {})})
+            t_el = ET.SubElement(var, "type")
+            if v.type in ("BOOL", "INT", "REAL"):
+                ET.SubElement(t_el, v.type)
+            else:
+                ET.SubElement(t_el, "derived", {"name": v.type})
+            if v.initial:
+                ET.SubElement(ET.SubElement(var, "initialValue"), "simpleValue", {"value": v.initial})
+            add_doc(var, v.comment)
+
     types_el = ET.SubElement(proj, "types")
     ET.SubElement(types_el, "dataTypes")
     pous_el = ET.SubElement(types_el, "pous")
     pou = ET.SubElement(pous_el, "pou", {"name": "PRG_MainControl", "pouType": "program"})
-    body = ET.SubElement(pou, "body")
-    st_el = ET.SubElement(body, "ST")
-    xhtml = ET.SubElement(st_el, "xhtml", {"xmlns": "http://www.w3.org/1999/xhtml"})
-    xhtml.text = design.plc_st_code
+    interface = ET.SubElement(pou, "interface")
+    add_vars(ET.SubElement(interface, "localVars"), prog.local)
+    st_el = ET.SubElement(ET.SubElement(pou, "body"), "ST")
+    ET.SubElement(st_el, "xhtml", {"xmlns": "http://www.w3.org/1999/xhtml"}).text = "\n".join(prog.body)
 
-    instances = ET.SubElement(proj, "instances")
-    configs = ET.SubElement(instances, "configurations")
-    cfg = ET.SubElement(configs, "configuration", {"name": p.settings.plc_vendor})
+    configs = ET.SubElement(ET.SubElement(proj, "instances"), "configurations")
+    cfg = ET.SubElement(configs, "configuration", {"name": "Config"})
     res = ET.SubElement(cfg, "resource", {"name": "MainRack"})
-    gvars = ET.SubElement(res, "globalVars", {"name": "GVL_IO_Map"})
-    for ch in design.plc_channels:
-        var = ET.SubElement(gvars, "variable", {"name": f"{ch.io_type}_{ch.unit_tag}_{ch.point_index:02d}", "address": ch.plc_address})
-        t_el = ET.SubElement(var, "type")
-        ET.SubElement(t_el, "BOOL" if ch.io_type in ("DI", "DO") else "INT")
-        doc = ET.SubElement(var, "documentation")
-        dx = ET.SubElement(doc, "xhtml", {"xmlns": "http://www.w3.org/1999/xhtml"})
-        dx.text = f"{ch.signal_name} ({ch.terminal_tag} / {ch.wire_number})"
+    task = ET.SubElement(res, "task", {"name": "MainTask", "interval": "T#20ms", "priority": "1"})
+    ET.SubElement(task, "pouInstance", {"name": "MainControl", "typeName": "PRG_MainControl"})
+    add_vars(ET.SubElement(res, "globalVars", {"name": "GVL_IO_Map"}), prog.io_vars)
+    add_vars(ET.SubElement(res, "globalVars", {"name": "GVL_Control"}), prog.shared)
 
     rough = ET.tostring(proj, encoding="utf-8")
     return minidom.parseString(rough).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
+
+
+def _safety_fat_lines(design: ComputedDesign) -> list[str]:
+    circuits = [c for c in design.load_calculations if c.load_type == "safety_circuit"]
+    if not circuits:
+        return ["- [ ] **안전 회로 미등록**: 비상정지 회로 필요 여부를 위험성 평가로 확인"]
+    lines = []
+    for c in circuits:
+        contactors = ", ".join(f"`{t}`" for t in c.contactor_tags) or "안전 접촉기"
+        lines.append(f"- [ ] {c.name}: 비상정지 동작 시 안전 릴레이 `{c.device_tags[0] if c.device_tags else c.tag}`와 {contactors} 차단 확인 (개소별·채널별)")
+        lines.append(f"- [ ] {c.name}: 접촉기 용착 모의(EDM 개방) 시 리셋 거부, 비상정지 해제만으로 재기동하지 않음 확인")
+    lines.append("- [ ] 달성 PL(ISO 13849-1)을 검증 도구로 계산하고 결과를 첨부")
+    return lines
 
 
 def export_fat_checklist_md(design: ComputedDesign) -> str:
@@ -224,24 +312,28 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
     lines = [
         f"# FAT / SAT 제어반 시운전 체크시트 — {p.name}",
         "",
-        f"- **프로젝트 ID**: `{p.id}` | **고객사**: {p.client}",
+        f"- **문서 상태**: {design.document_status}",
+        f"- **프로젝트 ID**: `{p.id}` | **고객사**: {p.client or '-'}",
         f"- **적용 규격**: `{p.settings.standard_profile}` | **주전원**: `{p.settings.power_system}`",
         f"- **선정 주 차단기**: `{s.main_breaker_part}` ({s.main_breaker_rating_a}AT) | **SMPS**: `{s.smps_selected_part}` ({s.smps_capacity_a}A)",
         f"- **외함 / 냉각**: `{s.enclosure_part}` ({s.enclosure_size_mm}) / {s.cooling_solution}",
+        *(f"- **주의**: {n}" for n in review_notes(design)),
         "",
         "## 1. 전원 및 안전 사전 점검 (Power-On & Safety Check)",
         "- [ ] 주전원 L1-L2-L3 상간 절연저항 측정 (500V DC 메거, 1MΩ 이상)",
         "- [ ] PE 보호접지 연속성 확인 (외함 도어, 중판, 모터 프레임 0.1Ω 이하)",
-        f"- [ ] 주 차단기 `-Q0 ({s.main_breaker_part})` 투입 및 상회전 방향 확인",
+        f"- [ ] 주 차단기 `-Q0 ({s.main_breaker_part})` 투입" + (" 및 상회전 방향 확인" if s.phases == 3 else " 및 L/N 극성 확인"),
+        "- [ ] 절연저항 측정 전 SPD·인버터·서보·SMPS 분리 여부 확인",
         f"- [ ] SMPS `-G1 ({s.smps_selected_part})` 무부하/부하 출력 DC 24.0V ± 2% 확인",
-        "- [ ] 비상정지(E-Stop) 동작 시 안전 릴레이 `-K_SAF1` 및 이중화 접촉기 즉시 차단 확인",
+        *_safety_fat_lines(design),
         "",
         "## 2. PLC I/O 포인트별 루프 테스트 (I/O Loop Check)",
         "| 체크 | 구분 | PLC 주소 | 단자번호 | 와이어 | 기기 태그 | 신호명 |",
         "| :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
     ]
     for ch in design.plc_channels:
-        lines.append(f"| [ ] | {ch.io_type} | `{ch.plc_address}` | `{ch.terminal_tag}` | `{ch.wire_number}` | {ch.unit_tag} | {ch.signal_name} |")
+        cells = [ch.io_type, f"`{ch.plc_address}`", f"`{ch.terminal_tag}`", f"`{ch.wire_number}`", ch.unit_tag, ch.signal_name]
+        lines.append("| [ ] | " + " | ".join(c.replace("|", "\\|") for c in cells) + " |")
 
     lines.extend(["", "## 3. 자동 검도(ERC/DRC) 요약"])
     for r in design.rule_checks:
@@ -250,33 +342,36 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
 
 
 def export_project_dxf(design: ComputedDesign) -> str:
-    return export_dxf(design.project, design.power_summary, design.load_calculations)
+    return export_dxf(design.project, design.power_summary, design.load_calculations, design.plc_channels, design.document_status)
 
 
 def export_project_layout_dxf(design: ComputedDesign) -> str:
-    return export_layout_dxf(design.project, design.panel_layout)
+    return export_layout_dxf(design.project, design.panel_layout, design.document_status)
+
+
+def export_plc_st(design: ComputedDesign) -> str:
+    status = design.document_status.replace("*)", "* )").replace("(*", "( *")
+    return f"(* 문서 상태: {status} *)\n{design.plc_st_code}"
 
 
 def export_wire_labels_csv(design: ComputedDesign) -> str:
     """Export wire ferrules & device nameplate markers for Brady/Phoenix/Brother printers."""
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["LabelType", "TagOrWireNo", "CrossSection", "Color", "From", "To", "Description"])
+    writer = _CsvBuffer(spreadsheet=False)
+    writer.writerow(["LabelType", "TagOrWireNo", "CrossSection", "Color", "From", "To", "Description"])
     for t in design.terminals:
-        w.writerow(["WIRE_MARKER", t.wire_number, f"{t.wire_sq} SQ", t.wire_color, t.from_device, t.to_device, t.signal])
+        writer.writerow(["WIRE_MARKER", t.wire_number, f"{t.wire_sq} SQ", t.wire_color, t.from_device, t.to_device, t.signal])
     for c in design.load_calculations:
-        w.writerow(["DEVICE_PLATE", c.iec_device_tag, "-", "-", c.tag, c.breaker_part, c.name])
-    return "\ufeff" + buf.getvalue()
+        writer.writerow(["DEVICE_PLATE", c.iec_device_tag, "-", "-", c.tag, c.breaker_part, c.name])
+    return writer.text()
 
 
 def export_eplan_parts_csv(design: ComputedDesign) -> str:
     """Export EPLAN Electric P8 Parts Management compatible CSV."""
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["PartNumber", "Manufacturer", "ProductGroup", "Designation", "OrderNumber", "Quantity", "UnitPriceKRW"])
+    writer = _CsvBuffer(spreadsheet=False)
+    writer.writerow(["PartNumber", "Manufacturer", "ProductGroup", "Designation", "OrderNumber", "Quantity", "UnitPriceKRW"])
     for b in design.bom:
-        w.writerow([b.part_number, b.manufacturer, b.category, b.spec, b.part_number, b.quantity, b.unit_price_krw])
-    return "\ufeff" + buf.getvalue()
+        writer.writerow([b.part_number, b.manufacturer, b.category, b.spec, b.part_number, b.quantity, b.unit_price_krw])
+    return writer.text()
 
 
 def export_engineering_dossier_html(design: ComputedDesign) -> str:
@@ -284,9 +379,12 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
     import html as _h
     p = design.project
     s = design.power_summary
+    unpriced = sum(1 for b in design.bom if b.unit_price_krw == 0)
+    unpriced_note = f", 단가 미확정 {unpriced}건 제외" if unpriced else ""
     bom_rows = "".join(
         f"<tr><td>{b.line_no}</td><td>{_h.escape(b.category)}</td><td><code>{_h.escape(b.part_number)}</code></td>"
-        f"<td>{_h.escape(b.manufacturer)}</td><td>{_h.escape(b.spec)}</td><td style='text-align:right'>{b.quantity}</td>"
+        f"<td>{_h.escape(b.manufacturer)}</td><td>{_h.escape(b.spec)}</td><td>{_h.escape(BOM_SOURCE_LABEL.get(b.source, b.source))}</td>"
+        f"<td style='text-align:right'>{b.quantity:g} {_h.escape(b.unit)}</td>"
         f"<td style='text-align:right'>₩{b.total_price_krw:,}</td></tr>"
         for b in design.bom
     )
@@ -296,14 +394,22 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
         f"<td><code>{_h.escape(c.eplan_macro)}</code></td></tr>"
         for c in design.load_calculations
     )
+    notes = "".join(f"<li>{_h.escape(n)}</li>" for n in review_notes(design))
+    rule_rows = "".join(
+        f"<tr><td>{_h.escape(r.severity)}</td><td><code>{_h.escape(r.rule_id)}</code></td><td>{_h.escape(r.target_tag)}</td>"
+        f"<td>{_h.escape(r.title)}</td><td>{_h.escape(r.detail)}</td><td>{_h.escape(r.recommendation)}</td></tr>"
+        for r in design.rule_checks
+    )
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{_h.escape(p.name)} — Engineering Dossier</title>
+<html lang="ko"><head><meta charset="utf-8"><title>{_h.escape(p.name)} — Engineering Dossier</title>
 <style>body{{font-family:sans-serif;margin:32px;color:#0f172a;font-size:13px}}h1,h2{{margin:0 0 8px}}
 table{{width:100%;border-collapse:collapse;margin:12px 0 24px}}th,td{{border:1px solid #cbd5e1;padding:6px 8px;text-align:left}}
-th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{background:#f8fafc;padding:12px;border:1px solid #cbd5e1;margin-bottom:18px}}</style>
+th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{background:#f8fafc;padding:12px;border:1px solid #cbd5e1;margin-bottom:18px}}
+.notes{{border:1px solid #d97706;background:#fffbeb;padding:10px 12px 10px 28px;margin:0 0 18px}}</style>
 </head><body>
 <h1>Control Panel Engineering Dossier — {_h.escape(p.name)}</h1>
 <div class="meta">
+  <strong>Document status:</strong> {_h.escape(design.document_status)}<br/>
   <strong>Organization:</strong> {_h.escape(design.tenant_name)} | <strong>Project ID:</strong> <code>{_h.escape(p.id)}</code> |
   <strong>Standard:</strong> {_h.escape(p.settings.standard_profile)} | <strong>Power:</strong> {_h.escape(p.settings.power_system)}<br/>
   <strong>Main MCCB:</strong> {_h.escape(s.main_breaker_part)} ({s.main_breaker_rating_a}AT / SCCR {s.panel_sccr_ka}kA) |
@@ -313,10 +419,13 @@ th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{backg
   <strong>Enclosure:</strong> {_h.escape(s.enclosure_part)} ({_h.escape(s.enclosure_size_mm)}) |
   <strong>Heat Loss:</strong> {s.total_heat_loss_w}W
 </div>
+<ul class="notes">{notes}</ul>
 <h2>1. Branch Circuit Calculations &amp; EPLAN Macros</h2>
 <table><thead><tr><th>Tag</th><th>Load</th><th>Rated A</th><th>Wire</th><th>ΔV</th><th>Breaker</th><th>EPLAN Macro</th></tr></thead><tbody>{calc_rows}</tbody></table>
-<h2>2. Unified Vendor BOM (Total: ₩{design.bom_total_krw:,})</h2>
-<table><thead><tr><th>#</th><th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
+<h2>2. Unified Vendor BOM (Total: ₩{design.bom_total_krw:,}{unpriced_note})</h2>
+<table><thead><tr><th>#</th><th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Source</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
+<h2>3. Design Rule Check</h2>
+<table><thead><tr><th>Severity</th><th>Rule</th><th>Target</th><th>Title</th><th>Detail</th><th>Recommendation</th></tr></thead><tbody>{rule_rows}</tbody></table>
 </body></html>"""
 
 
@@ -340,7 +449,7 @@ def export_full_package_zip(design: ComputedDesign, custom_macros: list | None =
                 )
                 zf.writestr(f"EPLAN/macros/{ema_fname}", ema_xml.encode("utf-8"))
         zf.writestr(f"PLC/{pid}_PLCopen.xml", export_plcopen_xml(design).encode("utf-8"))
-        zf.writestr(f"PLC/{pid}_MainControl.st", design.plc_st_code.encode("utf-8"))
+        zf.writestr(f"PLC/{pid}_MainControl.st", export_plc_st(design).encode("utf-8"))
         zf.writestr(f"PLC/{pid}_IO_Map.csv", export_io_csv(design).encode("utf-8"))
         zf.writestr(f"CAD/{pid}_Schematic_MultiSheet.dxf", export_project_dxf(design).encode("utf-8"))
         zf.writestr(f"CAD/{pid}_MountingPlate_2D.dxf", export_project_layout_dxf(design).encode("utf-8"))

@@ -33,7 +33,7 @@ jobs:
           node-version: "22"
 
       - name: Install Python dependencies & PyInstaller
-        run: pip install fastapi uvicorn pydantic python-multipart pyinstaller
+        run: pip install -r requirements.txt pyinstaller
 
       - name: Bundle embedded Python backend binary
         run: pyinstaller --clean --distpath dist/backend packaging/panelcraft-backend.spec

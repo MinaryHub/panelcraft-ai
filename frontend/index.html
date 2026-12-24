@@ -36,6 +36,8 @@
           <span class="selector-label" data-i18n="project">Project</span>
           <select id="projectSelect" class="select-compact"></select>
         </label>
+        <button id="btnNewProject" class="btn btn-secondary btn-sm" type="button" data-i18n="btnNewProject">+ Project</button>
+        <button id="btnDeleteProject" class="btn btn-danger-ghost" type="button" data-i18n="btnDelete">Delete</button>
       </div>
 
       <div class="topbar-right">
@@ -175,6 +177,15 @@
           <span id="updateBannerText"></span>
           <button id="btnBannerOpenUpdate" class="btn btn-primary btn-sm" type="button">View Release</button>
         </div>
+
+        <!-- Findings to read: import warnings and AI draft notes -->
+        <section id="noticePanel" class="notice-panel" role="status" hidden>
+          <div class="notice-head">
+            <strong id="noticeTitle"></strong>
+            <button id="btnCloseNotice" class="btn-icon" type="button" aria-label="Close">✕</button>
+          </div>
+          <ul id="noticeList"></ul>
+        </section>
 
         <!-- Compact Live Telemetry Strip -->
         <section class="summary-strip" id="summaryStrip" aria-label="Key Engineering Telemetry"></section>
@@ -395,7 +406,10 @@
       </div>
       <div class="modal-body">
         <div id="authStatusBox" class="copilot-preview"></div>
+        <button id="btnChangePassword" class="btn btn-secondary btn-sm" type="button" style="align-self:flex-start" data-i18n="btnChangePassword" hidden>Change password</button>
+        <div id="userAdmin"></div>
 
+        <div id="authLocalOnly" class="stack-gap">
         <div class="preset-chips">
           <span class="chip-label">1-Click Demo Role:</span>
           <button type="button" class="chip-btn" data-demo-login="admin@panelcraft.ai|admin1234">Admin</button>
@@ -429,6 +443,7 @@
               <option value="viewer">Viewer (Read-Only)</option>
             </select>
           </div>
+        </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -486,6 +501,28 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Sign-in gate (shared server) -->
+  <div id="loginGate" class="login-gate" hidden>
+    <form id="loginForm" class="login-card">
+      <img src="/icons/icon-64.png" alt="" width="44" height="44" />
+      <h2>PanelCraft AI</h2>
+      <label id="loginServerField" class="field-group" hidden>
+        <span class="field-label" data-i18n="lblServer">Server address</span>
+        <input id="loginServer" class="input mono" placeholder="https://panelcraft.example.com" autocomplete="url" />
+      </label>
+      <label class="field-group">
+        <span class="field-label" data-i18n="lblEmail">Email</span>
+        <input id="loginEmail" class="input" name="email" type="email" autocomplete="username" required />
+      </label>
+      <label class="field-group">
+        <span class="field-label" data-i18n="lblPassword">Password</span>
+        <input class="input" name="password" type="password" autocomplete="current-password" required />
+      </label>
+      <p id="loginError" class="ask-error" role="alert" hidden></p>
+      <button class="btn btn-primary" type="submit" data-i18n="btnSignIn">Sign in</button>
+    </form>
   </div>
 
   <!-- Toast Notification -->

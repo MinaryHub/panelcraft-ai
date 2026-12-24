@@ -4,6 +4,12 @@ const STORAGE_KEY = "panelcraft_lang";
 
 export const DICT = {
   en: {
+    btnNewProject: "+ Project",
+    btnChangePassword: "Change password",
+    lblServer: "Server address",
+    lblEmail: "Email",
+    lblPassword: "Password",
+    btnSignIn: "Sign in",
     pageTitle: "PanelCraft AI — Control Panel Design Automation",
     brandSub: "Multi-Tenant Cloud Control Panel SSOT",
     org: "Org",
@@ -53,7 +59,7 @@ export const DICT = {
     kpiSlots: "slots",
     kpiItems: "items",
     kpiHeat: "Heat",
-    kpiStdChecked: "verified",
+    kpiStdChecked: "rule checks",
 
     // View 01: Loads & Importers
     v1ProfileTitle: "Project Profile & Electrical System (SSOT Baseline)",
@@ -78,11 +84,6 @@ export const DICT = {
     catEmpty: "No custom company parts uploaded yet. Uploaded parts override default vendor parts in BOM.",
     v1LoadListTitle: "Functional Units & Load Schedule",
     v1LoadListSub: "Edit cells inline to synchronize current, cable SQ, breaker sizing, PLC I/O, and 2D layout.",
-    btnAddInv: "+ VFD Motor",
-    btnAddServo: "+ Servo Axis",
-    btnAddHeater: "+ Heater",
-    btnAddSol: "+ Solenoid",
-    btnAddSafety: "+ Safety",
     thTag: "Unit Tag",
     thName: "Load / Unit Name",
     thType: "Type",
@@ -188,9 +189,15 @@ export const DICT = {
   },
 
   ko: {
+    btnNewProject: "+ 프로젝트",
+    btnChangePassword: "비밀번호 변경",
+    lblServer: "서버 주소",
+    lblEmail: "이메일",
+    lblPassword: "비밀번호",
+    btnSignIn: "로그인",
     pageTitle: "PanelCraft AI — 전장·제어반 자동화 제어설계 플랫폼",
     brandSub: "멀티테넌트 클라우드 제어설계 SSOT",
-    org: "제조사",
+    org: "조직",
     project: "프로젝트",
     vendor: "전장 벤더",
     plc: "PLC",
@@ -234,7 +241,7 @@ export const DICT = {
     kpiSlots: "슬롯",
     kpiItems: "품목",
     kpiHeat: "발열",
-    kpiStdChecked: "기준 검도 완료",
+    kpiStdChecked: "기준 규칙 검사",
 
     v1ProfileTitle: "프로젝트 기본 사양 및 전원 계통 (SSOT 기준 프로필)",
     v1ProfileSub: "전원 계통, 규격, 주위온도, I/O 예비율을 변경하면 모든 계산·BOM·도면·중판 배치도가 실시간 갱신됩니다.",
@@ -258,11 +265,6 @@ export const DICT = {
     catEmpty: "등록된 사내 표준 부품 DB가 없습니다. Excel(.xlsx)/CSV 업로드 시 BOM 선정에서 최우선 매칭됩니다.",
     v1LoadListTitle: "기능 유닛 및 부하 리스트 (Load & Actuator Schedule)",
     v1LoadListSub: "셀을 수정하면 정격전류, 전선 굵기(SQ), 차단기 정격, PLC I/O, 중판 배치도가 자동 동기화됩니다.",
-    btnAddInv: "+ 인버터 모터",
-    btnAddServo: "+ 서보 축",
-    btnAddHeater: "+ 히터",
-    btnAddSol: "+ 솔레노이드",
-    btnAddSafety: "+ 안전회로",
     thTag: "기능 태그",
     thName: "부하 / 유닛명",
     thType: "유닛 유형",

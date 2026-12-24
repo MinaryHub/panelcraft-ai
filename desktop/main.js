@@ -2,13 +2,20 @@
 
 const { app, BrowserWindow, dialog, shell } = require("electron");
 const { autoUpdater } = require("electron-updater");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
+const fs = require("fs");
 const http = require("http");
 const net = require("net");
 const path = require("path");
 
+// The first start unpacks the bundled backend and may be scanned by antivirus software.
+const START_TIMEOUT_MS = 120_000;
+
 let mainWindow = null;
 let backendProc = null;
+let quitting = false;
+
+const logFile = () => path.join(app.getPath("logs"), "backend.log");
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -21,41 +28,52 @@ function findFreePort() {
   });
 }
 
-function waitForBackend(port, retries = 40) {
-  return new Promise((resolve, reject) => {
-    const attempt = (left) => {
-      http
-        .get(`http://127.0.0.1:${port}/api/health`, (res) => {
-          if (res.statusCode === 200) resolve();
-          else if (left > 0) setTimeout(() => attempt(left - 1), 250);
-          else reject(new Error("Backend health check failed"));
-        })
-        .on("error", () => {
-          if (left > 0) setTimeout(() => attempt(left - 1), 250);
-          else reject(new Error("Backend failed to start"));
-        });
-    };
-    attempt(retries);
-  });
-}
-
 function startBackend(port) {
-  const isPackaged = app.isPackaged;
-  if (isPackaged) {
+  fs.mkdirSync(path.dirname(logFile()), { recursive: true });
+  const args = ["--port", String(port), "--log-file", logFile()];
+  if (app.isPackaged) {
     const binName = process.platform === "win32" ? "panelcraft-backend.exe" : "panelcraft-backend";
-    const binPath = path.join(process.resourcesPath, "backend", binName);
-    backendProc = spawn(binPath, ["--port", String(port)], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
+    backendProc = spawn(path.join(process.resourcesPath, "backend", binName), args, { stdio: "ignore", windowsHide: true });
   } else {
     const repoRoot = path.resolve(__dirname, "..");
     const py = process.platform === "win32" ? "python" : "python3";
-    backendProc = spawn(py, ["-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", String(port)], {
+    backendProc = spawn(py, [path.join("packaging", "run_backend.py"), ...args], {
       cwd: repoRoot,
+      env: { ...process.env, PYTHONPATH: repoRoot },
       stdio: "inherit",
     });
   }
+}
+
+function stopBackend() {
+  const proc = backendProc;
+  backendProc = null;
+  if (!proc || proc.exitCode !== null) return;
+  // The one-file backend runs as a child of its launcher; on Windows kill() would leave that child running.
+  if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { windowsHide: true });
+  else proc.kill();
+}
+
+function waitForBackend(port) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + START_TIMEOUT_MS;
+    backendProc.once("error", reject);
+    backendProc.once("exit", (code) => reject(new Error(`Backend stopped during start (exit code ${code})`)));
+    const retry = () => {
+      if (Date.now() > deadline) reject(new Error("Backend did not answer in time"));
+      else setTimeout(attempt, 250);
+    };
+    const attempt = () => {
+      http
+        .get(`http://127.0.0.1:${port}/api/health`, (res) => {
+          res.resume();
+          if (res.statusCode === 200) resolve();
+          else retry();
+        })
+        .on("error", retry);
+    };
+    attempt();
+  });
 }
 
 function setupAutoUpdater() {
@@ -78,8 +96,14 @@ function setupAutoUpdater() {
 
 async function createWindow() {
   const port = await findFreePort();
+  const origin = `http://127.0.0.1:${port}`;
   startBackend(port);
   await waitForBackend(port);
+  backendProc.once("exit", () => {
+    if (quitting || !backendProc) return;
+    dialog.showErrorBox("PanelCraft AI", `The calculation service stopped. Saved work is kept.\nPlease restart the app.\n\nLog: ${logFile()}`);
+    app.quit();
+  });
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -92,29 +116,43 @@ async function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
-  // Open GitHub Issues / Discussions / external URLs in default OS browser
+  // Open GitHub Issues / Discussions / external URLs in default OS browser; the app window only shows the app
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) {
-      shell.openExternal(url);
-      return { action: "deny" };
-    }
-    return { action: "allow" };
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (new URL(url).origin !== origin) event.preventDefault();
   });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+  await mainWindow.loadURL(`${origin}/`);
   setupAutoUpdater();
 }
 
-app.whenReady().then(createWindow);
+// A second start shows the running window instead of opening the same database twice
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
+  app.whenReady()
+    .then(createWindow)
+    .catch((err) => {
+      dialog.showErrorBox("PanelCraft AI could not start", `${err.message}\n\nLog: ${logFile()}`);
+      app.quit();
+    });
+}
 
-app.on("window-all-closed", () => {
-  if (backendProc) backendProc.kill();
-  if (process.platform !== "darwin") app.quit();
-});
+app.on("window-all-closed", () => app.quit());
 
 app.on("before-quit", () => {
-  if (backendProc) backendProc.kill();
+  quitting = true;
+  stopBackend();
 });

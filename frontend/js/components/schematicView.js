@@ -1,6 +1,7 @@
 /** View 04: Interactive Multi-Sheet IEC 61082 SVG Schematic Viewer & Terminal Strip */
 
 import { api } from "../api.js";
+import { html, raw } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 let activeSheetIndex = 0;
@@ -15,16 +16,14 @@ export function renderSchematicView(container, design) {
   const tabsHtml = sheets
     .map(
       (sh, i) =>
-        `<button type="button" class="sheet-tab ${i === activeSheetIndex ? "active" : ""}" data-sheet-idx="${i}">
+        html`<button type="button" class="sheet-tab ${i === activeSheetIndex ? "active" : ""}" data-sheet-idx="${i}">
           ${sh.code}: ${sh.title}
         </button>`
-    )
-    .join("");
+    );
 
   const termRows = terminals
-    .slice(0, 60)
     .map(
-      (tr) => `
+      (tr) => html`
       <tr>
         <td class="mono" style="font-weight:700">${tr.strip}:${String(tr.terminal_no).padStart(3, "0")}</td>
         <td class="mono">${tr.wire_number}</td>
@@ -34,10 +33,9 @@ export function renderSchematicView(container, design) {
         <td>${tr.to_device}</td>
         <td>${tr.signal}</td>
       </tr>`
-    )
-    .join("");
+    );
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">
@@ -60,7 +58,7 @@ export function renderSchematicView(container, design) {
             <span><strong>${isKo ? "심볼 인스펙터:" : "Symbol Inspector:"}</strong> ${t("v4InspectorHint")}</span>
             <span class="mono" style="color:var(--accent-blue)">${activeSheet.code} (${activeSheet.sheet_no}/${sheets.length})</span>
           </div>
-          <div class="schematic-stage" id="schematicStage">${activeSheet.svg}</div>
+          <div class="schematic-stage" id="schematicStage">${raw(activeSheet.svg)}</div>
         </div>
       </div>
 
@@ -124,7 +122,7 @@ export function renderSchematicView(container, design) {
     el.addEventListener("click", () => {
       const dev = el.getAttribute("data-device") || "";
       const desc = el.getAttribute("data-desc") || "";
-      inspector.innerHTML = `
+      inspector.innerHTML = html`
         <span><strong class="mono" style="color:var(--accent-blue)">${dev}</strong> — ${desc}</span>
         <span class="tag-pill">SSOT Synced</span>
       `;

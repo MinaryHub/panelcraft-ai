@@ -1,0 +1,196 @@
+"""Regression tests for properties a real panel depends on: nothing undersized, no duplicate tags or addresses,
+no silently invented input, and exports that agree with each other."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, get_args
+
+from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES
+from backend.engine.copilot import generate_interlock_code, parse_nl_spec
+from backend.exporters import export_plc_st, export_plcopen_xml
+from backend.importers import ImportFileError, parse_catalog_file, parse_kw, parse_loads_file, parse_safety_level
+from backend.main import compute_full_design
+from backend.models import CopilotParseRequest, LoadUnit, PlcVendor, Project, ProjectSettings, VendorProfile
+
+ROOT = Path(__file__).resolve().parent.parent
+POWER = ("motor_inv", "motor_dol", "servo", "heater")
+
+
+def load(tag: str, load_type: str, kw: float = 0.0, qty: int = 1, **over: Any) -> LoadUnit:
+    dc = load_type not in POWER
+    base: dict[str, Any] = {"voltage": 24, "phases": 0} if dc else {"voltage": 380, "phases": 3}
+    if load_type == "servo":
+        base = {"voltage": 220, "phases": 1}
+    return LoadUnit(id=tag, tag=tag, name=f"{tag} 부하", load_type=load_type, power_kw=kw, quantity=qty, **{**base, **over})  # type: ignore[arg-type]
+
+
+SAFETY = load("SAFETY_01", "safety_circuit", safety_level="PLd")
+
+
+def design(*loads: LoadUnit, **settings: Any) -> Any:
+    return compute_full_design(Project(id="P-T", name="시험 제어반", settings=ProjectSettings(**settings), loads=list(loads)), [], [])
+
+
+def rules(d: Any, severity: str) -> set[str]:
+    return {r.rule_id for r in d.rule_checks if r.severity == severity}
+
+
+class SizingTest(unittest.TestCase):
+    def test_selected_devices_are_never_smaller_than_the_load(self) -> None:
+        rating = {b.part_number: b.rated_a for rows in BREAKERS_3P.values() for b in rows}
+        mc_rating = {c.part_number: c.rated_a for rows in CONTACTORS.values() for c in rows}
+        drive_kw = {(d.part_number, d.drive_kind): d.rated_kw for rows in DRIVES.values() for d in rows}
+        checked = 0
+        for vendor in get_args(VendorProfile):
+            for load_type in POWER:
+                for kw in (0.2, 0.75, 2.2, 5.5, 11, 22, 45, 90):
+                    d = design(load("X", load_type, kw), SAFETY, preferred_vendor=vendor)
+                    c = next(x for x in d.load_calculations if x.tag == "X")
+                    where = f"{vendor} {load_type} {kw}kW"
+                    unselected = {i.tag for i in d.power_summary.selection_issues}
+                    if "X" in unselected:
+                        self.assertIn("ERC-007", rules(d, "ERROR"), where)
+                        self.assertIn("미선정", " ".join(b.part_number for b in d.bom), where)
+                        continue
+                    checked += 1
+                    self.assertGreaterEqual(c.breaker_rating_a, c.design_current_a - 0.01, where)
+                    self.assertEqual(rating[c.breaker_part], c.breaker_rating_a, where)
+                    self.assertGreaterEqual(c.wire_iz_a, c.design_current_a - 0.01, where)
+                    if c.contactor_part:
+                        self.assertGreaterEqual(mc_rating[c.contactor_part], c.rated_current_a, where)
+                    if c.drive_part:
+                        kind = "servo" if load_type == "servo" else "inverter"
+                        self.assertGreaterEqual(drive_kw[c.drive_part, kind], kw, where)
+        self.assertGreater(checked, 80)
+
+    def test_oversized_project_is_an_error_not_a_small_panel(self) -> None:
+        d = design(load("BIG", "motor_dol", 250), SAFETY)
+        self.assertIn("ERC-007", rules(d, "ERROR"))
+        self.assertFalse(any(r.rule_id == "ERC-PASS" for r in d.rule_checks))
+
+    def test_heavier_load_never_gives_a_smaller_main_breaker(self) -> None:
+        ratings = [design(load("M", "motor_inv", kw), SAFETY).power_summary.main_breaker_rating_a for kw in (1.5, 5.5, 11, 18.5, 30)]
+        self.assertEqual(ratings, sorted(ratings))
+
+    def test_voltage_mismatch_is_reported(self) -> None:
+        self.assertIn("INP-003", rules(design(load("M", "motor_inv", 2.2), SAFETY, power_system="3P_440V_60Hz"), "ERROR"))
+
+
+class ConsistencyTest(unittest.TestCase):
+    LOADS = (
+        load("CONV", "motor_inv", 2.2, 14), load("펌프", "motor_dol", 1.5, 5), load("HTR", "heater", 6, 9), load("SRV", "servo", 0.75, 4),
+        load("Y", "solenoid_group", qty=70), load("B", "sensor_group", qty=90), SAFETY,
+    )
+
+    def test_every_device_in_the_bom_is_on_the_plate(self) -> None:
+        d = design(*self.LOADS)
+        placed = [c.tag for c in d.panel_layout.components]
+        self.assertEqual(len(placed), len(set(placed)))
+        wanted = {p.tag for p in d.power_summary.plate_devices}
+        for c in d.load_calculations:
+            wanted |= {*c.breaker_tags, *c.drive_tags, *c.contactor_tags, *c.filter_tags} if c.load_type in POWER else set(c.contactor_tags)
+        self.assertGreater(len(wanted), 100)
+        missing = wanted - set(placed)
+        if missing:  # the largest enclosure may be too small, but then it has to be an error that names them
+            issue = next(i for i in d.panel_layout.layout_issues if i.code == "LAY-004")
+            self.assertEqual(issue.severity, "ERROR")
+            self.assertLessEqual(missing, set(issue.targets))
+        self.assertFalse([c.tag for c in d.panel_layout.components if not c.part_number])
+
+    def test_small_panel_places_transformer_filters_and_relays(self) -> None:
+        d = design(load("CONV", "motor_inv", 2.2, 2), load("Y", "solenoid_group", qty=8), SAFETY)
+        self.assertEqual([], d.panel_layout.layout_issues)
+        self.assertLessEqual({"-T1", "-Z1", "-Z2", "-KR1", "-KR8", "-K_SAF1"}, {c.tag for c in d.panel_layout.components})
+
+    def test_safety_relay_manufacturer_matches_its_part_number(self) -> None:
+        for vendor in get_args(VendorProfile):
+            relay = next(b for b in design(SAFETY, preferred_vendor=vendor).bom if b.category == "안전 릴레이")
+            self.assertEqual("PNOZ" in relay.part_number, relay.manufacturer == "Pilz", (vendor, relay))
+
+    def test_plc_addresses_symbols_and_outputs(self) -> None:
+        for vendor in get_args(PlcVendor):
+            with self.subTest(vendor):
+                d = design(*self.LOADS, plc_vendor=vendor)
+                addresses = [c.plc_address for c in d.plc_channels]
+                symbols = [c.symbol for c in d.plc_channels]
+                self.assertEqual(len(addresses), len(set(addresses)))
+                self.assertEqual(len(symbols), len(set(symbols)))
+                st = export_plc_st(d)
+                declared = set(re.findall(r"^\s+(\w+)(?: AT \S+)? : ", st, re.M))
+                body = re.sub(r"\(\*.*?\*\)", "", st.split("PROGRAM PRG_MainControl")[1], flags=re.S)
+                self.assertFalse([s for s in declared if not s.isascii()])
+                self.assertFalse(set(re.findall(r"\b(?:DI|DO|AI|AO)_\w+", body)) - declared)
+                for c in d.plc_channels:
+                    if c.io_type in ("DO", "AO"):
+                        self.assertRegex(body, rf"\b{re.escape(c.symbol)}\b\s*:=", "output never written")
+                names = {e.get("name") for e in ET.fromstring(export_plcopen_xml(d)).iter() if e.tag.endswith("}variable")}
+                self.assertLessEqual(set(symbols), names)
+
+    def test_interlock_uses_project_symbols_and_lists_what_it_cannot_do(self) -> None:
+        d = design(load("CONV", "motor_inv", 1.5, 2), load("HTR", "heater", 3), SAFETY)
+        r = generate_interlock_code(d, "비상정지 시 전체 정지, 히터 190도 초과 시 차단, 집진기 필터 차압 이상 시 5분 후 정지")
+        known = {c.symbol for c in d.plc_channels}
+        self.assertFalse(set(re.findall(r"\b(?:DI|DO|AI|AO)_\w+", r.st_code)) - known)
+        self.assertIn("차압", " ".join(r.notes))
+
+
+class InputTest(unittest.TestCase):
+    def test_capacity_units(self) -> None:
+        for cell, header, kw in (("2.2", "용량(kW)", 2.2), ("750W", "kW", 0.75), ("750", "용량(W)", 0.75), ("10 HP", "", 7.457), ("1,500", "W", 1.5), ("37kW", "W", 37)):
+            self.assertAlmostEqual(parse_kw(cell, header) or 0, kw, 2, (cell, header))
+        self.assertIsNone(parse_kw("추후 결정"))
+
+    def test_plc_is_not_a_safety_level(self) -> None:
+        self.assertIsNone(parse_safety_level("PLC"))
+        self.assertEqual(parse_safety_level("PL e / Cat.4"), "PLe")
+
+    def test_load_schedule_with_title_rows_and_gaps(self) -> None:
+        csv = "현장 A 부하표,,,,\n작성일 2026-01-05,,,,\n태그,부하명,유형,용량(kW),수량\nP1,급수 펌프,직입,7.5,2\nP1,배수 펌프,직입,,1\nX9,미상 장치,???,1,1\n"
+        units, skipped, warnings = parse_loads_file("loads.csv", csv.encode("cp949"), system_voltage=440)
+        self.assertEqual([(u.power_kw, u.quantity, u.voltage) for u in units], [(7.5, 2, 440), (0.0, 1, 440)])
+        self.assertEqual(len({u.tag for u in units}), 2)
+        self.assertEqual(skipped, 1)
+        self.assertTrue(any("미상 장치" in w for w in warnings))
+        self.assertIn("INP-002", rules(design(*units, SAFETY, power_system="3P_440V_60Hz"), "ERROR"))
+
+    def test_unreadable_files_are_refused(self) -> None:
+        for name, data in (("old.xls", b"\xd0\xcf\x11\xe0" + b"0" * 600), ("broken.xlsx", b"PK\x03\x04 not a workbook")):
+            with self.assertRaises(ImportFileError):
+                parse_loads_file(name, data)
+
+    def test_catalog_without_price_is_flagged(self) -> None:
+        items, warnings = parse_catalog_file("db.csv", "분류,제조사,파트넘버,정격값,단가\nMCCB,LS ELECTRIC,TEST-50,50,\n".encode())
+        self.assertEqual((items[0].rated_value, items[0].unit_price_krw), (50, 0))
+        self.assertTrue(warnings)
+
+    def test_specification_text(self) -> None:
+        res = parse_nl_spec(CopilotParseRequest(prompt="3상 440V, 급수펌프 15HP 3대, 배관 히터 1,500W 단상 220V 6존, 안전 PLC 1식"))
+        loads = {x.load_type: x for x in res.suggested_project.loads}
+        self.assertEqual(res.suggested_project.settings.power_system, "3P_440V_60Hz")
+        self.assertAlmostEqual(loads["motor_dol"].power_kw, 11.19, 1)
+        self.assertEqual((loads["motor_dol"].quantity, loads["heater"].power_kw, loads["heater"].quantity, loads["heater"].voltage), (3, 1.5, 6, 220))
+        self.assertTrue(res.extracted_notes)
+
+    def test_text_without_loads_creates_no_loads(self) -> None:
+        res = parse_nl_spec(CopilotParseRequest(prompt="모터는 신뢰성 있는 제품을 사용한다."))
+        self.assertEqual([], [x for x in res.suggested_project.loads if x.load_type in POWER])
+
+
+class StartupTest(unittest.TestCase):
+    def test_several_processes_can_create_the_database_together(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            code = "import sys; from pathlib import Path; from backend.storage import init_db; init_db(Path(sys.argv[1]))"
+            procs = [subprocess.Popen([sys.executable, "-c", code, f"{folder}/a.db"], cwd=ROOT, stderr=subprocess.PIPE) for _ in range(4)]
+            errors = [p.communicate()[1].decode()[-300:] for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * 4, errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

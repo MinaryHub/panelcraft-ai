@@ -4,10 +4,10 @@
   "webDir": "../frontend",
   "server": {
     "androidScheme": "https",
-    "cleartext": true
+    "cleartext": false
   },
   "android": {
-    "allowMixedContent": true,
+    "allowMixedContent": false,
     "backgroundColor": "#f3f5f9"
   }
 }

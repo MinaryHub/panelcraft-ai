@@ -1,6 +1,7 @@
 /** View 06: Deterministic ERC/DRC Verification & Knowledge-Base AI Review */
 
 import { api } from "../api.js";
+import { html } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 export function renderVerifyView(container, design) {
@@ -12,7 +13,7 @@ export function renderVerifyView(container, design) {
 
   const cardsHtml = rules
     .map(
-      (r) => `
+      (r) => html`
       <article class="rule-row">
         <div class="rule-row-top">
           <span class="sev-badge sev-${r.severity}">${r.severity}</span>
@@ -24,10 +25,9 @@ export function renderVerifyView(container, design) {
         <p class="rule-detail">${r.detail}</p>
         <p class="rule-rec">${t("lblAction")}: ${r.recommendation}</p>
       </article>`
-    )
-    .join("");
+    );
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">

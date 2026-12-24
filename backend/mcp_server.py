@@ -15,26 +15,35 @@ Usage (Streamable HTTP transport):
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sys
-import uuid
 from typing import Any, Optional
 
-from backend.auth import enforce_permission
-from backend.engine.copilot import generate_interlock_code, parse_nl_spec
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from backend.auth import auth_required, can_access_tenant, enforce_permission, enforce_tenant, resolve_token, tenant_filter
+from backend.engine.copilot import LOAD_TYPES, generate_interlock_code, parse_nl_spec
 from backend.engine.macros import STANDARD_MACROS, generate_eplan_ema_xml, instantiate_macro_units
+from backend.engine.spec_parser import make_load
 from backend.exporters import (
     export_bom_csv,
     export_eplan_aml,
     export_eplan_parts_csv,
     export_fat_checklist_md,
     export_io_csv,
+    export_plc_st,
     export_plcopen_xml,
     export_project_dxf,
     export_terminals_csv,
     export_wire_labels_csv,
 )
-from backend.models import LoadUnit, Project
+from backend.importers import DC_LOAD_TYPES
+from backend.models import CopilotParseRequest, Project, ProjectSettings
 from backend.storage import (
+    ConflictError,
+    DB_PATH,
     get_llm_config,
     get_project,
     init_db,
@@ -46,6 +55,8 @@ from backend.storage import (
 )
 from backend.version import get_app_version
 
+log = logging.getLogger("panelcraft.mcp")
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_VERSIONS = {"2025-03-26", "2024-11-05"}
 
@@ -55,6 +66,34 @@ def _compute_design(project: Project):
     from backend.main import compute_full_design
 
     return compute_full_design(project)
+
+
+def _save(project: Project) -> Project:
+    from backend.main import _update_project
+
+    return _update_project(project)
+
+
+_initialized_for: set[str] = set()
+
+
+def _ensure_db() -> None:
+    """Create or migrate the database once per process; the web app has already done it at startup."""
+    if str(DB_PATH) not in _initialized_for:
+        init_db()
+        _initialized_for.add(str(DB_PATH))
+
+
+def _project(args: dict[str, Any], user: Optional[dict[str, Any]]) -> Project:
+    pid = str(args.get("project_id", ""))
+    prj = get_project(pid)
+    if not prj or not can_access_tenant(user, prj.tenant_id):
+        raise ValueError(f"Project not found: {pid}")
+    return prj
+
+
+def _explain(exc: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +138,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "spec_text": {"type": "string", "description": "Natural-language specification or RFP requirements text."},
                 "project_name": {"type": "string", "description": "Optional custom project name."},
                 "client": {"type": "string", "description": "Optional client/plant name."},
-                "tenant_id": {"type": "string", "description": "Organization tenant ID (default TENANT-KBAT)."},
+                "tenant_id": {"type": "string", "description": "Organization that will own the project. Required when the caller can see more than one."},
             },
             "required": ["spec_text"],
             "additionalProperties": False,
@@ -118,11 +157,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"],
                 },
-                "power_kw": {"type": "number", "default": 1.5},
+                "power_kw": {"type": "number", "description": "Rated output per unit in kW. Required for motor, servo and heater loads."},
                 "quantity": {"type": "integer", "default": 1, "minimum": 1},
-                "voltage": {"type": "integer", "default": 380},
-                "phases": {"type": "integer", "default": 3},
-                "cable_length_m": {"type": "number", "default": 15.0},
+                "voltage": {"type": "integer", "description": "Defaults to the project supply voltage (220 V for servo)."},
+                "phases": {"type": "integer", "enum": [1, 3], "description": "Defaults to the project supply."},
+                "cable_length_m": {"type": "number", "description": "Field cable length; 15 m is assumed and marked when omitted."},
                 "safety_level": {"type": "string", "enum": ["PLc", "PLd", "PLe"]},
             },
             "required": ["project_id", "tag", "name", "load_type"],
@@ -166,7 +205,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "supply_transformer_kva": {"type": "number"},
                 "supply_impedance_pct": {"type": "number"},
                 "feeder_length_m": {"type": "number"},
+                "feeder_sq_mm2": {"type": "number", "description": "Actual supply feeder cross-section in mm2."},
+                "declared_sccr_ka": {"type": "number", "description": "Tested or certified panel SCCR in kA (UL 508A SB)."},
                 "enclosure_install_type": {"type": "string", "enum": ["freestanding_all_open", "wall_mounted", "bayed_side_by_side"]},
+                "dry_run": {"type": "boolean", "default": False, "description": "Calculate the result without saving the change."},
             },
             "required": ["project_id"],
             "additionalProperties": False,
@@ -334,6 +376,12 @@ MCP_PROMPTS: list[dict[str, Any]] = [
 # Tool Execution Engine
 # ---------------------------------------------------------------------------
 
+SETTING_FIELDS = (
+    "preferred_vendor", "plc_vendor", "standard_profile", "power_system", "ambient_temp_c", "supply_transformer_kva",
+    "supply_impedance_pct", "feeder_length_m", "feeder_sq_mm2", "declared_sccr_ka", "enclosure_install_type",
+)
+
+
 def _summarize_design(design) -> dict[str, Any]:
     ps = design.power_summary
     err_cnt = sum(1 for r in design.rule_checks if r.severity == "ERROR")
@@ -379,6 +427,7 @@ def _summarize_design(design) -> dict[str, Any]:
         "bom": {
             "line_items": len(design.bom),
             "total_krw": design.bom_total_krw,
+            "items_without_price_not_in_total": sum(1 for b in design.bom if b.unit_price_krw == 0),
         },
         "verification": {
             "errors": err_cnt,
@@ -395,14 +444,15 @@ def execute_mcp_tool(
     user: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Execute a registered PanelCraft AI MCP tool and return structured JSON result."""
-    init_db()
+    _ensure_db()
     args = arguments or {}
+    enforce_permission(user, "read")
 
     if name == "list_tenants":
-        return {"tenants": [t.model_dump() for t in list_tenants()]}
+        return {"tenants": [t.model_dump() for t in list_tenants() if can_access_tenant(user, t.id)]}
 
     if name == "list_projects":
-        prjs = list_projects(tenant_id=args.get("tenant_id"))
+        prjs = list_projects(tenant_id=tenant_filter(user, args.get("tenant_id")))
         return {
             "projects": [
                 {
@@ -421,9 +471,7 @@ def execute_mcp_tool(
         }
 
     if name == "get_panel_design_summary":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         return _summarize_design(_compute_design(prj))
 
     if name == "create_project_from_rfp":
@@ -431,15 +479,23 @@ def execute_mcp_tool(
         spec_text = str(args.get("spec_text", "")).strip()
         if not spec_text:
             raise ValueError("spec_text is required.")
-        cfg = get_llm_config()
-        parsed = parse_nl_spec(spec_text, llm_config=cfg)
+        tenant_id = str(args.get("tenant_id") or (user or {}).get("tenant_id") or "").strip()
+        if not tenant_id:
+            tenants = list_tenants()
+            if len(tenants) != 1:
+                raise ValueError("tenant_id is required: " + ", ".join(t.id for t in tenants))
+            tenant_id = tenants[0].id
+        enforce_tenant(user, tenant_id)
+        if tenant_id not in {t.id for t in list_tenants()}:
+            raise ValueError(f"Unknown tenant_id: {tenant_id}")
+        parsed = parse_nl_spec(
+            CopilotParseRequest(prompt=spec_text, tenant_id=tenant_id, project_name=str(args.get("project_name") or "") or None),
+            llm_cfg=get_llm_config(),
+        )
         prj = parsed.suggested_project
-        if args.get("project_name"):
-            prj.name = str(args["project_name"]).strip()
-        if args.get("client"):
-            prj.client = str(args["client"]).strip()
-        if args.get("tenant_id"):
-            prj.tenant_id = str(args["tenant_id"]).strip()
+        if not prj.loads:
+            raise ValueError("No loads found in the text. State capacity and quantity, e.g. 'conveyor inverter 1.5kW x 4'. " + " ".join(parsed.extracted_notes))
+        prj.client = str(args.get("client") or "").strip()
         saved = save_project(prj)
         record_audit_log(saved.tenant_id, saved.id, "MCP_RFP_CREATED", f"Created project via MCP from RFP ({len(saved.loads)} loads)", actor=actor)
         return {
@@ -450,39 +506,45 @@ def execute_mcp_tool(
 
     if name == "add_load_unit":
         actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        ltype = args["load_type"]
-        is_dc = ltype in ("solenoid_group", "sensor_group", "safety_circuit")
-        unit = LoadUnit(
-            id=f"mcp_{uuid.uuid4().hex[:6]}",
-            tag=str(args["tag"]).strip(),
-            name=str(args["name"]).strip(),
-            load_type=ltype,
-            power_kw=0.0 if is_dc else float(args.get("power_kw", 1.5)),
-            quantity=int(args.get("quantity", 1)),
-            voltage=24 if is_dc else int(args.get("voltage", 220 if ltype == "servo" else 380)),
-            phases=0 if is_dc else int(args.get("phases", 1 if ltype == "servo" else 3)),
-            cable_length_m=float(args.get("cable_length_m", 15.0)),
-            safety_level=args.get("safety_level") or ("PLd" if ltype == "safety_circuit" else None),
-        )
+        prj = _project(args, user)
+        ltype = str(args.get("load_type", ""))
+        if ltype not in LOAD_TYPES:
+            raise ValueError(f"Unknown load_type '{ltype}'. Use one of: {', '.join(LOAD_TYPES)}")
+        if ltype not in DC_LOAD_TYPES and not args.get("power_kw"):
+            raise ValueError("power_kw is required for this load type.")
+        tag = str(args.get("tag") or "").strip()
+        if not tag or tag.upper() in {l.tag.upper() for l in prj.loads}:
+            raise ValueError(f"tag must be given and unique in the project: '{tag}'")
+        system = prj.settings.power_system
+        try:
+            unit = make_load(
+                ltype, 1,
+                tag=tag,
+                name=str(args.get("name") or ""),
+                kw=float(args.get("power_kw") or 0) or None,
+                qty=int(args.get("quantity") or 1),
+                voltage=int(args["voltage"]) if args.get("voltage") else None,
+                phases=int(args["phases"]) if args.get("phases") else None,
+                cable_m=float(args["cable_length_m"]) if args.get("cable_length_m") else None,
+                safety_level=args.get("safety_level"),
+                system=(int(system.split("_")[1][:-1]), int(system[0])),
+            )
+        except ValidationError as exc:
+            raise ValueError(_explain(exc)) from exc
         prj.loads.append(unit)
-        save_project(prj)
+        _save(prj)
         record_audit_log(prj.tenant_id, prj.id, "MCP_LOAD_ADDED", f"Added load {unit.tag} ({unit.load_type}) via MCP", actor=actor)
         return {"added_unit": unit.model_dump(), "design_summary": _summarize_design(_compute_design(prj))}
 
     if name == "apply_circuit_macro":
         actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         macro_id = str(args.get("macro_id", ""))
         units = instantiate_macro_units(macro_id, prj)
         if not units:
             raise ValueError(f"Macro not found: {macro_id}")
         prj.loads.extend(units)
-        save_project(prj)
+        _save(prj)
         record_audit_log(prj.tenant_id, prj.id, "MCP_MACRO_APPLIED", f"Applied macro {macro_id} (+{len(units)} units) via MCP", actor=actor)
         return {
             "macro_id": macro_id,
@@ -492,31 +554,20 @@ def execute_mcp_tool(
 
     if name == "switch_panel_vendor_or_standard":
         actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        s = prj.settings
-        for field in (
-            "preferred_vendor",
-            "plc_vendor",
-            "standard_profile",
-            "power_system",
-            "ambient_temp_c",
-            "supply_transformer_kva",
-            "supply_impedance_pct",
-            "feeder_length_m",
-            "enclosure_install_type",
-        ):
-            if field in args and args[field] is not None:
-                setattr(s, field, args[field])
-        save_project(prj)
-        record_audit_log(prj.tenant_id, prj.id, "MCP_SETTINGS_UPDATED", f"Updated settings ({s.preferred_vendor}/{s.plc_vendor}/{s.standard_profile}) via MCP", actor=actor)
-        return _summarize_design(_compute_design(prj))
+        prj = _project(args, user)
+        changes = {k: v for k, v in args.items() if k in SETTING_FIELDS and v is not None}
+        try:
+            prj.settings = ProjectSettings.model_validate({**prj.settings.model_dump(), **changes})
+        except ValidationError as exc:
+            raise ValueError(_explain(exc)) from exc
+        if not args.get("dry_run"):
+            _save(prj)
+            detail = ", ".join(f"{k}={v}" for k, v in changes.items()) or "no change"
+            record_audit_log(prj.tenant_id, prj.id, "MCP_SETTINGS_UPDATED", f"Updated settings via MCP: {detail}", actor=actor)
+        return {**_summarize_design(_compute_design(prj)), "saved": not args.get("dry_run")}
 
     if name == "run_engineering_verification":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         design = _compute_design(prj)
         return {
             "project_id": prj.id,
@@ -526,34 +577,29 @@ def execute_mcp_tool(
         }
 
     if name == "get_bom_and_io_schedule":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         design = _compute_design(prj)
         return {
             "project_id": prj.id,
             "bom_total_krw": design.bom_total_krw,
+            "items_without_price_not_in_total": sum(1 for b in design.bom if b.unit_price_krw == 0),
             "bom": [b.model_dump() for b in design.bom],
             "plc_modules": [m.model_dump() for m in design.plc_modules],
             "plc_channels": [ch.model_dump() for ch in design.plc_channels],
         }
 
     if name == "generate_plc_interlock_st":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         req_text = str(args.get("requirement_text", "")).strip()
         if not req_text:
             raise ValueError("requirement_text is required.")
         design = _compute_design(prj)
-        res = generate_interlock_code(prj, design.plc_channels, req_text, llm_config=get_llm_config())
+        res = generate_interlock_code(design, req_text, llm_cfg=get_llm_config())
         return res.model_dump()
 
     if name == "move_mounting_plate_component":
         actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         if args.get("reset"):
             prj.layout_overrides = {}
             action = "MCP_LAYOUT_RESET"
@@ -562,12 +608,14 @@ def execute_mcp_tool(
             tag = str(args.get("tag", "")).strip()
             if not tag or "x_mm" not in args or "y_mm" not in args:
                 raise ValueError("Provide tag, x_mm, and y_mm (or reset=true).")
+            if tag not in {c.tag for c in _compute_design(prj).panel_layout.components}:
+                raise ValueError(f"No component '{tag}' on the mounting plate.")
             overrides = dict(prj.layout_overrides)
             overrides[tag] = {"x_mm": round(float(args["x_mm"]), 1), "y_mm": round(float(args["y_mm"]), 1)}
             prj.layout_overrides = overrides
             action = "MCP_LAYOUT_MOVED"
             detail = f"Moved {tag} to ({args['x_mm']}, {args['y_mm']}) mm via MCP"
-        save_project(prj)
+        _save(prj)
         record_audit_log(prj.tenant_id, prj.id, action, detail, actor=actor)
         design = _compute_design(prj)
         return {
@@ -579,9 +627,7 @@ def execute_mcp_tool(
         }
 
     if name == "export_engineering_artifact":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
+        prj = _project(args, user)
         fmt = str(args.get("format", "")).strip()
         custom_macros = list_custom_macros(tenant_id=prj.tenant_id)
         design = _compute_design(prj)
@@ -590,7 +636,7 @@ def execute_mcp_tool(
             "eplan_ema": lambda: generate_eplan_ema_xml(prj, design.load_calculations, custom_macros=custom_macros, target_macro_file=args.get("macro_file")),
             "eplan_parts_csv": lambda: (f"{prj.id}_EPLAN_Parts.csv", export_eplan_parts_csv(design)),
             "plcopen_xml": lambda: (f"{prj.id}_PLCopen.xml", export_plcopen_xml(design)),
-            "plc_st": lambda: (f"{prj.id}_MainControl.st", design.plc_st_code),
+            "plc_st": lambda: (f"{prj.id}_MainControl.st", export_plc_st(design)),
             "bom_csv": lambda: (f"{prj.id}_BOM.csv", export_bom_csv(design)),
             "io_csv": lambda: (f"{prj.id}_IO_Map.csv", export_io_csv(design)),
             "terminals_csv": lambda: (f"{prj.id}_Terminals.csv", export_terminals_csv(design)),
@@ -606,27 +652,31 @@ def execute_mcp_tool(
     raise ValueError(f"Unknown MCP tool: {name}")
 
 
-def read_mcp_resource(uri: str) -> dict[str, Any]:
-    """Resolve a panelcraft:// MCP resource URI."""
-    init_db()
-    if uri == "panelcraft://tenants":
-        return {"uri": uri, "mimeType": "application/json", "text": json.dumps([t.model_dump() for t in list_tenants()], ensure_ascii=False, indent=2)}
-    if uri == "panelcraft://projects":
-        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(execute_mcp_tool("list_projects", {}), ensure_ascii=False, indent=2)}
-    if uri == "panelcraft://macros":
-        payload = {
-            "standard_macros": [m.model_dump() for m in STANDARD_MACROS],
-            "company_custom_macros": [m.model_dump() for m in list_custom_macros()],
-        }
+def read_mcp_resource(uri: str, user: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Resolve a panelcraft:// MCP resource URI within the caller's organization."""
+    _ensure_db()
+    enforce_permission(user, "read")
+
+    def as_json(payload: Any) -> dict[str, Any]:
         return {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False, indent=2)}
+
+    if uri == "panelcraft://tenants":
+        return as_json(execute_mcp_tool("list_tenants", {}, user=user)["tenants"])
+    if uri == "panelcraft://projects":
+        return as_json(execute_mcp_tool("list_projects", {}, user=user))
+    if uri == "panelcraft://macros":
+        return as_json(
+            {
+                "standard_macros": [m.model_dump() for m in STANDARD_MACROS],
+                "company_custom_macros": [m.model_dump() for m in list_custom_macros(tenant_id=tenant_filter(user, None))],
+            }
+        )
 
     if uri.startswith("panelcraft://projects/"):
         parts = uri[len("panelcraft://projects/") :].split("/", 1)
         if len(parts) == 2:
             pid, sub = parts
-            prj = get_project(pid)
-            if not prj:
-                raise ValueError(f"Project not found: {pid}")
+            prj = _project({"project_id": pid}, user)
             design = _compute_design(prj)
             if sub == "design":
                 return {"uri": uri, "mimeType": "application/json", "text": json.dumps(_summarize_design(design), ensure_ascii=False, indent=2)}
@@ -695,7 +745,7 @@ def get_mcp_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                         "type": "text",
                         "text": (
                             f"Compare control panel BOM cost, SCCR, and lead-time for project `{pid}` across LS Electric, Schneider Electric, Siemens, and ABB "
-                            f"using `switch_panel_vendor_or_standard` and present a Markdown comparison table."
+                            f"using `switch_panel_vendor_or_standard` with `dry_run: true` (so the project itself is not changed) and present a Markdown comparison table."
                         ),
                     },
                 }
@@ -781,6 +831,8 @@ def handle_mcp_jsonrpc(
                     },
                 )
             except Exception as exc:
+                if not isinstance(exc, (ValueError, HTTPException, ConflictError)):
+                    log.exception("MCP tool %s failed", tool_name)
                 return _rpc_ok(
                     req_id,
                     {
@@ -797,7 +849,7 @@ def handle_mcp_jsonrpc(
 
         if method == "resources/read":
             uri = str(params.get("uri", ""))
-            res = read_mcp_resource(uri)
+            res = read_mcp_resource(uri, user=user)
             return _rpc_ok(req_id, {"contents": [res]})
 
         if method == "prompts/list":
@@ -844,7 +896,7 @@ def get_mcp_server_metadata(base_url: str = "http://localhost:8000") -> dict[str
                 "mcpServers": {
                     "panelcraft-ai": {
                         "url": f"{base_url.rstrip('/')}/mcp",
-                        "headers": {"Authorization": "Bearer <OPTIONAL_JWT_TOKEN>"},
+                        "headers": {"Authorization": "Bearer <ACCESS_TOKEN>"},
                     }
                 }
             },
@@ -856,9 +908,20 @@ def get_mcp_server_metadata(base_url: str = "http://localhost:8000") -> dict[str
 # Stdio Transport Runner (`python3 -m backend.mcp_server`)
 # ---------------------------------------------------------------------------
 
+def _stdio_user() -> Optional[dict[str, Any]]:
+    """On a shared server the stdio client acts as the account whose token is in PANELCRAFT_MCP_TOKEN."""
+    token = os.getenv("PANELCRAFT_MCP_TOKEN", "").strip()
+    if token:
+        return resolve_token(token)
+    if auth_required():
+        raise SystemExit("PANELCRAFT_AUTH_REQUIRED=true: set PANELCRAFT_MCP_TOKEN to the access token of a signed-in account.")
+    return None
+
+
 def run_stdio_server() -> None:
     """Run MCP server over stdin/stdout (newline-delimited JSON-RPC 2.0 per MCP spec)."""
-    init_db()
+    _ensure_db()
+    user = _stdio_user()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -875,12 +938,12 @@ def run_stdio_server() -> None:
             continue
 
         if isinstance(msg, list):
-            batch_out = [r for item in msg if (r := handle_mcp_jsonrpc(item)) is not None]
+            batch_out = [r for item in msg if (r := handle_mcp_jsonrpc(item, user=user)) is not None]
             if batch_out:
                 sys.stdout.write(json.dumps(batch_out, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
         else:
-            resp = handle_mcp_jsonrpc(msg)
+            resp = handle_mcp_jsonrpc(msg, user=user)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()

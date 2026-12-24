@@ -1,7 +1,7 @@
 {
   "name": "panelcraft-ai-desktop",
   "productName": "PanelCraft AI",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Industrial electrical & control panel SSOT design automation desktop application",
   "main": "main.js",
   "homepage": "https://github.com/knoxxr/panelcraft-ai",

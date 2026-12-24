@@ -41,7 +41,8 @@ mac:
   category: public.app-category.developer-tools
   target:
     - target: dmg
-      arch: [arm64, x64]
+      # The bundled backend is built for the runner's CPU only, so an x64 image would contain an arm64 backend.
+      arch: [arm64]
 
 linux:
   icon: build/icon.png

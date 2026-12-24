@@ -27,7 +27,7 @@ a = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    excludes=["psycopg", "psycopg2"],  # the desktop app always uses SQLite
     noarchive=False,
 )
 

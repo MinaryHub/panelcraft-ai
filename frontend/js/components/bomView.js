@@ -1,10 +1,11 @@
 /** View 02: Deterministic Capacity Calculations, Thermal Sizing & Synchronized Vendor BOM */
 
 import { api } from "../api.js";
+import { html } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 function won(n) {
-  return `₩${Number(n || 0).toLocaleString()}`;
+  return Number(n) > 0 ? `₩${Number(n).toLocaleString()}` : getLang() === "ko" ? "단가 없음" : "no price";
 }
 
 export function renderBomView(container, design) {
@@ -15,14 +16,14 @@ export function renderBomView(container, design) {
   const selChecks = s.selectivity_checks || [];
 
   const coordBadge = (st) => {
-    if (st === "TOTAL") return `<span class="sev-badge sev-INFO" style="background:var(--ok-bg);color:var(--ok-green)">TOTAL</span>`;
-    if (st === "PARTIAL") return `<span class="sev-badge sev-WARNING">PARTIAL</span>`;
-    return `<span class="sev-badge sev-ERROR">NON-SEL</span>`;
+    if (st === "TOTAL") return html`<span class="sev-badge sev-INFO" style="background:var(--ok-green-soft);color:var(--ok-green)">TOTAL</span>`;
+    if (st === "PARTIAL") return html`<span class="sev-badge sev-WARNING">PARTIAL</span>`;
+    return html`<span class="sev-badge sev-ERROR">NON-SEL</span>`;
   };
 
   const selRows = selChecks
     .map(
-      (sc) => `
+      (sc) => html`
       <tr>
         <td class="mono" style="font-weight:700">${sc.tag}</td>
         <td>${sc.name}</td>
@@ -31,15 +32,14 @@ export function renderBomView(container, design) {
         <td class="num"><strong>${sc.ik3_branch_ka} kA</strong></td>
         <td class="num">${sc.selectivity_ratio}×</td>
         <td>${coordBadge(sc.coordination_status)}</td>
-        <td>${sc.breaking_ok ? `<span class="sev-badge sev-INFO" style="background:var(--ok-bg);color:var(--ok-green)">Icu OK</span>` : `<span class="sev-badge sev-ERROR">Icu FAIL</span>`}</td>
+        <td>${sc.breaking_ok ? html`<span class="sev-badge sev-INFO" style="background:var(--ok-green-soft);color:var(--ok-green)">Icu OK</span>` : html`<span class="sev-badge sev-ERROR">Icu FAIL</span>`}</td>
         <td style="font-size:11.5px;color:var(--ink-secondary)">${sc.note}</td>
       </tr>`
-    )
-    .join("");
+    );
 
   const calcRows = calcs
     .map(
-      (c) => `
+      (c) => html`
       <tr>
         <td class="mono" style="font-weight:700">${c.tag}</td>
         <td>${c.name}</td>
@@ -52,16 +52,16 @@ export function renderBomView(container, design) {
         <td class="num">${c.starting_current_a} A</td>
         <td class="num">${project.settings.standard_profile === "UL 508A" ? `${c.wire_sq}SQ / ${c.wire_awg}` : `${c.wire_sq} SQ`}</td>
         <td class="num" style="color:${c.voltage_drop_pct > 3 ? "var(--err-red)" : "var(--ok-green)"}">${c.voltage_drop_pct}%</td>
-        <td class="mono">${c.breaker_part} (${c.breaker_icu_ka}kA)</td>
+        <td class="mono">${c.breaker_part}${c.breaker_icu_ka > 0 ? ` (${c.breaker_icu_ka}kA)` : ""}</td>
         <td class="num">${c.heat_loss_w} W</td>
         <td class="mono" style="font-size:11.5px;color:var(--ink-secondary)">${c.formula_trace}</td>
       </tr>`
-    )
-    .join("");
+    );
 
+  const unpriced = bom.filter((b) => b.unit_price_krw <= 0).length;
   const bomRows = bom
     .map(
-      (b) => `
+      (b) => html`
       <tr>
         <td class="num">${b.line_no}</td>
         <td><strong>${b.category}</strong></td>
@@ -69,18 +69,17 @@ export function renderBomView(container, design) {
         <td>${b.manufacturer}</td>
         <td class="mono" style="font-weight:700;color:${b.lifecycle_status.includes("사내표준") ? "var(--ok-green)" : "var(--accent-blue)"}">
           ${b.part_number}
-          ${b.lifecycle_status.includes("사내표준") ? `<span class="sev-badge sev-INFO" style="margin-left:4px">${isKo ? "사내DB" : "CUSTOM"}</span>` : ""}
+          ${b.lifecycle_status.includes("사내표준") ? html`<span class="sev-badge sev-INFO" style="margin-left:4px">${isKo ? "사내DB" : "CUSTOM"}</span>` : ""}
         </td>
-        <td>${b.spec}</td>
+        <td>${b.spec}<div style="font-size:11px;color:var(--ink-muted)">${b.lifecycle_status}</div></td>
         <td class="num">${b.quantity} ${b.unit && b.unit !== "EA" ? b.unit : ""}</td>
         <td class="num">${won(b.unit_price_krw)}</td>
         <td class="num">${won(b.total_price_krw)}</td>
         <td class="num">${b.lead_time_days}${isKo ? "일" : "d"}</td>
       </tr>`
-    )
-    .join("");
+    );
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="grid-2">
         <div class="panel">
@@ -98,7 +97,7 @@ export function renderBomView(container, design) {
                 <tr><td>${isKo ? "선정 주 차단기 (-Q0) / SCCR" : "Main MCCB (-Q0) / Panel SCCR"}</td><td class="num"><strong>${s.main_breaker_part}</strong> (${s.main_breaker_rating_a}AT · Icu ${s.main_breaker_icu_ka}kA)</td></tr>
                 <tr><td>${isKo ? "IEC 60909 주모선 단락전류 (I''k3 / 피크 ip)" : "IEC 60909 Main Bus Fault (I''k3 / Peak ip)"}</td><td class="num"><strong>${s.ik3_main_ka} kA</strong> / ${s.ip_peak_ka} kA (Margin ${s.main_breaking_margin_pct}%)</td></tr>
                 <tr><td>${isKo ? "주 인입 케이블 (SQ / AWG)" : "Main Feeder Cable (SQ / AWG)"}</td><td class="num"><strong>${s.main_wire_sq} mm² (${s.main_wire_awg})</strong></td></tr>
-                <tr><td>${isKo ? "강압 변압기 (-T1)" : "Step-Down Transformer (-T1)"}</td><td class="num">${s.transformer_part ? `<strong>${s.transformer_part} (${s.transformer_kva}kVA)</strong>` : (isKo ? "불필요 (직결)" : "Not Required")}</td></tr>
+                <tr><td>${isKo ? "강압 변압기 (-T1)" : "Step-Down Transformer (-T1)"}</td><td class="num">${s.transformer_part ? html`<strong>${s.transformer_part} (${s.transformer_kva}kVA)</strong>` : (isKo ? "불필요 (직결)" : "Not Required")}</td></tr>
                 <tr><td>${isKo ? "DC 24V 제어전원 부하 / SMPS" : "DC 24V Load / SMPS"}</td><td class="num">${s.total_dc24v_current_a} A / <strong>${s.smps_selected_part} (${s.smps_capacity_a}A, ${smpsPct}%)</strong></td></tr>
               </tbody>
             </table>
@@ -111,13 +110,13 @@ export function renderBomView(container, design) {
               <h2 class="panel-title">${isKo ? "IEC 60890 정밀 열해석 · 냉각 용량 선정" : "IEC 60890 Precision Thermal & Cooling Analysis"}</h2>
               <p class="panel-subtitle">${isKo ? `주위온도 ${project.settings.ambient_temp_c}°C → 목표 ${project.settings.max_internal_temp_c}°C 이하` : `Ambient ${project.settings.ambient_temp_c}°C → Target ≤ ${project.settings.max_internal_temp_c}°C`}${thm ? ` · ${thm.install_type}` : ""}</p>
             </div>
-            ${thm ? `<span class="tag-pill" style="background:${thm.cooling_mode === "PANEL_AC" ? "var(--warn-bg);color:var(--warn-amber)" : "var(--ok-bg);color:var(--ok-green)"}">${thm.cooling_mode}</span>` : ""}
+            ${thm ? html`<span class="tag-pill" style="background:${thm.cooling_mode === "PANEL_AC" ? "var(--warn-amber-soft)" : "var(--ok-green-soft)"};color:${thm.cooling_mode === "PANEL_AC" ? "var(--warn-amber)" : "var(--ok-green)"}">${thm.cooling_mode}</span>` : ""}
           </div>
           <div class="panel-body">
             <table class="data-table">
               <tbody>
                 <tr><td>${isKo ? "제어반 내부 총 발열량 (Q) / 자연방열 (P_nat)" : "Total Heat Loss (Q) / Natural Dissipation"}</td><td class="num"><strong>${s.total_heat_loss_w} W</strong> / ${thm ? `${thm.natural_dissipation_w} W (Ae ${thm.effective_surface_m2} m²)` : "-"}</td></tr>
-                <tr><td>${isKo ? "미냉각 예상 온도 → 냉각 후 내부 온도" : "Predicted Uncooled → Cooled Internal Temp"}</td><td class="num">${thm ? `<span style="color:${thm.predicted_uncooled_temp_c > project.settings.max_internal_temp_c ? "var(--err-red)" : "var(--ok-green)"}">${thm.predicted_uncooled_temp_c}°C</span> → <strong style="color:var(--ok-green)">${thm.predicted_cooled_temp_c}°C</strong> (Δ+${thm.thermal_margin_c}K)` : "-"}</td></tr>
+                <tr><td>${isKo ? "미냉각 예상 온도 → 냉각 후 내부 온도" : "Predicted Uncooled → Cooled Internal Temp"}</td><td class="num">${thm ? html`<span style="color:${thm.predicted_uncooled_temp_c > project.settings.max_internal_temp_c ? "var(--err-red)" : "var(--ok-green)"}">${thm.predicted_uncooled_temp_c}°C</span> → <strong style="color:var(--ok-green)">${thm.predicted_cooled_temp_c}°C</strong> (Δ+${thm.thermal_margin_c}K)` : "-"}</td></tr>
                 <tr><td>${isKo ? "순 필요 냉각량 / 필요 환기 풍량" : "Net Cooling Required / Required Airflow"}</td><td class="num"><strong>${thm ? `${thm.net_cooling_required_w} W` : "-"}</strong> / ${s.cooling_required_m3h} m³/h</td></tr>
                 <tr><td>${isKo ? "선정 냉각 장치 (BOM 자동 반영)" : "Selected Cooling Unit (Auto-BOM)"}</td><td class="num"><strong>${thm ? `${thm.recommended_cooling_part} (${thm.recommended_cooling_capacity_w}W)` : s.cooling_solution}</strong></td></tr>
                 <tr><td>${isKo ? "추천 외함 규격 (W×H×D)" : "Enclosure Size (W×H×D)"}</td><td class="num"><strong>${s.enclosure_size_mm}</strong> (${s.enclosure_part})</td></tr>
@@ -150,7 +149,7 @@ export function renderBomView(container, design) {
                 <th>${isKo ? "비고" : "Engineering Note"}</th>
               </tr>
             </thead>
-            <tbody>${selRows || `<tr><td colspan="9" style="text-align:center;color:var(--ink-muted)">No AC power branches</td></tr>`}</tbody>
+            <tbody>${selRows || html`<tr><td colspan="9" style="text-align:center;color:var(--ink-muted)">No AC power branches</td></tr>`}</tbody>
           </table>
         </div>
       </div>
@@ -162,7 +161,7 @@ export function renderBomView(container, design) {
             <p class="panel-subtitle">${t("v2BomSub")}</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "dossier_html")}" target="_blank" rel="noopener">${isKo ? "계산서 인쇄 (HTML)" : "Print Dossier"}</a>
+            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "dossier_html")}">${isKo ? "계산서 (HTML)" : "Dossier (HTML)"}</a>
             <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "eplan_aml")}">EPLAN AML</a>
             <a class="btn btn-secondary btn-sm" href="${api.exportEmaUrl(project.id)}">EPLAN .ema</a>
             <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "bom_csv")}">${t("btnDownloadBom")}</a>
@@ -188,7 +187,7 @@ export function renderBomView(container, design) {
             <tbody>
               ${bomRows}
               <tr class="total-row">
-                <td colspan="8" style="text-align:right">${t("bomTotalLabel")}</td>
+                <td colspan="8" style="text-align:right">${t("bomTotalLabel")}${unpriced ? (isKo ? ` (단가 없는 ${unpriced}건 제외)` : ` (${unpriced} item(s) without a price not included)`) : ""}</td>
                 <td class="num" style="color:var(--accent-blue);font-size:15px">${won(bom_total_krw)}</td>
                 <td></td>
               </tr>

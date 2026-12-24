@@ -9,6 +9,16 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: panelcraft
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: panelcraft_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U panelcraft" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,9 +28,13 @@ jobs:
         with:
           node-version: "22"
       - name: Install Python dependencies
-        run: pip install fastapi uvicorn pydantic python-multipart
+        run: pip install -r requirements.txt
       - name: Run unit & integration tests
         run: python3 -m unittest discover -s tests -v
+      - name: Run HTTP tests on PostgreSQL
+        env:
+          TEST_DATABASE_URL: postgresql://panelcraft:ci-only@127.0.0.1:5432/panelcraft_test
+        run: python3 -m unittest tests.test_http_api -v
       - name: Verify frontend ES module syntax
         run: |
           for f in frontend/js/*.js frontend/js/components/*.js; do

@@ -5,9 +5,23 @@
 <h1 align="center">PanelCraft AI</h1>
 
 <p align="center">
-  <strong>B2B Cloud SaaS Control Panel SSOT Design Automation Platform (v0.8.0)</strong><br />
+  <strong>B2B Cloud SaaS Control Panel SSOT Design Automation Platform (v0.9.0)</strong><br />
   MCP Server (Stdio &amp; HTTP) · IEC 60909 Short-Circuit &amp; Selectivity · IEC 60890 Thermal · EPLAN .ema Editor · Multi-Tenant RBAC · 2D Drag-and-Drop
 </p>
+
+---
+
+## 실무 적용 전 확인 (Before using it on a real project)
+
+이 도구는 설계 **초안과 검토 자료**를 만듭니다. 아래 항목은 사람이 확인해야 합니다.
+
+1. **사내 부품 DB를 먼저 등록하세요.** 내장 카탈로그의 형번·단가·납기·외형 치수는 참고값이며 제조사 최신 자료와 대조되지 않았습니다. BOM에 `참고품목`으로 표시되고, `BOM-001` 경고는 확인된 부품으로 바뀔 때까지 남습니다.
+2. **`검증` 화면의 ERROR를 모두 해결하세요.** `미선정`은 카탈로그에 충분한 용량의 부품이 없다는 뜻입니다. 오류가 남은 채 발행하려면 사유를 적어야 하고, 그 사유가 모든 도서에 인쇄됩니다.
+3. **`[가정]` 표시 값을 확인하세요.** 가져온 파일이나 사양서에 없어서 가정한 값입니다.
+4. **전원 조건은 실측·협의 값을 넣으세요.** 변압기 용량, %Z, 간선 길이와 굵기에 따라 단락전류와 차단용량 판정이 달라집니다.
+5. **안전회로는 별도로 검증하세요.** 이 도구는 달성 PL/SIL을 계산하지 않습니다. ISO 13849-1/-2에 따른 위험성 평가, PL 계산, 유효성 확인이 필요합니다.
+6. **PLC 코드와 EPLAN 파일은 해당 툴에서 열어 확인하세요.** GX Works3·XG5000·TIA Portal 등에서의 컴파일과 EPLAN 가져오기는 시험하지 않았습니다. 생성한 ST는 안전 기능이 아닌 일반 제어용입니다.
+7. **자격 있는 전기 기술자의 검토와 승인** 없이 제작·시공에 쓰지 마세요.
 
 ---
 
@@ -38,7 +52,7 @@ PanelCraft AI exposes its full electrical control-panel SSOT engine via **MCP (`
 }
 ```
 
-Or connect remotely via **Streamable HTTP** (`POST http://<host>:8000/mcp` with optional `Authorization: Bearer <JWT>`).
+Or connect remotely via **Streamable HTTP** (`POST https://<host>/mcp` with `Authorization: Bearer <JWT>`). On a shared server the stdio process needs the token in `PANELCRAFT_MCP_TOKEN`; tools see only the organization of that user.
 
 ---
 
@@ -56,17 +70,32 @@ Or connect remotely via **Streamable HTTP** (`POST http://<host>:8000/mcp` with 
 
 ## Cross-Platform & Cloud SaaS Deployment
 
-### 1. Local Web Server or Cloud Docker Compose (PostgreSQL 16 + FastAPI)
+### 1-A. 한 사람이 쓰는 PC (SQLite, 로그인 없음)
 ```bash
-# Local (SQLite)
 pip install -r requirements.txt
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
+uvicorn backend.main:app --port 8000      # http://127.0.0.1:8000
+```
+이 방식은 **같은 컴퓨터에서만** 접속됩니다. 처음 실행하면 예제 프로젝트가 들어 있습니다. 데이터는 `panelcraft.db`(`PANELCRAFT_DB_PATH`로 변경)에 저장됩니다.
 
-# Cloud SaaS (PostgreSQL 16 + FastAPI)
-docker compose up -d
+### 1-B. 회사 공용 서버 (Docker Compose: nginx HTTPS + FastAPI + PostgreSQL 16)
+```bash
+cp .env.example .env             # 필수 값 4개를 채웁니다 (파일 안의 openssl 명령 참고)
+mkdir -p deploy/certs            # fullchain.pem, privkey.pem 을 넣습니다 (사내 CA 또는 공인 인증서)
+docker compose up -d --build
+```
+- 첫 관리자는 `.env`의 `PANELCRAFT_ADMIN_EMAIL`/`PANELCRAFT_ADMIN_PASSWORD`로 만들어집니다. 로그인한 뒤 비밀번호를 바꾸고, 오른쪽 위 계정 버튼에서 사용자를 추가하세요.
+- 권한: `viewer` 열람 · `designer` 편집과 초안 리비전 · `reviewer` 발행 승인 · `admin` 사용자와 조직 관리. 조직(Org)끼리는 서로의 데이터를 볼 수 없습니다.
+- 8000 포트를 외부에 열지 마세요. 로그인 시도 제한은 nginx가 넘겨주는 접속 주소를 사용합니다.
+- 사내 인증서를 쓰면 `docker compose restart nginx`로 갱신한 인증서를 적용합니다.
+
+**백업과 복원** (리비전에 발행 도면이 들어 있으므로 매일 백업하세요)
+```bash
+docker compose exec -T postgres pg_dump -U panelcraft -Fc panelcraft > panelcraft_$(date +%F).dump
+docker compose exec -T postgres pg_restore -U panelcraft -d panelcraft --clean --if-exists < panelcraft_2026-01-31.dump
+sqlite3 panelcraft.db ".backup panelcraft_backup.db"     # 1-A 방식
 ```
 
-### 2. Desktop Installers — Windows (`.exe`/`.msi`), macOS (`.dmg`), Linux (`.AppImage`/`.deb`)
+### 2. Desktop Installers — Windows (`.exe`/`.msi`), macOS (`.dmg`, Apple Silicon), Linux (`.AppImage`/`.deb`)
 ```bash
 # Bundle embedded Python backend binary
 pip install pyinstaller
@@ -76,13 +105,13 @@ pyinstaller --clean --distpath dist/backend packaging/panelcraft-backend.spec
 cd desktop
 npm install
 npm run dist:win    # Windows NSIS (.exe) & MSI
-npm run dist:mac    # macOS (.dmg arm64 + x64)
+npm run dist:mac    # macOS (.dmg arm64)
 npm run dist:linux  # Linux (.AppImage + .deb)
 ```
 
 ### 3. Android Installer (`.apk` / `.aab`) & PWA
 - **PWA**: Open PanelCraft AI in Chrome on Android and tap **Install App** (`manifest.json` + `sw.js`).
-- **Native Android APK/AAB (Capacitor)**:
+- **Native Android APK/AAB (Capacitor)**: 회사 공용 서버(1-B)의 `https://` 주소를 로그인 화면에 입력해 사용합니다. 서명 키는 직접 설정해야 합니다.
 ```bash
 cd mobile
 npm install
@@ -106,4 +135,7 @@ Pushing a `v*.*.*` tag automatically triggers [`.github/workflows/release.yml`](
 ## Running Tests
 ```bash
 python3 -m unittest discover -s tests -v
+
+# HTTP tests on PostgreSQL (each server uses its own schema)
+TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:5432/testdb python3 -m unittest tests.test_http_api -v
 ```

@@ -16,11 +16,14 @@ from typing import Any
 from backend.models import LlmConfig
 
 
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"))
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -34,7 +37,10 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("LLM answer is not a JSON object")
+    return data
 
 
 def test_llm_connection(cfg: LlmConfig) -> dict[str, Any]:
@@ -134,5 +140,5 @@ def call_llm_json(cfg: LlmConfig, system_prompt: str, user_prompt: str) -> tuple
         )
         content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
         return _extract_json_block(content), f"LLM ({cfg.model})"
-    except Exception:
-        return None, f"Offline Fallback ({cfg.provider} unreachable)"
+    except Exception as exc:  # unreachable, timeout, HTTP error or an answer that is not JSON
+        return None, f"{cfg.provider}: {exc.__class__.__name__}"

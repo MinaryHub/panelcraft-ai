@@ -2,6 +2,30 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.9.0] - 2026-12-25
+Release for real project work. **Recalculate designs made with 0.8.0 or earlier before using them**: sizing, tags, PLC addresses and enclosure choice can change.
+### Changed — engineering
+- **Nothing undersized is selected any more**: when no catalog part is large enough the BOM shows `미선정` and `ERC-007` is an ERROR. Before, the largest available part was used silently.
+- Wire selection includes ambient and grouping derating, breaker coordination and voltage drop; short-circuit results include the supply feeder (size and length are inputs) and an upper bound for the breaking-capacity check.
+- Circuits are expanded by quantity: every breaker, drive, contactor, filter and terminal has its own unique tag in the BOM, schematics, terminal list and layout.
+- The mounting plate now contains transformer, EMI filters, relays, circuit protectors and all safety devices, so the enclosure is sized for them. Devices that do not fit are an ERROR (`LAY-004`).
+- PLC addresses and symbols are unique for all six vendors; ST code, PLCopen XML and I/O list use the same symbols.
+- New checks: missing or assumed input (`INP-xxx`), unverified or unpriced parts and materials outside the BOM (`BOM-xxx`), UL 508A SCCR (`ERC-012`), safety functions on the transformer branch (`SAF-004`).
+- Safety relays are listed with their real manufacturer.
+### Changed — input
+- Excel/CSV/PDF import reports every skipped row and every assumed value instead of filling in numbers. Assumptions are marked `[가정]` in the load notes until you confirm them.
+- AI drafts only keep figures that appear in the specification text. Specification texts leave the server only if an external LLM is configured; the default is the built-in parser.
+### Changed — security and data
+- `PANELCRAFT_AUTH_REQUIRED=true` runs a shared server: login for everything, strict separation of organizations, no demo accounts, first administrator from the environment, user administration and password change in the app.
+- Without login the server only answers the same computer. **`--host 0.0.0.0` without login no longer works.**
+- Two people editing the same project no longer overwrite each other: the second one gets a message and the current version.
+- Released revisions archive the computed design and can be exported again unchanged. Releasing with open ERRORs needs a written reason, which is printed on every document.
+- All user text is escaped in the UI, drawings, CSV and HTML exports; security headers, upload limits and sign-in limits were added.
+- The desktop app stores its database in the user's data folder. Before, it was lost on exit.
+- Docker Compose requires its secrets, uses HTTPS and does not publish the API port. macOS installers are Apple Silicon only.
+### Not verified
+- EPLAN `.ema`/AML, PLCopen XML and ST code have not been opened in the vendors' tools.
+
 ## [0.8.0] - 2026-11-27
 ### Added
 - **Model Context Protocol (MCP) Server — Stdio & Streamable HTTP (`2025-03-26` / `2024-11-05`)**:

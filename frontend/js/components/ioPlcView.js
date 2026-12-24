@@ -1,6 +1,7 @@
 /** View 03: PLC Rack Visualizer, I/O Table, ST Scaffolding & AI Natural-Language Interlock Generator */
 
 import { api } from "../api.js";
+import { html } from "../html.js";
 import { getLang, t } from "../i18n.js";
 
 export function renderIoPlcView(container, design, showToast) {
@@ -11,7 +12,7 @@ export function renderIoPlcView(container, design, showToast) {
     .map((m) => {
       const pct = m.channels > 0 ? Math.round((m.used_channels / m.channels) * 100) : 100;
       const pillCls = m.module_type === "DI" ? "pill-di" : m.module_type === "DO" ? "pill-do" : m.module_type === "AI" ? "pill-ai" : m.module_type === "AO" ? "pill-ao" : "";
-      return `
+      return html`
         <div class="plc-slot">
           <div class="plc-slot-head">
             <span>SLOT ${m.slot}</span>
@@ -21,15 +22,14 @@ export function renderIoPlcView(container, design, showToast) {
           <div style="font-size:11px;color:var(--ink-muted)">${m.channels > 0 ? `${m.used_channels}/${m.channels} pt (${pct}%)` : (isKo ? "시스템 기본" : "System Base")}</div>
           ${
             m.channels > 0
-              ? `<div class="plc-slot-bar"><div class="plc-slot-fill" style="width:${pct}%"></div></div>
+              ? html`<div class="plc-slot-bar"><div class="plc-slot-fill" style="width:${pct}%"></div></div>
                  <div class="mono" style="font-size:10.5px;color:var(--ink-secondary)">${m.start_address} ~ ${m.end_address}</div>`
-              : `<div style="font-size:10.5px;color:var(--ink-secondary)">${m.manufacturer}</div>`
+              : html`<div style="font-size:10.5px;color:var(--ink-secondary)">${m.manufacturer}</div>`
           }
         </div>`;
-    })
-    .join("");
+    });
 
-  container.innerHTML = `
+  container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">
@@ -148,7 +148,7 @@ export function renderIoPlcView(container, design, showToast) {
       engTag.textContent = res.engine_used;
       const alarmRows = res.alarms
         .map(
-          (a) => `
+          (a) => html`
           <tr>
             <td class="mono" style="font-weight:700;color:var(--err-red)">${a.alarm_code}</td>
             <td>${a.condition}</td>
@@ -156,11 +156,14 @@ export function renderIoPlcView(container, design, showToast) {
             <td>${a.reset_policy}</td>
             <td class="mono" style="font-size:11.5px">${a.related_io.join(", ") || "-"}</td>
           </tr>`
-        )
-        .join("");
+        );
 
       outDiv.hidden = false;
-      outDiv.innerHTML = `
+      outDiv.innerHTML = html`
+        <div class="notice-panel">
+          <strong>${isKo ? "사용 전 확인할 사항" : "Check before use"}</strong>
+          <ul>${res.notes.map((note) => html`<li>${note}</li>`)}</ul>
+        </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -219,9 +222,8 @@ export function renderIoPlcView(container, design, showToast) {
         ch.wire_number.toLowerCase().includes(q)
       );
     });
-    tbody.innerHTML = filtered
-      .map(
-        (ch) => `
+    tbody.innerHTML = html`${filtered.map(
+      (ch) => html`
         <tr>
           <td><span class="tag-pill pill-${ch.io_type.toLowerCase()}">${ch.io_type}</span></td>
           <td class="mono" style="font-weight:700">${ch.plc_address}</td>
@@ -232,8 +234,7 @@ export function renderIoPlcView(container, design, showToast) {
           <td>${ch.signal_name}</td>
           <td class="mono">${ch.voltage}</td>
         </tr>`
-      )
-      .join("");
+    )}`;
   };
 
   filterEl.addEventListener("change", renderRows);

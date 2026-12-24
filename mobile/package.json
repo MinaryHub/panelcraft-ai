@@ -1,6 +1,6 @@
 {
   "name": "panelcraft-ai-mobile",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "PanelCraft AI Android APK / AAB mobile & tablet packaging via Capacitor",
   "scripts": {
     "cap:add:android": "npx cap add android",

@@ -9,21 +9,38 @@ Features:
 
 from __future__ import annotations
 
+import logging
+import math
+import re
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Any, Optional
+from urllib.parse import quote
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from backend import security
 from backend.auth import (
     ROLE_PERMISSIONS,
+    auth_required,
+    can_access_tenant,
+    check_password_policy,
     create_access_token,
     enforce_permission,
+    enforce_platform_admin,
+    enforce_tenant,
+    get_current_user,
     get_optional_user,
     hash_password,
+    is_platform_admin,
+    jwt_secret,
+    login_throttle,
+    tenant_filter,
     verify_password,
 )
 from backend.db import get_db_info
@@ -44,6 +61,7 @@ from backend.exporters import (
     export_fat_checklist_md,
     export_full_package_zip,
     export_io_csv,
+    export_plc_st,
     export_plcopen_xml,
     export_project_dxf,
     export_project_layout_dxf,
@@ -51,6 +69,7 @@ from backend.exporters import (
     export_wire_labels_csv,
 )
 from backend.importers import (
+    ImportFileError,
     export_catalog_template_csv,
     export_load_template_csv,
     extract_pdf_text,
@@ -78,29 +97,36 @@ from backend.models import (
     LayoutPositionsUpdateRequest,
     LlmConfig,
     LoadUnit,
+    PasswordChangeRequest,
     Project,
     ProjectSettings,
     RevisionRecord,
+    RevisionStatus,
     RuleCheckItem,
     TenantOrg,
     UpdateCheckResponse,
     UpdateConfig,
     UserPublic,
+    UserUpdateRequest,
 )
 from backend.storage import (
+    ConflictError,
     clear_custom_catalog,
     create_revision,
     create_user,
     delete_custom_catalog_item,
     delete_custom_macro,
     delete_project,
+    delete_user,
     diff_revisions,
     get_llm_config,
     get_project,
     get_revision,
+    get_revision_design_json,
     get_tenant,
     get_update_config,
     get_user_by_email,
+    get_user_by_id,
     init_db,
     list_audit_logs,
     list_custom_catalog,
@@ -115,6 +141,7 @@ from backend.storage import (
     save_tenant,
     save_update_config,
     update_revision_status,
+    update_user,
     upsert_custom_catalog_items,
     upsert_custom_macro,
 )
@@ -123,22 +150,72 @@ from backend.version import get_app_version, get_runtime_info, read_changelog_en
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
+log = logging.getLogger("panelcraft.api")
+
+# Totals above this are a typing mistake or an attack, not one control panel.
+MAX_LOAD_ROWS = 500
+MAX_TOTAL_QUANTITY = 5000
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    jwt_secret()  # refuses to start a shared server that has no private signing secret
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="PanelCraft AI — Multi-Tenant Industrial Control Panel SaaS API",
     version=get_app_version(),
+    lifespan=_lifespan,
 )
+security.install(app)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+CurrentUser = Annotated[Optional[dict], Depends(get_current_user)]
 
 
-@app.on_event("startup")
-def _startup() -> None:
-    init_db()
+@app.exception_handler(ImportFileError)
+async def _on_bad_file(_: Request, exc: ImportFileError) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(ConflictError)
+async def _on_conflict(_: Request, exc: ConflictError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+def _load_project(project_id: str, user: Optional[dict]) -> Project:
+    """Fetch a project the user may see. Foreign projects look exactly like missing ones."""
+    prj = get_project(project_id)
+    if not prj or not can_access_tenant(user, prj.tenant_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return prj
+
+
+def _load_revision(project_id: str, rev_id: str, user: Optional[dict]) -> tuple[Project, RevisionRecord]:
+    prj = _load_project(project_id, user)
+    rev = get_revision(rev_id)
+    if not rev or rev.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Revision not found.")
+    return prj, rev
+
+
+def _check_id(value: str, label: str) -> str:
+    """IDs become file names, URLs and headers."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise HTTPException(status_code=422, detail=f"{label}에는 영문, 숫자, -, _ 만 64자까지 쓸 수 있습니다.")
+    return value
+
+
+def _check_project_size(project: Project) -> None:
+    if len(project.loads) > MAX_LOAD_ROWS or sum(l.quantity for l in project.loads) > MAX_TOTAL_QUANTITY:
+        raise HTTPException(status_code=422, detail=f"부하는 {MAX_LOAD_ROWS}행, 총 수량 {MAX_TOTAL_QUANTITY}개까지 등록할 수 있습니다.")
+
+
+def _update_project(prj: Project) -> Project:
+    """Save a project this request has just read; fails if somebody else saved it meanwhile."""
+    _check_project_size(prj)
+    return save_project(prj, expected_updated_at=prj.updated_at)
 
 
 def _to_user_public(row: dict) -> UserPublic:
@@ -169,8 +246,33 @@ def compute_full_design(
     terminals = build_terminals(load_calcs, plc_channels)
     panel_layout = build_panel_layout(project, power_summary, load_calcs, plc_modules)
 
-    # Inject duct-routed Panel Internal Wiring directly into BOM (unit = M)
+    # Terminal blocks follow the generated terminal strips (+10% spare)
     next_line = len(bom) + 1
+    for strip, spec in (("-X1", "동력 배선 단자대"), ("-X2", "제어/PLC I/O 배선 단자대")):
+        points = sum(1 for t in terminals if t.strip == strip)
+        if not points:
+            continue
+        max_sq = max(t.wire_sq for t in terminals if t.strip == strip)
+        qty = math.ceil(points * 1.1)
+        price = 1800 if max_sq <= 4 else int(1800 + max_sq * 260)
+        bom.append(
+            BomItem(
+                line_no=next_line,
+                category="단자대 (Terminal Block)",
+                iec_tags=[strip],
+                manufacturer="Phoenix Contact",
+                part_number="UT / PT 시리즈 (굵기별 형번 지정)" if strip == "-X1" else "PT 2.5",
+                spec=f"{spec} 최대 {max_sq:g}SQ, {points}점 + 예비 10%",
+                quantity=qty,
+                unit_price_krw=price,
+                total_price_krw=qty * price,
+                lead_time_days=2,
+            )
+        )
+        bom_total += qty * price
+        next_line += 1
+
+    # Inject duct-routed Panel Internal Wiring directly into BOM (unit = M)
     for w in panel_layout.wire_length_summary:
         wire_std = f"UL 1015 {w.wire_awg} ({w.wire_sq} SQ)" if project.settings.standard_profile == "UL 508A" else f"HIV {w.wire_sq} SQ ({w.wire_awg})"
         bom.append(
@@ -186,13 +288,15 @@ def compute_full_design(
                 unit_price_krw=w.unit_price_per_m_krw,
                 total_price_krw=w.total_price_krw,
                 lead_time_days=2,
-                lifecycle_status="Auto-Routed",
+                lifecycle_status="배치도 기준 산출 길이",
+                source="calculated",
             )
         )
         bom_total += w.total_price_krw
         next_line += 1
 
-    rule_checks = run_design_verification(project, power_summary, load_calcs, plc_modules, plc_channels)
+    power_summary.reference_part_count = sum(1 for b in bom if b.source == "reference")
+    rule_checks = run_design_verification(project, power_summary, load_calcs, plc_modules, plc_channels, bom)
     for issue in panel_layout.layout_issues:
         rule_checks.insert(
             0,
@@ -207,6 +311,8 @@ def compute_full_design(
                 recommendation="Adjust component coordinates in '05 2D Panel Layout' or click Auto-Reset Layout.",
             ),
         )
+
+    rule_checks.sort(key=lambda r: {"ERROR": 0, "WARNING": 1}.get(r.severity, 2))  # stable: keeps the order within a severity
 
     schematics = synthesize_schematics(project, power_summary, load_calcs, plc_modules, plc_channels, tenant_name=tenant_name)
     return ComputedDesign(
@@ -228,46 +334,126 @@ def compute_full_design(
 
 # --- Auth & RBAC Endpoints ---
 
-@app.post("/api/auth/login", response_model=AuthTokenResponse)
-def api_auth_login(body: AuthLoginRequest) -> AuthTokenResponse:
-    row = get_user_by_email(body.email)
-    if not row or not verify_password(body.password, row["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
-    token = create_access_token(row["id"], row["email"], row["full_name"], row["role"], row["tenant_id"])
+_UNKNOWN_USER_HASH = hash_password(uuid.uuid4().hex)
+
+
+def _token_response(row: dict) -> AuthTokenResponse:
+    token = create_access_token(
+        row["id"], row["email"], row["full_name"], row["role"], row["tenant_id"], password_hash=row["password_hash"]
+    )
     return AuthTokenResponse(access_token=token, user=_to_user_public(row))
+
+
+@app.post("/api/auth/login", response_model=AuthTokenResponse)
+def api_auth_login(body: AuthLoginRequest, request: Request) -> AuthTokenResponse:
+    account = body.email.strip().lower()
+    address = request.client.host if request.client else "-"
+    login_throttle.check(account, address)
+    row = get_user_by_email(body.email)
+    # Hash even for unknown addresses so that response time does not reveal which accounts exist
+    if not verify_password(body.password, row["password_hash"] if row else _UNKNOWN_USER_HASH) or not row:
+        login_throttle.fail(account, address)
+        raise HTTPException(status_code=401, detail="이메일 또는 비밀번호가 올바르지 않습니다.")
+    login_throttle.reset(account, address)
+    return _token_response(row)
+
+
+def _create_account(body: AuthRegisterRequest) -> dict:
+    email = body.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=422, detail="이메일 형식이 올바르지 않습니다.")
+    check_password_policy(body.password)
+    if not get_tenant(body.tenant_id):
+        raise HTTPException(status_code=422, detail="존재하지 않는 조직입니다.")
+    if get_user_by_email(email):
+        raise HTTPException(status_code=409, detail="이미 등록된 이메일입니다.")
+    return create_user(email, hash_password(body.password), body.full_name, body.role, body.tenant_id)
 
 
 @app.post("/api/auth/register", response_model=AuthTokenResponse)
 def api_auth_register(body: AuthRegisterRequest) -> AuthTokenResponse:
-    if get_user_by_email(body.email):
-        raise HTTPException(status_code=409, detail="Email is already registered.")
-    row = create_user(
-        email=body.email,
-        password_hash=hash_password(body.password),
-        full_name=body.full_name,
-        role=body.role,
-        tenant_id=body.tenant_id,
-    )
-    token = create_access_token(row["id"], row["email"], row["full_name"], row["role"], row["tenant_id"])
-    return AuthTokenResponse(access_token=token, user=_to_user_public(row))
+    """Self-registration exists only on a single-user workstation; shared servers use POST /api/auth/users."""
+    if auth_required():
+        raise HTTPException(status_code=403, detail="계정은 조직 관리자가 만들어야 합니다.")
+    return _token_response(_create_account(body))
 
 
 @app.get("/api/auth/me")
-def api_auth_me(user: Optional[dict] = Depends(get_optional_user)) -> dict:
-    db_info = get_db_info()
-    if not user:
-        return {"authenticated": False, "user": None, "db": db_info}
-    row = get_user_by_email(user.get("email", ""))
-    return {
-        "authenticated": bool(row),
-        "user": _to_user_public(row).model_dump() if row else None,
-        "db": db_info,
-    }
+def api_auth_me(user: Annotated[Optional[dict], Depends(get_optional_user)] = None) -> dict:
+    info: dict[str, Any] = {"authenticated": False, "user": None, "auth_required": auth_required(), "platform_admin": is_platform_admin(user)}
+    if user:
+        row = get_user_by_id(str(user["sub"]))
+        info.update(authenticated=bool(row), user=_to_user_public(row).model_dump() if row else None)
+    if user or not auth_required():
+        info["db"] = get_db_info()
+    return info
+
+
+@app.post("/api/auth/password")
+def api_change_password(body: PasswordChangeRequest, user: CurrentUser = None) -> AuthTokenResponse:
+    row = get_user_by_id(str(user["sub"])) if user else None
+    if not row:
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    if not verify_password(body.current_password, row["password_hash"]):
+        raise HTTPException(status_code=403, detail="현재 비밀번호가 올바르지 않습니다.")
+    check_password_policy(body.new_password)
+    updated = update_user(row["id"], password_hash=hash_password(body.new_password))
+    assert updated is not None
+    record_audit_log(row["tenant_id"], "USER", "PASSWORD_CHANGED", f"{row['email']}", actor=row["full_name"])
+    return _token_response(updated)
 
 
 @app.get("/api/auth/users", response_model=list[UserPublic])
-def api_list_users(tenant_id: Optional[str] = None) -> list[UserPublic]:
-    return [_to_user_public(r) for r in list_users(tenant_id=tenant_id)]
+def api_list_users(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[UserPublic]:
+    enforce_permission(user, "manage_org")
+    return [_to_user_public(r) for r in list_users(tenant_id=tenant_filter(user, tenant_id))]
+
+
+@app.post("/api/auth/users", response_model=UserPublic)
+def api_create_user(body: AuthRegisterRequest, user: CurrentUser = None) -> UserPublic:
+    actor = enforce_permission(user, "manage_org")
+    enforce_tenant(user, body.tenant_id)
+    row = _create_account(body)
+    record_audit_log(body.tenant_id, "USER", "USER_CREATED", f"{row['email']} ({row['role']})", actor=actor)
+    return _to_user_public(row)
+
+
+def _managed_account(user_id: str, user: Optional[dict]) -> dict:
+    row = get_user_by_id(user_id)
+    if not row or not can_access_tenant(user, row["tenant_id"]):
+        raise HTTPException(status_code=404, detail="User not found.")
+    return row
+
+
+@app.patch("/api/auth/users/{user_id}", response_model=UserPublic)
+def api_update_user(user_id: str, body: UserUpdateRequest, user: CurrentUser = None) -> UserPublic:
+    actor = enforce_permission(user, "manage_org")
+    row = _managed_account(user_id, user)
+    if user and row["id"] == user["sub"] and body.role and body.role != "admin":
+        raise HTTPException(status_code=409, detail="자기 자신의 관리자 권한은 내릴 수 없습니다.")
+    if body.new_password:
+        check_password_policy(body.new_password)
+    updated = update_user(
+        user_id,
+        password_hash=hash_password(body.new_password) if body.new_password else None,
+        role=body.role,
+        full_name=body.full_name,
+    )
+    assert updated is not None
+    changed = [k for k, v in body.model_dump().items() if v]
+    record_audit_log(row["tenant_id"], "USER", "USER_UPDATED", f"{row['email']}: {', '.join(changed)}", actor=actor)
+    return _to_user_public(updated)
+
+
+@app.delete("/api/auth/users/{user_id}")
+def api_delete_user(user_id: str, user: CurrentUser = None) -> dict[str, bool]:
+    actor = enforce_permission(user, "manage_org")
+    row = _managed_account(user_id, user)
+    if user and row["id"] == user["sub"]:
+        raise HTTPException(status_code=409, detail="자기 자신의 계정은 삭제할 수 없습니다.")
+    delete_user(user_id)
+    record_audit_log(row["tenant_id"], "USER", "USER_DELETED", row["email"], actor=actor)
+    return {"deleted": True}
 
 
 # --- App Version, Auto-Update & GitHub Community Endpoints ---
@@ -287,40 +473,40 @@ def health() -> dict[str, str]:
 # --- Model Context Protocol (MCP) Streamable HTTP Endpoint ---
 
 @app.get("/mcp")
-def api_mcp_info(request: Request) -> dict:
+def api_mcp_info(request: Request, user: CurrentUser = None) -> dict:
     base_url = str(request.base_url).rstrip("/")
     return get_mcp_server_metadata(base_url=base_url)
 
 
+MAX_RPC_BATCH = 50
+
+
 @app.post("/mcp")
-async def api_mcp_rpc(request: Request, user: Optional[dict] = Depends(get_optional_user)) -> Response:
+async def api_mcp_rpc(request: Request, user: CurrentUser = None) -> Response:
     try:
         payload = await request.json()
-    except Exception as exc:
+    except ValueError as exc:
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
         )
-
-    if isinstance(payload, list):
-        responses = [r for item in payload if (r := handle_mcp_jsonrpc(item, user=user)) is not None]
-        if not responses:
-            return Response(status_code=202)
-        return JSONResponse(content=responses, headers={"MCP-Protocol-Version": "2025-03-26"})
-
-    resp = handle_mcp_jsonrpc(payload, user=user)
-    if resp is None:
+    batch = payload if isinstance(payload, list) else [payload]
+    if len(batch) > MAX_RPC_BATCH:
+        raise HTTPException(status_code=413, detail=f"At most {MAX_RPC_BATCH} calls per batch.")
+    # Design calculations take CPU time: keep them off the event loop
+    responses = await run_in_threadpool(lambda: [r for item in batch if (r := handle_mcp_jsonrpc(item, user=user)) is not None])
+    if not responses:
         return Response(status_code=202)
-    return JSONResponse(content=resp, headers={"MCP-Protocol-Version": "2025-03-26"})
+    return JSONResponse(content=responses if isinstance(payload, list) else responses[0], headers={"MCP-Protocol-Version": "2025-03-26"})
 
 
 @app.delete("/mcp")
-def api_mcp_close_session() -> Response:
+def api_mcp_close_session(user: CurrentUser = None) -> Response:
     return Response(status_code=204)
 
 
 @app.get("/api/version", response_model=AppVersionInfo)
-def api_version_info() -> AppVersionInfo:
+def api_version_info(user: CurrentUser = None) -> AppVersionInfo:
     rt = get_runtime_info()
     ucfg = get_update_config()
     return AppVersionInfo(
@@ -336,77 +522,86 @@ def api_version_info() -> AppVersionInfo:
 
 
 @app.get("/api/update/config", response_model=UpdateConfig)
-def api_get_update_config() -> UpdateConfig:
+def api_get_update_config(user: CurrentUser = None) -> UpdateConfig:
     return get_update_config()
 
 
+def _check_repo(cfg: UpdateConfig) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}", cfg.github_repo.strip().strip("/")):
+        raise HTTPException(status_code=422, detail="GitHub 저장소는 owner/repo 형식이어야 합니다.")
+
+
 @app.post("/api/update/config", response_model=UpdateConfig)
-def api_save_update_config(cfg: UpdateConfig, user: Optional[dict] = Depends(get_optional_user)) -> UpdateConfig:
-    enforce_permission(user, "manage_settings")
+def api_save_update_config(cfg: UpdateConfig, user: CurrentUser = None) -> UpdateConfig:
+    enforce_platform_admin(user)
+    _check_repo(cfg)
     return save_update_config(cfg)
 
 
 @app.post("/api/update/check", response_model=UpdateCheckResponse)
-def api_check_updates(cfg: Optional[UpdateConfig] = None) -> UpdateCheckResponse:
+def api_check_updates(cfg: Optional[UpdateConfig] = None, user: CurrentUser = None) -> UpdateCheckResponse:
     active_cfg = cfg or get_update_config()
+    _check_repo(active_cfg)
     return check_github_updates(active_cfg)
 
 
 # --- Multi-Tenant Manufacturer Organizations ---
 
 @app.get("/api/tenants", response_model=list[TenantOrg])
-def api_list_tenants() -> list[TenantOrg]:
-    return list_tenants()
+def api_list_tenants(user: CurrentUser = None) -> list[TenantOrg]:
+    return [t for t in list_tenants() if can_access_tenant(user, t.id)]
 
 
 @app.post("/api/tenants", response_model=TenantOrg)
-def api_create_tenant(tenant: TenantOrg, user: Optional[dict] = Depends(get_optional_user)) -> TenantOrg:
+def api_create_tenant(tenant: TenantOrg, user: CurrentUser = None) -> TenantOrg:
     actor = enforce_permission(user, "manage_org")
+    _check_id(tenant.id, "조직 ID")
+    # An organization admin may edit its own organization; only the platform admin adds new ones
+    if get_tenant(tenant.id):
+        enforce_tenant(user, tenant.id)
+        action = "TENANT_UPDATED"
+    else:
+        enforce_platform_admin(user)
+        action = "TENANT_CREATED"
     saved = save_tenant(tenant)
     if not list_projects(tenant_id=saved.id):
-        starter = Project(
-            id=f"PRJ-{saved.id[-4:].upper()}01",
-            tenant_id=saved.id,
-            name=f"{saved.name} Starter Control Panel",
-            client=saved.name,
-            settings=ProjectSettings(
-                standard_profile=saved.default_standard,
-                power_system="3P_480V_60Hz" if saved.default_standard == "UL 508A" else "3P_380V_60Hz",
-                preferred_vendor=saved.default_vendor,
-                plc_vendor=saved.default_plc,
-            ),
-            loads=[
-                LoadUnit(id="st1", tag="CONV_01", name="Main Transfer Conveyor VFD", load_type="motor_inv", power_kw=1.5, quantity=2, voltage=480 if saved.default_standard == "UL 508A" else 380, phases=3),
-                LoadUnit(id="st2", tag="SRV_01", name="Handling Servo Axis", load_type="servo", power_kw=0.75, quantity=2, voltage=220, phases=1),
-                LoadUnit(id="st3", tag="SOL_01", name="Pneumatic Actuator Valves", load_type="solenoid_group", quantity=8, voltage=24, phases=0),
-                LoadUnit(id="st4", tag="SAFETY_01", name="Line E-Stop Safety Circuit", load_type="safety_circuit", quantity=2, voltage=24, phases=0, safety_level="PLd"),
-            ],
+        save_project(
+            Project(
+                id=f"PRJ-{uuid.uuid4().hex[:8].upper()}",
+                tenant_id=saved.id,
+                name=f"{saved.name} 첫 프로젝트",
+                client="",
+                settings=ProjectSettings(
+                    standard_profile=saved.default_standard,
+                    power_system="3P_480V_60Hz" if saved.default_standard == "UL 508A" else "3P_380V_60Hz",
+                    preferred_vendor=saved.default_vendor,
+                    plc_vendor=saved.default_plc,
+                ),
+            )
         )
-        save_project(starter)
-    record_audit_log(saved.id, "ORG", "TENANT_CREATED", f"Created organization '{saved.name}'", actor=actor)
+    record_audit_log(saved.id, "ORG", action, f"Saved organization '{saved.name}'", actor=actor)
     return saved
 
 
 # --- Standard & Company EPLAN .ema Circuit Macro Library & Audit Log ---
 
 @app.get("/api/macros", response_model=list[CircuitMacroTemplate])
-def api_list_macros() -> list[CircuitMacroTemplate]:
+def api_list_macros(user: CurrentUser = None) -> list[CircuitMacroTemplate]:
     return STANDARD_MACROS
 
 
 @app.get("/api/macros/custom", response_model=list[CustomEplanMacro])
-def api_list_custom_macros(tenant_id: Optional[str] = None) -> list[CustomEplanMacro]:
-    return list_custom_macros(tenant_id=tenant_id)
+def api_list_custom_macros(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[CustomEplanMacro]:
+    return list_custom_macros(tenant_id=tenant_filter(user, tenant_id))
 
 
 @app.post("/api/macros/custom", response_model=CustomEplanMacro)
 def api_upsert_custom_macro(
     body: CustomEplanMacroRequest,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> CustomEplanMacro:
-    import uuid
-
     actor = enforce_permission(user, "manage_catalog")
+    enforce_tenant(user, body.tenant_id)
     mid = (body.id or "").strip() or f"EMA-{uuid.uuid4().hex[:6].upper()}"
     item = CustomEplanMacro(
         id=mid,
@@ -428,54 +623,65 @@ def api_upsert_custom_macro(
 @app.delete("/api/macros/custom/{macro_id}")
 def api_delete_custom_macro(
     macro_id: str,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> dict[str, bool]:
     enforce_permission(user, "manage_catalog")
-    ok = delete_custom_macro(macro_id)
+    ok = delete_custom_macro(macro_id, tenant_id=tenant_filter(user, None))
     if not ok:
         raise HTTPException(status_code=404, detail="Custom EPLAN macro not found.")
     return {"deleted": True}
 
 
 @app.post("/api/projects/{project_id}/macros/{macro_id}", response_model=ComputedDesign)
-def api_apply_macro(project_id: str, macro_id: str, user: Optional[dict] = Depends(get_optional_user)) -> ComputedDesign:
+def api_apply_macro(project_id: str, macro_id: str, user: CurrentUser = None) -> ComputedDesign:
     actor = enforce_permission(user, "edit_project")
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    prj = _load_project(project_id, user)
     units = instantiate_macro_units(macro_id, prj)
     if not units:
         raise HTTPException(status_code=404, detail="Macro not found.")
     prj.loads.extend(units)
-    save_project(prj)
+    _update_project(prj)
     record_audit_log(prj.tenant_id, prj.id, "MACRO_APPLIED", f"Inserted macro {macro_id} (+{len(units)} units)", actor=actor)
     return compute_full_design(prj)
 
 
 @app.get("/api/audit", response_model=list[AuditLogEntry])
-def api_list_audit(tenant_id: Optional[str] = None, limit: int = 30) -> list[AuditLogEntry]:
-    return [AuditLogEntry(**row) for row in list_audit_logs(tenant_id=tenant_id, limit=limit)]
+def api_list_audit(tenant_id: Optional[str] = None, limit: int = 30, user: CurrentUser = None) -> list[AuditLogEntry]:
+    limit = max(1, min(limit, 500))
+    return [AuditLogEntry(**row) for row in list_audit_logs(tenant_id=tenant_filter(user, tenant_id), limit=limit)]
 
 
 # --- Project & Interactive 2D Layout Endpoints ---
 
 @app.get("/api/projects", response_model=list[Project])
-def api_list_projects(tenant_id: Optional[str] = None) -> list[Project]:
-    return list_projects(tenant_id=tenant_id)
+def api_list_projects(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[Project]:
+    return list_projects(tenant_id=tenant_filter(user, tenant_id))
 
 
 @app.get("/api/projects/{project_id}/design", response_model=ComputedDesign)
-def api_get_computed_design(project_id: str) -> ComputedDesign:
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+def api_get_computed_design(project_id: str, user: CurrentUser = None) -> ComputedDesign:
+    prj = _load_project(project_id, user)
     return compute_full_design(prj)
 
 
 @app.post("/api/projects", response_model=ComputedDesign)
-def api_save_and_compute_project(project: Project, user: Optional[dict] = Depends(get_optional_user)) -> ComputedDesign:
+def api_save_and_compute_project(project: Project, user: CurrentUser = None) -> ComputedDesign:
     actor = enforce_permission(user, "edit_project")
-    saved = save_project(project)
+    _check_id(project.id, "프로젝트 ID")
+    _check_project_size(project)
+    stored = get_project(project.id)
+    if stored:
+        if not can_access_tenant(user, stored.tenant_id):
+            raise HTTPException(status_code=409, detail="이미 사용 중인 프로젝트 ID입니다. 다른 ID를 쓰세요.")
+        project.tenant_id = stored.tenant_id
+        # A client that sends back the version it loaded gets a conflict instead of overwriting newer work
+        seen = project.updated_at if "updated_at" in project.model_fields_set else stored.updated_at
+        saved = save_project(project, expected_updated_at=seen)
+    else:
+        enforce_tenant(user, project.tenant_id)
+        if not get_tenant(project.tenant_id):
+            raise HTTPException(status_code=422, detail="존재하지 않는 조직입니다.")
+        saved = save_project(project)
     record_audit_log(saved.tenant_id, saved.id, "PROJECT_SAVED", f"Updated '{saved.name}' ({len(saved.loads)} loads, {saved.settings.preferred_vendor}/{saved.settings.plc_vendor})", actor=actor)
     return compute_full_design(saved)
 
@@ -484,83 +690,83 @@ def api_save_and_compute_project(project: Project, user: Optional[dict] = Depend
 def api_update_layout_positions(
     project_id: str,
     body: LayoutPositionsUpdateRequest,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> ComputedDesign:
     actor = enforce_permission(user, "edit_project")
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    prj = _load_project(project_id, user)
     merged = dict(prj.layout_overrides)
     for tag, coords in body.positions.items():
         if "x_mm" in coords and "y_mm" in coords:
             merged[tag] = {"x_mm": round(float(coords["x_mm"]), 1), "y_mm": round(float(coords["y_mm"]), 1)}
     prj.layout_overrides = merged
-    save_project(prj)
+    _update_project(prj)
     record_audit_log(prj.tenant_id, prj.id, "LAYOUT_MOVED", f"Updated 2D positions for {', '.join(body.positions.keys())}", actor=actor)
     return compute_full_design(prj)
 
 
 @app.post("/api/projects/{project_id}/layout/reset", response_model=ComputedDesign)
-def api_reset_layout_positions(project_id: str, user: Optional[dict] = Depends(get_optional_user)) -> ComputedDesign:
+def api_reset_layout_positions(project_id: str, user: CurrentUser = None) -> ComputedDesign:
     actor = enforce_permission(user, "edit_project")
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    prj = _load_project(project_id, user)
     prj.layout_overrides = {}
-    save_project(prj)
+    _update_project(prj)
     record_audit_log(prj.tenant_id, prj.id, "LAYOUT_RESET", "Reset 2D mounting plate layout to IEC 61439 auto-placement", actor=actor)
     return compute_full_design(prj)
 
 
 @app.delete("/api/projects/{project_id}")
-def api_delete_project(project_id: str, user: Optional[dict] = Depends(get_optional_user)) -> dict[str, bool]:
-    enforce_permission(user, "edit_project")
-    ok = delete_project(project_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Project not found.")
+def api_delete_project(project_id: str, user: CurrentUser = None) -> dict[str, bool]:
+    actor = enforce_permission(user, "edit_project")
+    prj = _load_project(project_id, user)
+    delete_project(project_id)
+    record_audit_log(prj.tenant_id, prj.id, "PROJECT_DELETED", f"Deleted '{prj.name}'", actor=actor)
     return {"deleted": True}
 
 
 # --- Excel / CSV Importers & Custom Company Catalog (Tenant-Scoped) ---
 
 @app.post("/api/projects/{project_id}/import/loads", response_model=ImportLoadsResponse)
-async def api_import_loads(
+def api_import_loads(
     project_id: str,
     file: UploadFile = File(...),
     mode: str = Form("replace"),
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> ImportLoadsResponse:
     actor = enforce_permission(user, "edit_project")
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
-    raw = await file.read()
-    units, skipped, warnings = parse_loads_file(file.filename or "loads.csv", raw)
+    prj = _load_project(project_id, user)
+    raw = security.read_upload(file)
+    if mode not in ("replace", "append"):
+        raise HTTPException(status_code=422, detail="mode는 replace 또는 append 여야 합니다.")
+    system = prj.settings.power_system
+    units, skipped, warnings = parse_loads_file(
+        file.filename or "loads.csv", raw, system_voltage=int(system.split("_")[1][:-1]), system_phases=int(system[0])
+    )
     if not units:
         raise HTTPException(status_code=400, detail="No valid load rows found. " + "; ".join(warnings))
     if mode == "append":
         prj.loads.extend(units)
     else:
         prj.loads = units
-    save_project(prj)
+    _update_project(prj)
     record_audit_log(prj.tenant_id, prj.id, "LOADS_IMPORTED", f"Imported {len(units)} loads from '{file.filename}' ({mode})", actor=actor)
     design = compute_full_design(prj)
     return ImportLoadsResponse(imported_count=len(units), skipped_rows=skipped, warnings=warnings, design=design)
 
 
 @app.get("/api/catalog/custom", response_model=list[CustomCatalogItem])
-def api_list_custom_catalog(tenant_id: Optional[str] = None) -> list[CustomCatalogItem]:
-    return list_custom_catalog(tenant_id=tenant_id)
+def api_list_custom_catalog(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[CustomCatalogItem]:
+    return list_custom_catalog(tenant_id=tenant_filter(user, tenant_id))
 
 
 @app.post("/api/import/catalog", response_model=ImportCatalogResponse)
-async def api_import_catalog(
+def api_import_catalog(
     file: UploadFile = File(...),
-    tenant_id: str = Form("TENANT-KBAT"),
-    user: Optional[dict] = Depends(get_optional_user),
+    tenant_id: str = Form(...),
+    user: CurrentUser = None,
 ) -> ImportCatalogResponse:
     actor = enforce_permission(user, "manage_catalog")
-    raw = await file.read()
+    enforce_tenant(user, tenant_id)
+    raw = security.read_upload(file)
     items, warnings = parse_catalog_file(file.filename or "catalog.csv", raw)
     if not items:
         raise HTTPException(status_code=400, detail="No valid catalog rows found. " + "; ".join(warnings))
@@ -573,15 +779,19 @@ async def api_import_catalog(
 def api_delete_custom_catalog_item(
     item_id: str,
     tenant_id: Optional[str] = None,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> dict[str, bool]:
-    enforce_permission(user, "manage_catalog")
+    actor = enforce_permission(user, "manage_catalog")
+    scope = tenant_filter(user, tenant_id)
     if item_id == "__ALL__":
-        clear_custom_catalog(tenant_id=tenant_id)
+        if not scope:
+            raise HTTPException(status_code=422, detail="비울 조직(tenant_id)을 지정하세요.")
+        clear_custom_catalog(tenant_id=scope)
+        record_audit_log(scope, "CATALOG", "CATALOG_CLEARED", "Removed every company part", actor=actor)
         return {"deleted": True}
-    ok = delete_custom_catalog_item(item_id)
-    if not ok:
+    if not delete_custom_catalog_item(item_id, tenant_id=scope):
         raise HTTPException(status_code=404, detail="Catalog item not found.")
+    record_audit_log(scope or "ALL", "CATALOG", "CATALOG_ITEM_DELETED", item_id, actor=actor)
     return {"deleted": True}
 
 
@@ -604,34 +814,67 @@ def api_download_template(kind: str) -> Response:
 
 # --- External / Local LLM Gateway & AI Copilot ---
 
+def _public_llm_config(cfg: LlmConfig) -> LlmConfig:
+    return cfg.model_copy(update={"api_key": "", "api_key_set": bool(cfg.api_key)})
+
+
+def _with_stored_key(cfg: LlmConfig) -> LlmConfig:
+    """An empty key means "keep the saved one", but a saved key is never sent to a different server."""
+    if cfg.api_key:
+        return cfg
+    stored = get_llm_config()
+    same_server = stored.base_url.rstrip("/") == cfg.base_url.rstrip("/")
+    return cfg.model_copy(update={"api_key": stored.api_key if same_server else ""})
+
+
+def _check_llm_url(cfg: LlmConfig) -> None:
+    if cfg.provider != "builtin" and not re.match(r"https?://[^/\s]+", cfg.base_url):
+        raise HTTPException(status_code=422, detail="LLM 주소는 http:// 또는 https:// 로 시작해야 합니다.")
+
+
 @app.get("/api/llm/config", response_model=LlmConfig)
-def api_get_llm_config() -> LlmConfig:
-    return get_llm_config()
+def api_get_llm_config(user: CurrentUser = None) -> LlmConfig:
+    return _public_llm_config(get_llm_config())
 
 
 @app.post("/api/llm/config", response_model=LlmConfig)
-def api_save_llm_config(cfg: LlmConfig, user: Optional[dict] = Depends(get_optional_user)) -> LlmConfig:
-    enforce_permission(user, "manage_settings")
-    return save_llm_config(cfg)
+def api_save_llm_config(cfg: LlmConfig, user: CurrentUser = None) -> LlmConfig:
+    enforce_platform_admin(user)
+    _check_llm_url(cfg)
+    return _public_llm_config(save_llm_config(_with_stored_key(cfg)))
 
 
 @app.post("/api/llm/test")
-def api_test_llm(cfg: LlmConfig) -> dict:
-    return test_llm_connection(cfg)
+def api_test_llm(cfg: LlmConfig, user: CurrentUser = None) -> dict:
+    enforce_platform_admin(user)
+    _check_llm_url(cfg)
+    return test_llm_connection(_with_stored_key(cfg))
+
+
+def _parse_spec_or_422(req: CopilotParseRequest) -> CopilotParseResponse:
+    res = parse_nl_spec(req, llm_cfg=get_llm_config())
+    if not res.suggested_project.loads:
+        raise HTTPException(status_code=422, detail="부하를 찾지 못했습니다. '컨베이어 인버터 1.5kW 4대'처럼 용량과 수량을 적거나 부하표(엑셀)를 가져오세요.")
+    return res
 
 
 @app.post("/api/copilot/parse", response_model=CopilotParseResponse)
-def api_copilot_parse(req: CopilotParseRequest) -> CopilotParseResponse:
-    return parse_nl_spec(req, llm_cfg=get_llm_config())
+def api_copilot_parse(req: CopilotParseRequest, user: CurrentUser = None) -> CopilotParseResponse:
+    enforce_permission(user, "edit_project")
+    enforce_tenant(user, req.tenant_id)
+    return _parse_spec_or_422(req)
 
 
 @app.post("/api/copilot/parse-pdf", response_model=CopilotParseResponse)
-async def api_copilot_parse_pdf(
+def api_copilot_parse_pdf(
     file: UploadFile = File(...),
     project_name: Optional[str] = Form(None),
-    tenant_id: str = Form("TENANT-KBAT"),
+    tenant_id: str = Form(...),
+    user: CurrentUser = None,
 ) -> CopilotParseResponse:
-    raw = await file.read()
+    enforce_permission(user, "edit_project")
+    enforce_tenant(user, tenant_id)
+    raw = security.read_upload(file)
     extracted = extract_pdf_text(raw)
     if not extracted or len(extracted.strip()) < 4:
         raise HTTPException(status_code=400, detail="Could not extract text from uploaded PDF/TXT document.")
@@ -640,53 +883,65 @@ async def api_copilot_parse_pdf(
         tenant_id=tenant_id,
         project_name=project_name or (Path(file.filename or "RFP_ControlPanel").stem + " Panel"),
     )
-    res = parse_nl_spec(req, llm_cfg=get_llm_config())
+    res = _parse_spec_or_422(req)
     res.extracted_notes.insert(0, f"Extracted {len(extracted)} chars from '{file.filename}'")
     return res
 
 
 @app.post("/api/projects/{project_id}/copilot/interlock", response_model=InterlockResponse)
-def api_generate_interlock(project_id: str, body: InterlockRequest) -> InterlockResponse:
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+def api_generate_interlock(project_id: str, body: InterlockRequest, user: CurrentUser = None) -> InterlockResponse:
+    enforce_permission(user, "edit_project")
+    prj = _load_project(project_id, user)
     design = compute_full_design(prj)
     return generate_interlock_code(design, body.requirement_text, llm_cfg=get_llm_config())
 
 
 # --- Revision, RBAC Status Promotion, Rollback & ECN Diff Endpoints ---
 
+MIN_WAIVER_LEN = 10
+
+
 class CreateRevisionRequest(BaseModel):
-    version_tag: str
-    status: str = "Draft"
-    author: str = "Controls Engineer"
+    version_tag: str = Field(..., min_length=1, max_length=40)
+    status: RevisionStatus = "Draft"
+    author: str = ""
     summary: str = ""
+    waiver_reason: str = ""
 
 
 class RevisionStatusRequest(BaseModel):
-    status: str
+    status: RevisionStatus
+    waiver_reason: str = ""
+
+
+def _check_release(error_count: int, waiver_reason: str) -> str:
+    """A design with open ERROR findings is only released with a written justification."""
+    reason = waiver_reason.strip()
+    if error_count and len(reason) < MIN_WAIVER_LEN:
+        raise HTTPException(
+            status_code=409,
+            detail=f"미해결 ERROR {error_count}건이 있어 발행할 수 없습니다. 오류를 해결하거나 예외 승인 사유를 {MIN_WAIVER_LEN}자 이상 입력하세요.",
+        )
+    return reason if error_count else ""
 
 
 @app.get("/api/projects/{project_id}/revisions", response_model=list[RevisionRecord])
-def api_list_revisions(project_id: str) -> list[RevisionRecord]:
+def api_list_revisions(project_id: str, user: CurrentUser = None) -> list[RevisionRecord]:
+    _load_project(project_id, user)
     return list_revisions(project_id)
 
 
 @app.post("/api/projects/{project_id}/revisions", response_model=RevisionRecord)
-def api_create_revision(
-    project_id: str,
-    body: CreateRevisionRequest,
-    user: Optional[dict] = Depends(get_optional_user),
-) -> RevisionRecord:
+def api_create_revision(project_id: str, body: CreateRevisionRequest, user: CurrentUser = None) -> RevisionRecord:
     actor = enforce_permission(user, "create_revision")
     if body.status == "Released":
         enforce_permission(user, "release_revision")
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    prj = _load_project(project_id, user)
     design = compute_full_design(prj)
     err_cnt = sum(1 for r in design.rule_checks if r.severity == "ERROR")
+    waiver = _check_release(err_cnt, body.waiver_reason) if body.status == "Released" else ""
     snapshot = {
+        "app_version": get_app_version(),
         "settings": prj.settings.model_dump(),
         "loads": [l.model_dump() for l in prj.loads],
         "layout_overrides": prj.layout_overrides,
@@ -696,36 +951,29 @@ def api_create_revision(
         project_id=project_id,
         version_tag=body.version_tag,
         status=body.status,
-        author=body.author or actor,
+        author=actor if user else (body.author.strip() or actor),
         summary=body.summary,
         bom_total_krw=design.bom_total_krw,
         total_io_points=len(design.plc_channels),
         error_count=err_cnt,
         snapshot_json=snapshot,
+        waiver_reason=waiver,
+        design_json=design.model_dump_json(),
     )
-    record_audit_log(prj.tenant_id, prj.id, "REVISION_CREATED", f"Created {rev.version_tag} ({rev.status})", actor=actor)
+    detail = f"Created {rev.version_tag} ({rev.status})" + (f" — ERROR {err_cnt}건 예외 승인: {waiver}" if waiver else "")
+    record_audit_log(prj.tenant_id, prj.id, "REVISION_CREATED", detail, actor=actor)
     return rev
 
 
 @app.patch("/api/projects/{project_id}/revisions/{rev_id}/status", response_model=RevisionRecord)
-def api_update_revision_status(
-    project_id: str,
-    rev_id: str,
-    body: RevisionStatusRequest,
-    user: Optional[dict] = Depends(get_optional_user),
-) -> RevisionRecord:
-    perm = "release_revision" if body.status == "Released" else "create_revision"
-    actor = enforce_permission(user, perm)
-    rev = get_revision(rev_id)
-    if not rev or rev.project_id != project_id:
-        raise HTTPException(status_code=404, detail="Revision not found.")
-    if body.status not in ("Draft", "In Review", "Released"):
-        raise HTTPException(status_code=400, detail="Invalid status.")
-    updated = update_revision_status(rev_id, body.status)
+def api_update_revision_status(project_id: str, rev_id: str, body: RevisionStatusRequest, user: CurrentUser = None) -> RevisionRecord:
+    actor = enforce_permission(user, "release_revision" if body.status == "Released" else "create_revision")
+    prj, rev = _load_revision(project_id, rev_id, user)
+    waiver = _check_release(rev.error_count, body.waiver_reason) if body.status == "Released" else ""
+    updated = update_revision_status(rev_id, body.status, actor=actor, waiver_reason=waiver)
     assert updated is not None
-    prj = get_project(project_id)
-    if prj:
-        record_audit_log(prj.tenant_id, prj.id, "REVISION_STATUS", f"Changed {updated.version_tag} status -> {body.status}", actor=actor)
+    detail = f"Changed {updated.version_tag} status -> {body.status}" + (f" — ERROR {rev.error_count}건 예외 승인: {waiver}" if waiver else "")
+    record_audit_log(prj.tenant_id, prj.id, "REVISION_STATUS", detail, actor=actor)
     return updated
 
 
@@ -733,26 +981,24 @@ def api_update_revision_status(
 def api_restore_revision(
     project_id: str,
     rev_id: str,
-    user: Optional[dict] = Depends(get_optional_user),
+    user: CurrentUser = None,
 ) -> ComputedDesign:
     actor = enforce_permission(user, "rollback_revision")
-    prj = get_project(project_id)
-    rev = get_revision(rev_id)
-    if not prj or not rev or rev.project_id != project_id:
-        raise HTTPException(status_code=404, detail="Project or revision not found.")
+    prj, rev = _load_revision(project_id, rev_id, user)
     snap = rev.snapshot_json
     if "settings" in snap:
         prj.settings = ProjectSettings.model_validate(snap["settings"])
     if "loads" in snap:
         prj.loads = [LoadUnit.model_validate(l) for l in snap["loads"]]
     prj.layout_overrides = snap.get("layout_overrides", {})
-    save_project(prj)
+    _update_project(prj)
     record_audit_log(prj.tenant_id, prj.id, "REVISION_RESTORED", f"Rolled back project to {rev.version_tag}", actor=actor)
     return compute_full_design(prj)
 
 
 @app.get("/api/projects/{project_id}/revisions/diff")
-def api_diff_revisions(project_id: str, base_id: str, target_id: str) -> dict:
+def api_diff_revisions(project_id: str, base_id: str, target_id: str, user: CurrentUser = None) -> dict:
+    _load_project(project_id, user)
     revs = {r.id: r for r in list_revisions(project_id)}
     if base_id not in revs or target_id not in revs:
         raise HTTPException(status_code=404, detail="Revisions to compare not found.")
@@ -761,6 +1007,13 @@ def api_diff_revisions(project_id: str, base_id: str, target_id: str) -> dict:
 
 # --- Downloadable Engineering Artifact Exporters ---
 
+def _file_response(content: str | bytes, media_type: str, filename: str) -> Response:
+    """Always a download, never rendered inline: exports contain user text and share the app's origin."""
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+    headers = {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"}
+    return Response(content=content, media_type=media_type, headers=headers)
+
+
 @app.get("/api/projects/{project_id}/export/{fmt}")
 def api_export(
     project_id: str,
@@ -768,52 +1021,54 @@ def api_export(
     sheet: Optional[int] = None,
     thermal: Optional[bool] = False,
     macro_file: Optional[str] = None,
+    revision_id: Optional[str] = None,
+    user: CurrentUser = None,
 ) -> Response:
-    prj = get_project(project_id)
-    if not prj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    actor = enforce_permission(user, "read")
+    prj = _load_project(project_id, user)
     custom_macros = list_custom_macros(tenant_id=prj.tenant_id)
-    design = compute_full_design(prj, custom_macros=custom_macros)
+    if revision_id:
+        _, rev = _load_revision(project_id, revision_id, user)
+        archived = get_revision_design_json(revision_id)
+        if not archived:
+            raise HTTPException(status_code=409, detail="이 리비전은 산출물이 보관되기 전 버전에서 만들어졌습니다. 복원한 뒤 새 리비전을 만드세요.")
+        design = ComputedDesign.model_validate_json(archived)
+        design.document_status = f"{rev.version_tag} · {rev.status}" + (f" · 승인 {rev.released_by} {rev.released_at[:10]}" if rev.released_at else "")
+        if rev.waiver_reason:
+            design.document_status += f" · ERROR {rev.error_count}건 예외 승인: {rev.waiver_reason}"
+    else:
+        design = compute_full_design(prj, custom_macros=custom_macros)
 
-    if fmt == "bom_csv":
-        return Response(content=export_bom_csv(design), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_BOM.csv"'})
-    if fmt == "io_csv":
-        return Response(content=export_io_csv(design), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_IO_LIST.csv"'})
-    if fmt == "terminals_csv":
-        return Response(content=export_terminals_csv(design), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_TERMINALS.csv"'})
-    if fmt == "plc_st":
-        return PlainTextResponse(content=design.plc_st_code, headers={"Content-Disposition": f'attachment; filename="{project_id}_MainControl.st"'})
-    if fmt == "dxf":
-        return PlainTextResponse(content=export_project_dxf(design), media_type="application/dxf", headers={"Content-Disposition": f'attachment; filename="{project_id}_Schematic.dxf"'})
-    if fmt == "layout_dxf":
-        return PlainTextResponse(content=export_project_layout_dxf(design), media_type="application/dxf", headers={"Content-Disposition": f'attachment; filename="{project_id}_MountingPlate_2D.dxf"'})
+    stem = project_id if not revision_id else f"{project_id}_{re.sub(r'[^A-Za-z0-9._-]+', '_', rev.version_tag)}"
+    csv, xml = "text/csv; charset=utf-8", "application/xml; charset=utf-8"
+    simple = {
+        "bom_csv": (export_bom_csv, csv, "BOM.csv"),
+        "io_csv": (export_io_csv, csv, "IO_LIST.csv"),
+        "terminals_csv": (export_terminals_csv, csv, "TERMINALS.csv"),
+        "eplan_parts_csv": (export_eplan_parts_csv, csv, "EPLAN_Parts.csv"),
+        "wire_labels_csv": (export_wire_labels_csv, csv, "WireMarkers_Labels.csv"),
+        "plc_st": (export_plc_st, "text/plain; charset=utf-8", "MainControl.st"),
+        "dxf": (export_project_dxf, "application/dxf", "Schematic.dxf"),
+        "layout_dxf": (export_project_layout_dxf, "application/dxf", "MountingPlate_2D.dxf"),
+        "eplan_aml": (export_eplan_aml, xml, "EPLAN.aml"),
+        "plcopen_xml": (export_plcopen_xml, xml, "PLCopen.xml"),
+        "dossier_html": (export_engineering_dossier_html, "text/html; charset=utf-8", "Engineering_Report.html"),
+        "fat_md": (export_fat_checklist_md, "text/markdown; charset=utf-8", "FAT_Checklist.md"),
+    }
+    if fmt in simple:
+        build, media, suffix = simple[fmt]
+        return _file_response(build(design), media, f"{stem}_{suffix}")
     if fmt == "layout_svg":
-        svg = design.panel_layout.svg_thermal if thermal else design.panel_layout.svg
-        return Response(content=svg, media_type="image/svg+xml", headers={"Content-Disposition": f'attachment; filename="{project_id}_MountingPlate_2D.svg"'})
-    if fmt == "eplan_aml":
-        return Response(content=export_eplan_aml(design), media_type="application/xml; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_EPLAN.aml"'})
-    if fmt == "eplan_ema":
-        ema_fname, ema_xml = generate_eplan_ema_xml(
-            design.project, design.load_calculations, custom_macros=custom_macros, target_macro_file=macro_file
-        )
-        return Response(content=ema_xml, media_type="application/xml; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{ema_fname}"'})
-    if fmt == "plcopen_xml":
-        return Response(content=export_plcopen_xml(design), media_type="application/xml; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_PLCopen.xml"'})
-    if fmt == "eplan_parts_csv":
-        return Response(content=export_eplan_parts_csv(design), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_EPLAN_Parts.csv"'})
-    if fmt == "wire_labels_csv":
-        return Response(content=export_wire_labels_csv(design), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_WireMarkers_Labels.csv"'})
-    if fmt == "dossier_html":
-        return Response(content=export_engineering_dossier_html(design), media_type="text/html; charset=utf-8", headers={"Content-Disposition": f'inline; filename="{project_id}_Engineering_Report.html"'})
-    if fmt == "package_zip":
-        record_audit_log(prj.tenant_id, prj.id, "PACKAGE_EXPORTED", f"Downloaded full engineering package ZIP ({len(design.schematic_sheets)} sheets, {len(design.bom)} BOM items)")
-        return Response(content=export_full_package_zip(design, custom_macros=custom_macros), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{project_id}_Engineering_Package.zip"'})
-    if fmt == "fat_md":
-        return PlainTextResponse(content=export_fat_checklist_md(design), media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{project_id}_FAT_Checklist.md"'})
+        return _file_response(design.panel_layout.svg_thermal if thermal else design.panel_layout.svg, "image/svg+xml", f"{stem}_MountingPlate_2D.svg")
     if fmt == "svg":
-        idx = max(0, min((sheet or 1) - 1, len(design.schematic_sheets) - 1))
-        sh = design.schematic_sheets[idx]
-        return Response(content=sh.svg, media_type="image/svg+xml", headers={"Content-Disposition": f'attachment; filename="{project_id}_{sh.code}.svg"'})
+        sh = design.schematic_sheets[max(0, min((sheet or 1) - 1, len(design.schematic_sheets) - 1))]
+        return _file_response(sh.svg, "image/svg+xml", f"{stem}_{sh.code}.svg")
+    if fmt == "eplan_ema":
+        name, content = generate_eplan_ema_xml(design.project, design.load_calculations, custom_macros=custom_macros, target_macro_file=macro_file)
+        return _file_response(content, xml, name)
+    if fmt == "package_zip":
+        record_audit_log(prj.tenant_id, prj.id, "PACKAGE_EXPORTED", f"Downloaded full engineering package ZIP ({design.document_status}, {len(design.schematic_sheets)} sheets, {len(design.bom)} BOM items)", actor=actor)
+        return _file_response(export_full_package_zip(design, custom_macros=custom_macros), "application/zip", f"{stem}_Engineering_Package.zip")
     raise HTTPException(status_code=400, detail=f"Unsupported export format: {fmt}")
 
 

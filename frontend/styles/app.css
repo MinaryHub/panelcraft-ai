@@ -628,6 +628,12 @@ table.data-table td {
   vertical-align: middle;
 }
 
+table.load-table th,
+table.load-table td {
+  padding-left: 5px;
+  padding-right: 5px;
+}
+
 table.data-table tbody tr:hover {
   background: hsl(216, 40%, 98.5%);
 }
@@ -1025,4 +1031,114 @@ table.data-table tr.total-row td {
     width: auto;
     white-space: nowrap;
   }
+}
+
+/* --- Dialogs, sign-in gate, notices, user administration --- */
+[hidden] {
+  display: none !important;
+}
+.ask-dialog {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 0;
+  width: min(460px, calc(100vw - 32px));
+  color: inherit;
+}
+.ask-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+.ask-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+}
+.ask-dialog h2,
+.ask-dialog p {
+  margin: 0;
+}
+.ask-dialog h2 {
+  font-size: 16px;
+}
+.ask-dialog p {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.ask-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.ask-error,
+.ask-dialog .ask-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--err-red);
+}
+.ask-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.btn-danger {
+  background: var(--err-red);
+  color: #fff;
+}
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: #f3f5f9;
+}
+.login-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(360px, 100%);
+  padding: 28px;
+  background: #fff;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+}
+.login-card h2 {
+  margin: 0;
+  font-size: 20px;
+}
+.notice-panel {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid #fcd34d;
+  border-radius: var(--radius-sm);
+  background: var(--warn-amber-soft);
+  font-size: 12.5px;
+}
+.notice-head,
+.user-admin-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.notice-panel ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.user-admin {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.load-note {
+  max-width: 320px;
+  padding: 0 6px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.load-note.assumed {
+  color: var(--warn-amber);
 }
