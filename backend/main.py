@@ -306,9 +306,9 @@ def compute_full_design(
                 category="DRC",
                 standard_ref="IEC 61439-1 / Mounting Plate 2D",
                 target_tag=", ".join(issue.targets),
-                title="2D Mounting Plate Collision / Clearance Alert",
+                title="배치도에서 부품이 겹치거나 간격이 부족함",
                 detail=issue.message,
-                recommendation="Adjust component coordinates in '05 2D Panel Layout' or click Auto-Reset Layout.",
+                recommendation="배치도에서 부품을 옮기거나 자동 배치로 되돌리세요.",
             ),
         )
 

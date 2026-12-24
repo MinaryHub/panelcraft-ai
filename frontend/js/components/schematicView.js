@@ -1,118 +1,93 @@
-/** View 04: Interactive Multi-Sheet IEC 61082 SVG Schematic Viewer & Terminal Strip */
+/** Step 4: schematic sheets and terminal list. */
 
 import { api } from "../api.js";
 import { html, raw } from "../html.js";
-import { getLang, t } from "../i18n.js";
+import { tr } from "../i18n.js";
+import { fold, zoomButtons, bindZoom } from "../ui.js";
 
-let activeSheetIndex = 0;
-let currentZoom = 1.0;
+let sheetIndex = 0;
+let zoom = 1;
+
+/** Short names for the sheet buttons; the drawing keeps its own title. */
+const sheetName = (title) =>
+  tr(
+    title,
+    title
+      .replace("Main Power Distribution", "주전원")
+      .replace("Power Drive Circuits", "동력 회로")
+      .replace(/Safety Circuit.*/, "안전 회로")
+      .replace("PLC I/O Wiring", "PLC 배선")
+  );
 
 export function renderSchematicView(container, design) {
   const { project, schematic_sheets: sheets, terminals } = design;
-  if (activeSheetIndex >= sheets.length) activeSheetIndex = 0;
-  const activeSheet = sheets[activeSheetIndex];
-  const isKo = getLang() === "ko";
-
-  const tabsHtml = sheets
-    .map(
-      (sh, i) =>
-        html`<button type="button" class="sheet-tab ${i === activeSheetIndex ? "active" : ""}" data-sheet-idx="${i}">
-          ${sh.code}: ${sh.title}
-        </button>`
-    );
-
-  const termRows = terminals
-    .map(
-      (tr) => html`
-      <tr>
-        <td class="mono" style="font-weight:700">${tr.strip}:${String(tr.terminal_no).padStart(3, "0")}</td>
-        <td class="mono">${tr.wire_number}</td>
-        <td class="num">${tr.wire_sq} SQ</td>
-        <td class="mono">${tr.wire_color}</td>
-        <td>${tr.from_device}</td>
-        <td>${tr.to_device}</td>
-        <td>${tr.signal}</td>
-      </tr>`
-    );
+  if (sheetIndex >= sheets.length) sheetIndex = 0;
+  const sheet = sheets[sheetIndex];
 
   container.innerHTML = html`
     <div class="stack-gap">
       <div class="panel">
         <div class="panel-header">
-          <div>
-            <h2 class="panel-title">${t("v4Title")}</h2>
-            <p class="panel-subtitle">${t("v4Sub")}</p>
+          <div class="sheet-tabs">
+            ${sheets.map((sh, i) => html`<button type="button" class="sheet-tab ${i === sheetIndex ? "active" : ""}" data-sheet-idx="${i}" title="${sh.code}">${sheetName(sh.title)}</button>`)}
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button id="btnZoomOut" class="btn btn-secondary btn-sm" type="button">−</button>
-            <button id="btnZoomReset" class="btn btn-secondary btn-sm mono" type="button">${Math.round(currentZoom * 100)}%</button>
-            <button id="btnZoomIn" class="btn btn-secondary btn-sm" type="button">+</button>
-            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "svg", { sheet: activeSheet.sheet_no })}">SVG</a>
-            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "eplan_aml")}">EPLAN AML</a>
-            <a class="btn btn-primary btn-sm" href="${api.exportUrl(project.id, "dxf")}">AutoCAD DXF</a>
+          <div class="btn-row">
+            ${zoomButtons(zoom)}
+            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "svg", { sheet: sheet.sheet_no })}">${tr("This sheet (SVG)", "이 장 (SVG)")}</a>
+            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "dxf")}">${tr("All sheets (DXF)", "전체 (DXF)")}</a>
           </div>
         </div>
         <div class="panel-body stack-gap">
-          <div class="sheet-tabs">${tabsHtml}</div>
-          <div class="inspector-bar" id="deviceInspector">
-            <span><strong>${isKo ? "심볼 인스펙터:" : "Symbol Inspector:"}</strong> ${t("v4InspectorHint")}</span>
-            <span class="mono" style="color:var(--accent-blue)">${activeSheet.code} (${activeSheet.sheet_no}/${sheets.length})</span>
-          </div>
-          <div class="schematic-stage" id="schematicStage">${raw(activeSheet.svg)}</div>
+          <div class="info-box" id="deviceInspector">${tr("Click a symbol to see what it is.", "기호를 누르면 설명이 나옵니다.")}</div>
+          <div class="schematic-stage">${raw(sheet.svg)}</div>
         </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <div>
-            <h2 class="panel-title">${t("v4TermTitle")}</h2>
-            <p class="panel-subtitle">${terminals.length} ${isKo ? "단자 포인트" : "terminal points"}</p>
-          </div>
-          <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "terminals_csv")}">${t("btnTermCsv")}</a>
-        </div>
-        <div class="table-wrap" style="max-height:360px;overflow-y:auto">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>${isKo ? "단자대" : "Terminal"}</th>
-                <th>${isKo ? "와이어 번호" : "Wire No."}</th>
-                <th class="num">${isKo ? "굵기" : "SQ"}</th>
-                <th>${isKo ? "색상" : "Color"}</th>
-                <th>${isKo ? "From (판넬 내부)" : "From (Internal)"}</th>
-                <th>${isKo ? "To (현장 기기)" : "To (Field)"}</th>
-                <th>${isKo ? "신호 설명" : "Signal"}</th>
-              </tr>
-            </thead>
-            <tbody>${termRows}</tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  `;
+      ${fold(
+        "terminals",
+        tr("Terminals and wires", "단자대 · 배선 목록"),
+        tr(`${terminals.length} terminals`, `단자 ${terminals.length}개`),
+        html`
+          <div class="btn-row" style="margin-bottom:28px"><a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "terminals_csv")}">${tr("Download list", "목록 내려받기")}</a></div>
+          <div class="table-wrap" style="max-height:420px;overflow-y:auto">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>${tr("Terminal", "단자")}</th>
+                  <th>${tr("Wire no.", "전선 번호")}</th>
+                  <th class="num">${tr("Size", "굵기")}</th>
+                  <th>${tr("Color", "색")}</th>
+                  <th>${tr("From (panel)", "반 내부")}</th>
+                  <th>${tr("To (machine)", "현장 기기")}</th>
+                  <th>${tr("Signal", "신호")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${terminals.map(
+                  (x) => html`
+                  <tr>
+                    <td class="mono"><b>${x.strip}:${String(x.terminal_no).padStart(3, "0")}</b></td>
+                    <td class="mono">${x.wire_number}</td>
+                    <td class="num">${x.wire_sq} SQ</td>
+                    <td>${x.wire_color}</td>
+                    <td>${x.from_device}</td>
+                    <td>${x.to_device}</td>
+                    <td>${x.signal}</td>
+                  </tr>`
+                )}
+              </tbody>
+            </table>
+          </div>`
+      )}
+    </div>`;
 
-  const applyZoom = () => {
-    const svg = container.querySelector(".schematic-svg");
-    if (svg) svg.style.transform = `scale(${currentZoom})`;
-    container.querySelector("#btnZoomReset").textContent = `${Math.round(currentZoom * 100)}%`;
-  };
-  applyZoom();
-
-  container.querySelector("#btnZoomIn").addEventListener("click", () => {
-    currentZoom = Math.min(2.0, +(currentZoom + 0.15).toFixed(2));
-    applyZoom();
-  });
-  container.querySelector("#btnZoomOut").addEventListener("click", () => {
-    currentZoom = Math.max(0.6, +(currentZoom - 0.15).toFixed(2));
-    applyZoom();
-  });
-  container.querySelector("#btnZoomReset").addEventListener("click", () => {
-    currentZoom = 1.0;
-    applyZoom();
+  bindZoom(container, container.querySelector(".schematic-svg"), zoom, (value) => {
+    zoom = value;
   });
 
   container.querySelectorAll("[data-sheet-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      activeSheetIndex = Number(btn.dataset.sheetIdx);
+      sheetIndex = Number(btn.dataset.sheetIdx);
       renderSchematicView(container, design);
     });
   });
@@ -120,12 +95,7 @@ export function renderSchematicView(container, design) {
   const inspector = container.querySelector("#deviceInspector");
   container.querySelectorAll(".sch-device").forEach((el) => {
     el.addEventListener("click", () => {
-      const dev = el.getAttribute("data-device") || "";
-      const desc = el.getAttribute("data-desc") || "";
-      inspector.innerHTML = html`
-        <span><strong class="mono" style="color:var(--accent-blue)">${dev}</strong> — ${desc}</span>
-        <span class="tag-pill">SSOT Synced</span>
-      `;
+      inspector.innerHTML = html`<b class="mono">${el.getAttribute("data-device") || ""}</b> ${el.getAttribute("data-desc") || ""}`;
     });
   });
 }

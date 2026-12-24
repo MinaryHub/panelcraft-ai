@@ -109,6 +109,15 @@ class ConsistencyTest(unittest.TestCase):
         self.assertEqual([], d.panel_layout.layout_issues)
         self.assertLessEqual({"-T1", "-Z1", "-Z2", "-KR1", "-KR8", "-K_SAF1"}, {c.tag for c in d.panel_layout.components})
 
+    def test_layout_drawing_is_to_scale(self) -> None:
+        layout = design(load("SOL_01", "solenoid_group", qty=16), SAFETY).panel_layout
+        scale = float(re.search(r'data-scale="([\d.]+)"', layout.svg).group(1))
+        drawn = re.findall(r'data-device="([^"]+)"[^>]*data-w-mm="([\d.]+)" data-h-mm="([\d.]+)">.*?<rect x="0" y="0" width="([\d.]+)" height="([\d.]+)"', layout.svg)
+        self.assertEqual(len(drawn), len(layout.components))
+        for tag, w_mm, h_mm, w_px, h_px in drawn:
+            self.assertAlmostEqual(float(w_mm) * scale, float(w_px), delta=0.1, msg=tag)
+            self.assertAlmostEqual(float(h_mm) * scale, float(h_px), delta=0.1, msg=tag)
+
     def test_safety_relay_manufacturer_matches_its_part_number(self) -> None:
         for vendor in get_args(VendorProfile):
             relay = next(b for b in design(SAFETY, preferred_vendor=vendor).bom if b.category == "안전 릴레이")

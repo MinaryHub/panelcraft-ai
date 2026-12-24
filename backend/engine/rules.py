@@ -369,6 +369,9 @@ def _check_inputs(project: Project, summary: PowerSummary) -> list[RuleCheckItem
     return checks
 
 
+_CATEGORY_NAMES = {"MCCB": "차단기", "MC": "전자접촉기", "INVERTER": "인버터", "SERVO": "서보 드라이브", "SMPS": "24V 전원(SMPS)", "TRANSFORMER": "변압기", "WIRE": "전선"}
+
+
 def _check_selection(summary: PowerSummary) -> list[RuleCheckItem]:
     """Components that no catalog can supply (ERC-007)."""
     return [
@@ -378,7 +381,7 @@ def _check_selection(summary: PowerSummary) -> list[RuleCheckItem]:
             category="ERC",
             standard_ref="기기 선정 범위",
             target_tag=i.tag,
-            title=f"기기 선정 불가: 필요 {i.required:g}{i.unit}",
+            title=f"{_CATEGORY_NAMES.get(i.category, '기기')} 선정 불가: 필요 {i.required:g}{i.unit}",
             detail=i.message + " 부족한 용량의 제품으로 대체하지 않고 BOM에 '미선정'으로 표시했습니다."
             if i.category != "WIRE" else i.message,
             recommendation="병렬 포설, 부하 분할 또는 부스바 적용을 검토하세요." if i.category == "WIRE"
@@ -449,7 +452,7 @@ def _check_protection(project: Project, summary: PowerSummary, calcs: list[LoadC
                     f"간선 {summary.feeder_sq_used_mm2:g}SQ를 가정해 I''k3={summary.ik3_main_ka}kA로 계산했습니다. 간선이 더 굵으면 최대 "
                     f"{summary.ik3_upper_bound_ka}kA까지 커질 수 있고, 이는 주 차단기 Icu {summary.main_breaker_icu_ka}kA를 넘습니다."
                 ),
-                recommendation="프로젝트 설정에 실제 간선 굵기(SQ)를 입력하세요.",
+                recommendation="설계 조건에 실제 인입 전선 굵기(SQ)를 입력하세요.",
             )
         )
 

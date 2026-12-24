@@ -309,8 +309,8 @@ def _render_layout_svg(
     for comp in components:
         cx = sx(plate_off_x + comp.x_mm)
         cy = sy(plate_off_y + comp.y_mm)
-        cw = max(comp.w_mm * scale, 18.0)
-        ch = max(comp.h_mm * scale, 18.0)
+        cw = comp.w_mm * scale
+        ch = comp.h_mm * scale
 
         is_col = comp.tag in colliding_tags
         fill, stroke = _heat_color(comp.heat_w) if thermal_mode else _zone_color(comp.zone)
@@ -329,14 +329,18 @@ def _render_layout_svg(
             f"{comp.label} | P/N: {comp.part_number} | Pos: ({int(comp.x_mm)}, {int(comp.y_mm)}) mm | "
             f"Size: {int(comp.w_mm)}×{int(comp.h_mm)}×{int(comp.d_mm)} mm | Heat: {comp.heat_w}W"
         )
-        # Narrow devices: shrink the tag and drop the size (it stays in the tooltip and DXF) instead of overlapping neighbours
+        # Drawn to scale. Narrow devices: the tag runs upwards and the size is left out (it stays in the tooltip and DXF)
         tag_text = comp.tag[:12]
-        tag_size = max(5.0, min(9.0, (cw - 2) / (len(tag_text) * 0.6)))
+        tag_size = min(9.0, (cw - 2) / (len(tag_text) * 0.6))
+        tag_pos = f'x="{cw / 2:.1f}" y="{ch / 2 - 2:.1f}"'
+        if tag_size < 6.0 and ch > cw:
+            tag_size = min(8.0, cw * 0.85, (ch - 2) / (len(tag_text) * 0.6))
+            tag_pos = f'transform="translate({cw / 2 + tag_size * 0.35:.1f},{ch / 2:.1f}) rotate(-90)"'
         info = f"{comp.heat_w}W" if thermal_mode else f"{int(comp.w_mm)}×{int(comp.h_mm)}"
         info_size = (cw - 2) / (len(info) * 0.6)
         info_svg = (
             f'<text x="{cw / 2:.1f}" y="{ch / 2 + 10:.1f}" text-anchor="middle" font-size="{min(7.5, info_size):.1f}" fill="#334155" font-family="monospace" pointer-events="none">{info}</text>'
-            if info_size >= 5.0 else ""
+            if info_size >= 5.0 and ch >= 24 else ""
         )
         parts.append(
             f'<g class="sch-device layout-comp" transform="translate({cx:.1f},{cy:.1f})" '
@@ -344,13 +348,13 @@ def _render_layout_svg(
             f'data-x-mm="{comp.x_mm:.1f}" data-y-mm="{comp.y_mm:.1f}" data-w-mm="{comp.w_mm:.1f}" data-h-mm="{comp.h_mm:.1f}">'
             f'{cl_svg}'
             f'<rect x="0" y="0" width="{cw:.1f}" height="{ch:.1f}" rx="3" fill="{fill}" stroke="{stroke}" stroke-width="{2.6 if is_col else 1.4}"/>'
-            f'<text x="{cw / 2:.1f}" y="{ch / 2 - 2:.1f}" text-anchor="middle" font-size="{tag_size:.1f}" font-weight="700" fill="#0f172a" font-family="monospace" pointer-events="none">{esc(tag_text)}</text>'
+            f'<text {tag_pos} text-anchor="middle" font-size="{max(tag_size, 4.0):.1f}" font-weight="700" fill="#0f172a" font-family="monospace" pointer-events="none">{esc(tag_text)}</text>'
             f'{info_svg}'
             f'</g>'
         )
 
     leg_x = sx(enc_w) + 34
-    mode_title = "Thermal Heatmap Overlay" if thermal_mode else "Interactive EMC Zone Layout (Drag to Move)"
+    mode_title = "Thermal Heatmap Overlay" if thermal_mode else "Zones by power level (EMC)"
     legend_items = (
         [
             ("#fee2e2", "#dc2626", "High Heat (>= 45W)"),

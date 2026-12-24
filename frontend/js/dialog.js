@@ -1,24 +1,23 @@
 /** Small form / confirmation dialogs (window.prompt does not exist in the desktop app). */
 
-import { getLang } from "./i18n.js";
 import { html } from "./html.js";
-
-const tr = (en, ko) => (getLang() === "ko" ? ko : en);
+import { tr } from "./i18n.js";
 
 /**
- * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint? }].
- * onSubmit(values) may throw: the message is shown and the dialog stays open. Resolves to its result, or null if cancelled.
+ * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint?, accept? }]; a ticked checkbox gives "on".
+ * extra: more markup made with html`...`. onSubmit(values) may throw: the message is shown and the dialog stays open. Resolves to its result, or null if cancelled.
  */
-export function askForm({ title, message = "", fields = [], submitLabel = "", danger = false, onSubmit = (v) => v }) {
+export function askForm({ title, message = "", extra = "", fields = [], submitLabel = "", danger = false, onSubmit = (v) => v }) {
   const box = document.createElement("dialog");
   box.className = "ask-dialog";
   box.innerHTML = html`
     <form>
       <h2>${title}</h2>
       ${message ? html`<p>${message}</p>` : ""}
+      ${extra ? html`<p>${extra}</p>` : ""}
       ${fields.map(
         (f) => html`
-        <label class="field-group">
+        <label class="field-group ${f.type === "checkbox" ? "check-field" : ""}">
           <span class="field-label">${f.label}</span>
           ${
             f.options
@@ -27,7 +26,11 @@ export function askForm({ title, message = "", fields = [], submitLabel = "", da
                 )}</select>`
               : f.type === "textarea"
                 ? html`<textarea class="input" name="${f.name}" rows="3" ${f.required ? "required" : ""}>${f.value ?? ""}</textarea>`
-                : html`<input class="input" name="${f.name}" type="${f.type || "text"}" step="any" value="${f.value ?? ""}" ${f.required ? "required" : ""} />`
+                : f.type === "checkbox"
+                  ? html`<input name="${f.name}" type="checkbox" ${f.value ? "checked" : ""} />`
+                  : f.type === "file"
+                    ? html`<input class="input" name="${f.name}" type="file" accept="${f.accept}" ${f.required ? "required" : ""} />`
+                    : html`<input class="input" name="${f.name}" type="${f.type || "text"}" step="any" value="${f.value ?? ""}" ${f.required ? "required" : ""} />`
           }
           ${f.hint ? html`<span class="ask-hint">${f.hint}</span>` : ""}
         </label>`

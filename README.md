@@ -5,7 +5,7 @@
 <h1 align="center">PanelCraft AI</h1>
 
 <p align="center">
-  <strong>B2B Cloud SaaS Control Panel SSOT Design Automation Platform (v0.9.0)</strong><br />
+  <strong>B2B Cloud SaaS Control Panel SSOT Design Automation Platform (v0.10.0)</strong><br />
   MCP Server (Stdio &amp; HTTP) · IEC 60909 Short-Circuit &amp; Selectivity · IEC 60890 Thermal · EPLAN .ema Editor · Multi-Tenant RBAC · 2D Drag-and-Drop
 </p>
 
@@ -22,6 +22,20 @@
 5. **안전회로는 별도로 검증하세요.** 이 도구는 달성 PL/SIL을 계산하지 않습니다. ISO 13849-1/-2에 따른 위험성 평가, PL 계산, 유효성 확인이 필요합니다.
 6. **PLC 코드와 EPLAN 파일은 해당 툴에서 열어 확인하세요.** GX Works3·XG5000·TIA Portal 등에서의 컴파일과 EPLAN 가져오기는 시험하지 않았습니다. 생성한 ST는 안전 기능이 아닌 일반 제어용입니다.
 7. **자격 있는 전기 기술자의 검토와 승인** 없이 제작·시공에 쓰지 마세요.
+
+---
+
+## 사용 순서
+
+왼쪽 메뉴의 번호 순서대로 진행합니다. 값을 바꾸면 자동으로 저장되고 모든 결과가 다시 계산됩니다.
+
+1. **부하 입력**: 사양서 읽기, 엑셀 가져오기, 직접 입력 중 하나로 시작합니다. 전원·규격·제조사는 `설계 조건`에서 바꿉니다.
+2. **용량 · 부품표**: 부품표를 확인합니다. 단락전류, 발열, 보호협조, 회로별 계산식은 아래 접힌 항목에 있습니다.
+3. **PLC**, 4. **회로도**, 5. **배치도**: 결과를 확인하고, 배치도에서는 부품을 끌어서 옮깁니다.
+6. **검증**: 오류마다 있는 버튼을 누르면 고칠 화면이 열립니다.
+7. **발행**: 리비전으로 저장하고 발행합니다.
+
+파일은 위쪽 `내려받기`에서 받습니다. 조직, 언어, AI 엔진, 업데이트는 `메뉴`에 있습니다.
 
 ---
 
@@ -58,13 +72,13 @@ Or connect remotely via **Streamable HTTP** (`POST https://<host>/mcp` with `Aut
 
 ## Screenshots
 
-| Specs & Excel/Catalog Import (EN) | Interactive 2D Drag-and-Drop Layout & Wire BOM |
+| Step 1: Loads | Step 5: Panel layout |
 | :---: | :---: |
 | ![Specs & Import](screenshots/01_specs_and_import_en.png) | ![2D Mounting Plate](screenshots/05_mounting_plate_2d_layout_en.png) |
 
-| IEC 60909 / 60890 Sizing & BOM | MCP Server & Live Tool Playground |
+| Step 2: Sizing and parts list | 한국어 화면 |
 | :---: | :---: |
-| ![Sizing & BOM](screenshots/02_sizing_and_bom_en.png) | ![MCP Playground](screenshots/09_mcp_server_playground_en.png) |
+| ![Sizing & BOM](screenshots/02_sizing_and_bom_en.png) | ![한국어 화면](screenshots/07_korean_ui_ko.png) |
 
 ---
 
@@ -83,7 +97,7 @@ cp .env.example .env             # 필수 값 4개를 채웁니다 (파일 안�
 mkdir -p deploy/certs            # fullchain.pem, privkey.pem 을 넣습니다 (사내 CA 또는 공인 인증서)
 docker compose up -d --build
 ```
-- 첫 관리자는 `.env`의 `PANELCRAFT_ADMIN_EMAIL`/`PANELCRAFT_ADMIN_PASSWORD`로 만들어집니다. 로그인한 뒤 비밀번호를 바꾸고, 오른쪽 위 계정 버튼에서 사용자를 추가하세요.
+- 첫 관리자는 `.env`의 `PANELCRAFT_ADMIN_EMAIL`/`PANELCRAFT_ADMIN_PASSWORD`로 만들어집니다. 로그인한 뒤 오른쪽 위 `메뉴 > 계정 · 사용자`에서 비밀번호를 바꾸고 사용자를 추가하세요.
 - 권한: `viewer` 열람 · `designer` 편집과 초안 리비전 · `reviewer` 발행 승인 · `admin` 사용자와 조직 관리. 조직(Org)끼리는 서로의 데이터를 볼 수 없습니다.
 - 8000 포트를 외부에 열지 마세요. 로그인 시도 제한은 nginx가 넘겨주는 접속 주소를 사용합니다.
 - 사내 인증서를 쓰면 `docker compose restart nginx`로 갱신한 인증서를 적용합니다.

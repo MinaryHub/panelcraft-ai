@@ -1,17 +1,30 @@
-/** PanelCraft AI — Main Workspace Controller (EN default / KO toggle, Auto-Updater, GitHub Community, PWA) */
+/** PanelCraft AI — workspace controller: top bar, steps, saving and dialogs. */
 
 import { api, download, getServerUrl, isNativeApp, setAuthToken } from "./api.js";
 import { askConfirm, askForm } from "./dialog.js";
 import { html } from "./html.js";
-import { applyStaticTranslations, getLang, setLang, t } from "./i18n.js";
+import { applyStaticTranslations, getLang, setLang, t, tr } from "./i18n.js";
+import { PLCS, POWER_SYSTEMS, STANDARDS, VENDORS, isUnselected, openFolds, startCards, won } from "./ui.js";
 import { changePassword, renderUserAdmin, showLoginGate } from "./components/accountView.js";
 import { renderBomView } from "./components/bomView.js";
 import { renderIoPlcView } from "./components/ioPlcView.js";
 import { renderLayoutView } from "./components/layoutView.js";
+import { renderLibraryView } from "./components/libraryView.js";
 import { renderLoadsView } from "./components/loadTable.js";
 import { renderRevisionsView } from "./components/revisionView.js";
 import { renderSchematicView } from "./components/schematicView.js";
 import { renderVerifyView } from "./components/verifyView.js";
+
+/** The work steps in order, with the text key of their name. */
+const STEPS = [
+  ["loads", "navLoads"],
+  ["bom", "navBom"],
+  ["io", "navIo"],
+  ["schematic", "navSchematic"],
+  ["layout", "navLayout"],
+  ["verify", "navVerify"],
+  ["revisions", "navRevisions"],
+];
 
 const state = {
   tenants: [],
@@ -26,20 +39,14 @@ const state = {
   authRequired: false,
 };
 
-const tr = (en, ko) => (getLang() === "ko" ? ko : en);
-
 const elTenantSelect = document.getElementById("tenantSelect");
 const elProjectSelect = document.getElementById("projectSelect");
-const elQuickVendor = document.getElementById("quickVendorSelect");
-const elQuickPlc = document.getElementById("quickPlcSelect");
 const elSummaryStrip = document.getElementById("summaryStrip");
 const elViewContainer = document.getElementById("viewContainer");
-const elBadgeIo = document.getElementById("badgeIoCount");
+const elStepNav = document.getElementById("stepNav");
 const elBadgeRule = document.getElementById("badgeRuleStatus");
 const elSyncDot = document.getElementById("syncDot");
 const elSyncText = document.getElementById("syncText");
-const elLlmLabel = document.getElementById("llmStatusLabel");
-const elVersionPill = document.getElementById("btnOpenUpdate");
 const elToast = document.getElementById("toast");
 
 let toastTimer = null;
@@ -65,78 +72,59 @@ document.getElementById("btnCloseNotice").addEventListener("click", () => {
 
 function setSyncState(syncing) {
   elSyncDot.classList.toggle("syncing", syncing);
-  elSyncText.textContent = syncing ? t("syncing") : t("syncDone");
+  elSyncText.textContent = syncing ? t("saving") : t("saved");
 }
 
 function updateLlmBadge(cfg) {
   if (!cfg) return;
-  if (cfg.provider === "builtin") {
-    elLlmLabel.textContent = t("llmBuiltin");
-  } else if (cfg.provider === "ollama") {
-    elLlmLabel.textContent = `Ollama (${cfg.model})`;
-  } else {
-    elLlmLabel.textContent = `API (${cfg.model})`;
-  }
+  document.getElementById("llmStatusLabel").textContent = cfg.provider === "builtin" ? tr("Built-in", "내장") : cfg.model;
 }
 
-function syncLangButtons() {
-  const lang = getLang();
-  document.getElementById("btnLangEn").classList.toggle("active", lang === "en");
-  document.getElementById("btnLangKo").classList.toggle("active", lang === "ko");
+function updateAccountLabel() {
+  document.getElementById("authBadgeLabel").textContent = state.me?.full_name || t("menu");
+}
+
+function syncLanguage() {
+  document.getElementById("btnLangEn").classList.toggle("active", getLang() === "en");
+  document.getElementById("btnLangKo").classList.toggle("active", getLang() === "ko");
   applyStaticTranslations();
   updateLlmBadge(state.llmConfig);
+  updateAccountLabel();
+  setSyncState(false);
 }
 
+const hasLoads = () => Boolean(state.design?.project.loads.length);
+
+/** One line with the results everybody asks for, and what is still wrong. */
 function renderSummaryStrip() {
-  if (!state.design) return;
-  const { power_summary: s, bom_total_krw, plc_channels, rule_checks, panel_layout } = state.design;
-  const errCnt = rule_checks.filter((r) => r.severity === "ERROR").length;
-  const warnCnt = rule_checks.filter((r) => r.severity === "WARNING").length;
-  const unpriced = state.design.bom.filter((b) => b.unit_price_krw <= 0).length;
+  elSummaryStrip.hidden = !hasLoads();
+  elBadgeRule.hidden = !hasLoads();
+  document.getElementById("btnExportMenu").hidden = !hasLoads();
+  document.getElementById("btnDeleteProject").hidden = !state.design;
+  if (!hasLoads()) return;
+  const { power_summary: s, bom, bom_total_krw, rule_checks } = state.design;
+  const errors = rule_checks.filter((r) => r.severity === "ERROR").length;
+  const warnings = rule_checks.filter((r) => r.severity === "WARNING").length;
+  const unpriced = bom.filter((b) => b.unit_price_krw <= 0).length;
+  const tone = errors ? "err" : warnings ? "warn" : "ok";
+  const verdict = errors
+    ? tr(`${errors} to fix →`, `오류 ${errors}건 고치기 →`)
+    : warnings
+      ? tr(`${warnings} to review →`, `주의 ${warnings}건 확인 →`)
+      : tr("No findings", "이상 없음");
 
   elSummaryStrip.innerHTML = html`
-    <div class="metric-tile">
-      <div class="metric-label">${t("kpiPowerTitle")}</div>
-      <div class="metric-value">${s.total_connected_kw} kW · ${s.main_breaker_rating_a}AT</div>
-      <div class="metric-sub">${s.main_breaker_part} (${s.main_wire_sq} SQ)</div>
-    </div>
-    <div class="metric-tile">
-      <div class="metric-label">${t("kpiSmpsTitle")}</div>
-      <div class="metric-value">${s.total_dc24v_current_a}A · ${panel_layout.utilization_pct}%</div>
-      <div class="metric-sub">${t("kpiHeat")} ${s.total_heat_loss_w}W · ${s.enclosure_part}</div>
-    </div>
-    <div class="metric-tile">
-      <div class="metric-label">${t("kpiIoTitle")}</div>
-      <div class="metric-value">${plc_channels.length} pt</div>
-      <div class="metric-sub">${state.design.project.settings.plc_vendor} · ${state.design.plc_modules.length} ${t("kpiSlots")}</div>
-    </div>
-    <div class="metric-tile">
-      <div class="metric-label">${t("kpiBomTitle")}</div>
-      <div class="metric-value" style="color:var(--accent-blue)">₩${bom_total_krw.toLocaleString()}</div>
-      <div class="metric-sub">${state.design.bom.length} ${t("kpiItems")} · ${state.design.project.settings.preferred_vendor}
-        ${unpriced ? html`<div style="color:var(--err-red);font-weight:600">${tr(`${unpriced} item(s) without a price not included`, `단가 없는 ${unpriced}건 제외`)}</div>` : ""}</div>
-    </div>
-    <div class="metric-tile">
-      <div class="metric-label">${t("kpiVerifyTitle")}</div>
-      <div class="metric-value" style="color:${errCnt > 0 ? "var(--err-red)" : warnCnt > 0 ? "var(--warn-amber)" : "var(--ok-green)"}">
-        ${errCnt > 0 ? `${errCnt} ERROR` : warnCnt > 0 ? `${warnCnt} WARN` : "ALL PASS"}
-      </div>
-      <div class="metric-sub">${state.design.project.settings.standard_profile} ${t("kpiStdChecked")}</div>
-    </div>
+    <span><small>${tr("Load", "설비 용량")}</small><b>${s.total_connected_kw} kW</b></span>
+    <span><small>${tr("Main breaker", "주 차단기")}</small>${
+      isUnselected(s.main_breaker_part) ? html`<b class="text-err">${tr("not selected", "미선정")}</b>` : html`<b>${s.main_breaker_rating_a} A</b>`
+    }</span>
+    <span><small>${tr("Enclosure", "외함")}</small><b>${s.enclosure_size_mm.replace(/ mm.*/, "")}</b></span>
+    <span><small>${tr("Material", "자재비")}</small><b>${won(bom_total_krw)}</b>
+      ${unpriced ? html` <em class="text-err">${tr(`(${unpriced} without price not included)`, `(단가 없는 ${unpriced}건 제외)`)}</em>` : ""}</span>
+    <button type="button" class="check-btn ${tone}" data-go="verify">${verdict}</button>
   `;
-
-  elBadgeIo.textContent = String(plc_channels.length);
-  elBadgeRule.className = "nav-badge";
-  if (errCnt > 0) {
-    elBadgeRule.textContent = `${errCnt} ERR`;
-    elBadgeRule.classList.add("err");
-  } else if (warnCnt > 0) {
-    elBadgeRule.textContent = `${warnCnt} WARN`;
-    elBadgeRule.classList.add("warn");
-  } else {
-    elBadgeRule.textContent = "PASS";
-    elBadgeRule.classList.add("ok");
-  }
+  elBadgeRule.className = `nav-badge ${tone}`;
+  elBadgeRule.textContent = errors || warnings || "✓";
 }
 
 let renderNo = 0;
@@ -149,42 +137,63 @@ function isTyping() {
   return elViewContainer.contains(el) && ["INPUT", "TEXTAREA"].includes(el.tagName) && el.type !== "file" && el.type !== "checkbox" && el.value !== el.defaultValue;
 }
 
+function renderStart(view, title, cards) {
+  view.innerHTML = html`<div class="panel"><div class="panel-body"><p class="lead">${title}</p>${startCards(cards)}</div></div>`;
+}
+
+function renderStepNav() {
+  const at = STEPS.findIndex(([tab]) => tab === state.activeTab);
+  elStepNav.hidden = at < 0 || !hasLoads();
+  const link = (step, text, cls) => (step ? html`<button type="button" class="btn ${cls}" data-go="${step[0]}">${text(t(step[1]))}</button>` : "");
+  elStepNav.innerHTML = html`
+    ${link(STEPS[at - 1], (name) => `← ${name}`, "btn-secondary")}
+    ${link(STEPS[at + 1], (name) => tr(`Next: ${name} →`, `다음: ${name} →`), "btn-primary")}`;
+}
+
 async function renderActiveView() {
   const no = ++renderNo;
-  if (!state.design) {
-    elSummaryStrip.replaceChildren();
-    elViewContainer.innerHTML = html`<div class="panel"><div class="panel-body">${tr("No project yet. Create one with “+ Project” or from a specification.", "프로젝트가 없습니다. ‘+ 프로젝트’로 만들거나 사양서에서 초안을 만드세요.")}</div></div>`;
-    return;
-  }
+  const { design, activeTab: tab } = state;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   renderSummaryStrip();
-
-  elQuickVendor.value = state.design.project.settings.preferred_vendor;
-  elQuickPlc.value = state.design.project.settings.plc_vendor;
+  renderStepNav();
 
   // Built off-screen so that a slow view never replaces the one the user has switched to meanwhile
   const view = document.createElement("div");
-  switch (state.activeTab) {
-    case "loads":
-      await renderLoadsView(view, state.design, handleUpdateProject, handleReloadDesign, showToast, showNotice);
-      break;
-    case "bom":
-      renderBomView(view, state.design);
-      break;
-    case "io":
-      renderIoPlcView(view, state.design, showToast);
-      break;
-    case "schematic":
-      renderSchematicView(view, state.design);
-      break;
-    case "layout":
-      renderLayoutView(view, state.design, handleReloadDesign, showToast);
-      break;
-    case "verify":
-      renderVerifyView(view, state.design);
-      break;
-    case "revisions":
-      await renderRevisionsView(view, state.design, handleReloadDesign, showToast, state.me);
-      break;
+  if (tab === "library") {
+    await renderLibraryView(view, { project: design?.project ?? null, tenantId: state.activeTenantId, onReload: handleReloadDesign, showToast, showNotice });
+  } else if (!design) {
+    renderStart(view, tr("How do you want to start?", "어떻게 시작할까요?"), [
+      { action: ["press", "btnOpenCopilot"], title: t("newFromSpec"), text: t("newFromSpecSub") },
+      { action: ["press", "btnNewProject"], title: t("newEmpty"), text: t("newEmptySub") },
+    ]);
+  } else if (!hasLoads() && !["loads", "revisions"].includes(tab)) {
+    renderStart(view, tr("This step needs loads. Enter them first.", "먼저 부하를 입력해야 볼 수 있습니다."), [
+      { action: ["go", "loads"], title: `1. ${t("navLoads")}`, text: tr("Results appear here as soon as there is one load.", "부하가 하나라도 있으면 결과가 바로 나옵니다.") },
+    ]);
+  } else {
+    switch (tab) {
+      case "loads":
+        await renderLoadsView(view, design, { onUpdateProject: handleUpdateProject, onReload: handleReloadDesign, onSpec: () => openSpecDialog(design.project), showToast, showNotice });
+        break;
+      case "bom":
+        renderBomView(view, design);
+        break;
+      case "io":
+        renderIoPlcView(view, design, showToast);
+        break;
+      case "schematic":
+        renderSchematicView(view, design);
+        break;
+      case "layout":
+        renderLayoutView(view, design, handleReloadDesign, showToast);
+        break;
+      case "verify":
+        renderVerifyView(view, design);
+        break;
+      case "revisions":
+        await renderRevisionsView(view, design, handleReloadDesign, showToast, state.me);
+        break;
+    }
   }
   if (no !== renderNo) return;
   const focused = elViewContainer.contains(document.activeElement) ? focusKey(document.activeElement) : "";
@@ -192,9 +201,31 @@ async function renderActiveView() {
   if (focused) view.querySelector(focused)?.focus();
 }
 
+/** Open a step, optionally with folded sections opened. With load tags (a,b), those rows of the load list are shown and marked. */
+async function goTab(tab, loadTags = "", folds = "") {
+  state.activeTab = tab;
+  if (folds) openFolds(folds);
+  try {
+    await renderActiveView();
+  } catch (err) {
+    showToast(err.message);
+    return;
+  }
+  const wanted = loadTags.split(",");
+  const rows = [...elViewContainer.querySelectorAll('[data-field="tag"]')].filter((el) => wanted.includes(el.value)).map((el) => el.closest("tr"));
+  if (!rows.length) {
+    window.scrollTo(0, 0);
+    return;
+  }
+  rows[0].scrollIntoView({ block: "center" });
+  rows.forEach((row) => row.classList.add("flash"));
+  setTimeout(() => rows.forEach((row) => row.classList.remove("flash")), 2500);
+}
+
 async function refreshTenantList(selectTenantId = null) {
   state.tenants = await api.listTenants();
   elTenantSelect.innerHTML = html`${state.tenants.map((org) => html`<option value="${org.id}">${org.name}</option>`)}`;
+  document.getElementById("orgRow").hidden = state.tenants.length < 2;
   const targetTenant = selectTenantId || state.tenants.find((org) => org.id === state.activeTenantId)?.id || state.tenants[0]?.id;
   if (targetTenant) {
     state.activeTenantId = targetTenant;
@@ -203,9 +234,14 @@ async function refreshTenantList(selectTenantId = null) {
   }
 }
 
+/** The name; with the number when another project has the same name. */
+const projectLabel = ({ id, name }) => (state.projects.some((p) => p.name === name && p.id !== id) ? `${name} (${id})` : name);
+
 async function refreshProjectList(selectId = null) {
   state.projects = await api.listProjects(state.activeTenantId);
-  elProjectSelect.innerHTML = html`${state.projects.map((p) => html`<option value="${p.id}">${p.name} (${p.id})</option>`)}`;
+  elProjectSelect.innerHTML = html`${state.projects.map((p) => html`<option value="${p.id}">${projectLabel(p)}</option>`)}`;
+
+  elProjectSelect.hidden = !state.projects.length;
 
   const targetId =
     (selectId && state.projects.some((p) => p.id === selectId) ? selectId : null) ||
@@ -240,9 +276,8 @@ async function handleReloadDesign(precomputedDesign = null) {
     await renderActiveView();
     return;
   }
-  if (state.activeProjectId) {
-    await loadProject(state.activeProjectId);
-  }
+  if (state.activeProjectId) await loadProject(state.activeProjectId);
+  else await renderActiveView();
 }
 
 let saveQueue = Promise.resolve();
@@ -257,14 +292,12 @@ function handleUpdateProject(change) {
       const next = structuredClone(state.design.project);
       change(next);
       state.design = await api.saveProject(next);
-      const { id, name } = state.design.project;
-      const opt = [...elProjectSelect.options].find((o) => o.value === id);
-      if (opt) opt.textContent = `${name} (${id})`;
+      const opt = [...elProjectSelect.options].find((o) => o.value === next.id);
+      if (opt) opt.textContent = projectLabel(state.design.project);
       if (pendingSaves === 1) {
         if (isTyping()) document.activeElement.addEventListener("blur", () => pendingSaves || renderActiveView(), { once: true });
         else await renderActiveView();
       }
-      showToast(tr("Saved. Every deliverable is updated.", "저장했습니다. 모든 산출물에 반영되었습니다."));
     } catch (err) {
       showToast(err.message);
       if (err.status !== 401 && state.activeProjectId) await loadProject(state.activeProjectId);
@@ -276,21 +309,15 @@ function handleUpdateProject(change) {
   return saveQueue;
 }
 
-// --- Language Switcher (Default: EN) ---
+// --- Top bar and steps ---
 
-document.getElementById("btnLangEn").addEventListener("click", () => {
-  setLang("en");
-  syncLangButtons();
-  renderActiveView();
-});
-
-document.getElementById("btnLangKo").addEventListener("click", () => {
-  setLang("ko");
-  syncLangButtons();
-  renderActiveView();
-});
-
-// --- Topbar & Sidebar Events ---
+for (const [id, lang] of [["btnLangEn", "en"], ["btnLangKo", "ko"]]) {
+  document.getElementById(id).addEventListener("click", () => {
+    setLang(lang);
+    syncLanguage();
+    renderActiveView().catch((err) => showToast(err.message));
+  });
+}
 
 elTenantSelect.addEventListener("change", async () => {
   state.activeTenantId = elTenantSelect.value;
@@ -306,12 +333,13 @@ document.getElementById("btnNewProject").addEventListener("click", async () => {
     title: tr("New project", "새 프로젝트"),
     fields: [
       { name: "name", label: tr("Project name", "프로젝트 이름"), required: true },
-      { name: "client", label: tr("Client", "고객사") },
-      { name: "id", label: tr("Project ID", "프로젝트 ID"), value: `PRJ-${Date.now().toString(36).toUpperCase()}`, required: true, hint: tr("Letters, digits, - and _. Used in file names.", "영문·숫자·-·_ 만 쓸 수 있고 파일 이름에 들어갑니다.") },
+      { name: "client", label: tr("Client (optional)", "고객사 (선택)") },
+      { name: "power_system", label: tr("Supply", "전원"), options: POWER_SYSTEMS, value: org.default_standard === "UL 508A" ? "3P_480V_60Hz" : "3P_380V_60Hz" },
+      { name: "id", label: tr("Project number", "프로젝트 번호"), value: `PRJ-${Date.now().toString(36).toUpperCase()}`, required: true, hint: tr("Letters, digits, - and _. Used in file names and drawings.", "영문·숫자·-·_ 만 쓸 수 있고 파일 이름과 도면에 들어갑니다.") },
     ],
     submitLabel: tr("Create", "만들기"),
     onSubmit: async (v) => {
-      if (state.projects.some((p) => p.id === v.id.trim())) throw new Error(tr("This ID is already used.", "이미 사용 중인 ID입니다."));
+      if (state.projects.some((p) => p.id === v.id.trim())) throw new Error(tr("This number is already used.", "이미 사용 중인 번호입니다."));
       return api.saveProject({
         id: v.id.trim(),
         name: v.name.trim(),
@@ -319,14 +347,16 @@ document.getElementById("btnNewProject").addEventListener("click", async () => {
         tenant_id: org.id,
         settings: {
           standard_profile: org.default_standard,
-          power_system: org.default_standard === "UL 508A" ? "3P_480V_60Hz" : "3P_380V_60Hz",
+          power_system: v.power_system,
           preferred_vendor: org.default_vendor,
           plc_vendor: org.default_plc,
         },
       });
     },
   });
-  if (created) await refreshProjectList(created.project.id);
+  if (!created) return;
+  state.activeTab = "loads";
+  await refreshProjectList(created.project.id);
 });
 
 document.getElementById("btnDeleteProject").addEventListener("click", async () => {
@@ -346,55 +376,46 @@ document.getElementById("btnDeleteProject").addEventListener("click", async () =
 
 elProjectSelect.addEventListener("change", () => loadProject(elProjectSelect.value));
 
-elQuickVendor.addEventListener("change", () => {
-  if (!state.design) return;
-  const value = elQuickVendor.value;
-  handleUpdateProject((project) => {
-    project.settings.preferred_vendor = value;
-  });
-});
-
-elQuickPlc.addEventListener("change", () => {
-  if (!state.design) return;
-  const value = elQuickPlc.value;
-  handleUpdateProject((project) => {
-    project.settings.plc_vendor = value;
-  });
-});
-
-document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    state.activeTab = btn.dataset.tab;
-    renderActiveView().catch((err) => showToast(err.message));
-  });
-});
-
-// Dropdown helpers (Export & Community)
-function setupDropdown(btnId, menuId) {
-  const btn = document.getElementById(btnId);
-  const menu = document.getElementById(menuId);
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const open = menu.hidden;
-    document.querySelectorAll(".dropdown-menu").forEach((m) => (m.hidden = true));
-    menu.hidden = !open;
-    btn.setAttribute("aria-expanded", String(open));
-  });
-  return menu;
+function closeMenus() {
+  document.querySelectorAll(".dropdown-menu").forEach((m) => (m.hidden = true));
+  document.querySelectorAll("[data-menu]").forEach((b) => b.setAttribute("aria-expanded", "false"));
 }
 
-const menuExport = setupDropdown("btnExportMenu", "exportMenuList");
-setupDropdown("btnCommunityMenu", "communityMenuList");
+const closeModal = (modal) => {
+  modal.hidden = true;
+};
 
+/*
+ * Clicks used all over the page: data-menu opens a menu, data-tab / data-go open a step, data-press presses another button,
+ * data-close-modal closes the dialog around it, links to /api/ become downloads with the sign-in token.
+ */
 document.addEventListener("click", (event) => {
-  document.querySelectorAll(".dropdown-menu").forEach((m) => (m.hidden = true));
-  const link = event.target.closest?.('a[href^="/api/"]');
+  const at = (selector) => event.target.closest?.(selector);
+  const opener = at("[data-menu]");
+  const menu = opener && document.getElementById(opener.dataset.menu);
+  const openIt = menu?.hidden;
+  if (!(at(".dropdown-menu") && at("summary, .menu-row"))) closeMenus();
+  if (openIt) {
+    menu.hidden = false;
+    opener.setAttribute("aria-expanded", "true");
+  }
+  const step = at("[data-tab], [data-go]");
+  if (step) goTab(step.dataset.tab || step.dataset.go, step.dataset.goTag, step.dataset.goOpen);
+  if (at("[data-press]")) document.getElementById(at("[data-press]").dataset.press).click();
+  if (at("[data-close-modal]")) closeModal(at(".modal-backdrop"));
+  const link = at('a[href^="/api/"], [data-export]');
   if (link) {
     event.preventDefault();
-    startDownload(link.getAttribute("href"));
+    if (!link.dataset.export) startDownload(link.getAttribute("href"));
+    else if (state.activeProjectId) startDownload(api.exportUrl(state.activeProjectId, link.dataset.export));
   }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  closeMenus();
+  const modal = [...document.querySelectorAll(".modal-backdrop:not([hidden])")].pop();
+  if (modal) closeModal(modal);
 });
 
 async function startDownload(url) {
@@ -409,74 +430,75 @@ async function startDownload(url) {
   }
 }
 
-menuExport.querySelectorAll("[data-export]").forEach((link) => {
-  link.addEventListener("click", (e) => {
-    e.preventDefault();
-    if (!state.activeProjectId) return;
-    menuExport.hidden = true;
-    startDownload(api.exportUrl(state.activeProjectId, link.dataset.export));
-  });
-});
-
-// --- AI Copilot & RFP PDF Modal ---
+// --- Draft from a specification ---
 
 const copilotModal = document.getElementById("copilotModal");
 const inpName = document.getElementById("copilotProjectName");
 const inpPrompt = document.getElementById("copilotPrompt");
 const inpPdfFile = document.getElementById("copilotPdfFile");
+const elCopilotError = document.getElementById("copilotError");
+const btnRunCopilot = document.getElementById("btnRunCopilot");
+let draftInto = null; // the empty project that receives the draft; null = a new project
 
-const closeCopilotModal = () => {
-  copilotModal.hidden = true;
-};
-
-document.getElementById("btnOpenCopilot").addEventListener("click", () => {
+function openSpecDialog(intoProject = null) {
+  draftInto = intoProject;
+  document.getElementById("copilotNameField").hidden = Boolean(intoProject);
+  inpName.value = "";
+  inpPrompt.value = "";
+  inpPrompt.disabled = false;
+  inpPdfFile.value = "";
+  elCopilotError.hidden = true;
+  document.getElementById("copilotWhere").textContent =
+    !state.llmConfig || state.llmConfig.provider === "builtin"
+      ? tr("Read on this server only. Check every value of the draft against the original.", "이 서버 안에서만 읽습니다. 초안의 모든 값을 원문과 대조하세요.")
+      : tr(`The text is sent to the configured AI engine (${state.llmConfig.model}). Check every value of the draft against the original.`, `내용이 설정된 AI 엔진(${state.llmConfig.model})으로 전송됩니다. 초안의 모든 값을 원문과 대조하세요.`);
   copilotModal.hidden = false;
   inpPrompt.focus();
+}
+
+document.getElementById("btnOpenCopilot").addEventListener("click", () => openSpecDialog());
+
+inpPdfFile.addEventListener("change", () => {
+  inpPrompt.disabled = Boolean(inpPdfFile.files.length); // the file is used, not the text
 });
-document.getElementById("btnCloseCopilot").addEventListener("click", closeCopilotModal);
-document.getElementById("btnCancelCopilot").addEventListener("click", closeCopilotModal);
 
 document.querySelectorAll("[data-preset]").forEach((chip) => {
   chip.addEventListener("click", () => {
+    inpPdfFile.value = "";
+    inpPrompt.disabled = false;
     inpPrompt.value = chip.dataset.preset;
-    inpName.value = `${chip.textContent} Panel`;
   });
 });
 
-async function createDraft(parse) {
-  setSyncState(true);
-  try {
-    const parsed = await parse();
-    const saved = await api.saveProject(parsed.suggested_project);
-    closeCopilotModal();
-    await refreshProjectList(saved.project.id);
-    showNotice(
-      tr(`Draft from the specification (${parsed.engine_used}). Check every item against the original.`, `사양서 초안 (${parsed.engine_used}) — 모든 항목을 원문과 대조하세요.`),
-      parsed.extracted_notes
-    );
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    setSyncState(false);
-  }
-}
-
-document.getElementById("btnRunCopilot").addEventListener("click", () => {
-  const prompt = inpPrompt.value.trim();
-  if (!prompt) {
-    showToast(tr("Enter the specification or choose an example.", "사양을 입력하거나 예시를 선택하세요."));
-    return;
-  }
-  createDraft(() => api.parseCopilot({ prompt, tenant_id: state.activeTenantId, project_name: inpName.value.trim() || null }));
-});
-
-document.getElementById("btnParsePdf").addEventListener("click", () => {
+btnRunCopilot.addEventListener("click", async () => {
   const file = inpPdfFile.files?.[0];
-  if (!file) {
-    showToast(tr("Choose a PDF or text file first.", "PDF 또는 텍스트 파일을 먼저 선택하세요."));
+  const prompt = inpPrompt.value.trim();
+  const name = inpName.value.trim();
+  const fail = (message) => {
+    elCopilotError.textContent = message;
+    elCopilotError.hidden = false;
+  };
+  if (!file && !prompt) {
+    fail(tr("Choose a file or enter the text.", "파일을 고르거나 내용을 입력하세요."));
     return;
   }
-  createDraft(() => api.parsePdfCopilot(file, inpName.value.trim(), state.activeTenantId));
+  btnRunCopilot.disabled = true;
+  elCopilotError.hidden = true;
+  try {
+    const parsed = file
+      ? await api.parsePdfCopilot(file, name, state.activeTenantId)
+      : await api.parseCopilot({ prompt, tenant_id: state.activeTenantId, project_name: name || null });
+    const draft = parsed.suggested_project;
+    const saved = await api.saveProject(draftInto ? { ...draftInto, settings: draft.settings, loads: draft.loads } : draft);
+    closeModal(copilotModal);
+    state.activeTab = "loads";
+    await refreshProjectList(saved.project.id);
+    showNotice(tr("Draft made. Check every item against the specification.", "초안을 만들었습니다. 모든 항목을 사양서와 대조하세요."), parsed.extracted_notes);
+  } catch (err) {
+    fail(err.message);
+  } finally {
+    btnRunCopilot.disabled = false;
+  }
 });
 
 // --- External / Local LLM Gateway Modal ---
@@ -528,14 +550,12 @@ document.getElementById("btnOpenLlmConfig").addEventListener("click", async () =
   llmModal.hidden = false;
 });
 
-document.getElementById("btnCloseLlm").addEventListener("click", () => (llmModal.hidden = true));
-
 document.getElementById("btnTestLlm").addEventListener("click", async () => {
   elLlmTestRes.hidden = false;
-  elLlmTestRes.textContent = "Testing connection...";
+  elLlmTestRes.textContent = tr("Testing…", "시험 중…");
   try {
     const res = await api.testLlmConfig(readLlmForm());
-    elLlmTestRes.innerHTML = html`<strong style="color:${res.ok ? "var(--ok-green)" : "var(--err-red)"}">${res.ok ? "OK" : "Failed"}</strong> — ${res.message}`;
+    elLlmTestRes.innerHTML = html`<strong style="color:${res.ok ? "var(--ok-green)" : "var(--err-red)"}">${res.ok ? tr("Connected", "연결됨") : tr("Failed", "실패")}</strong> — ${res.message}`;
   } catch (err) {
     elLlmTestRes.textContent = err.message;
   }
@@ -547,7 +567,7 @@ document.getElementById("btnSaveLlm").addEventListener("click", async () => {
     state.llmConfig = saved;
     updateLlmBadge(saved);
     llmModal.hidden = true;
-    showToast(tr("LLM settings saved.", "LLM 설정을 저장했습니다."));
+    showToast(tr("AI engine saved.", "AI 엔진 설정을 저장했습니다."));
   } catch (err) {
     showToast(err.message);
   }
@@ -564,25 +584,16 @@ const elUpdOutput = document.getElementById("updateCheckOutput");
 function populateGitHubLinks(info) {
   if (!info?.github_links) return;
   const g = info.github_links;
-  elVersionPill.textContent = `v${info.app_version}`;
+  document.getElementById("versionLabel").textContent = `v${info.app_version}`;
   document.getElementById("lnkGhBug").href = g.new_bug_url;
-  document.getElementById("lnkGhFeature").href = g.new_feature_url;
-  document.getElementById("lnkGhDiscuss").href = g.discussions_url;
-  document.getElementById("lnkGhReleases").href = g.releases_url;
 
-  document.getElementById("updateRuntimeBar").innerHTML = html`
-    <span class="tag-pill">Version: v${info.app_version}</span>
-    <span class="tag-pill">OS: ${info.os} (${info.arch})</span>
-    <span class="tag-pill">Python ${info.python_version}</span>
-    <span class="tag-pill">Platforms: Win · macOS · Linux · Android</span>
-  `;
-
-  document.getElementById("updateCommunityLinks").innerHTML = html`
-    <a class="btn btn-secondary btn-sm" href="${g.new_bug_url}" target="_blank" rel="noopener">Report Bug (Issue)</a>
-    <a class="btn btn-secondary btn-sm" href="${g.new_feature_url}" target="_blank" rel="noopener">Feature Request</a>
-    <a class="btn btn-secondary btn-sm" href="${g.discussions_url}" target="_blank" rel="noopener">GitHub Discussions</a>
-    <a class="btn btn-secondary btn-sm" href="${g.releases_url}" target="_blank" rel="noopener">All Releases</a>
-  `;
+  document.getElementById("updateRuntimeBar").textContent = `v${info.app_version} · ${info.os} (${info.arch})`;
+  document.getElementById("updateCommunityLinks").innerHTML = html`${[
+    [g.releases_url, tr("Installers", "설치 파일")],
+    [g.new_bug_url, tr("Report a problem", "문제 알리기")],
+    [g.new_feature_url, tr("Suggest a feature", "기능 제안")],
+    [g.discussions_url, tr("Ask a question", "질문하기")],
+  ].map(([url, text]) => html`<a class="btn btn-secondary btn-sm" href="${url}" target="_blank" rel="noopener">${text}</a>`)}`;
 
   // `code` and **bold** only; the text itself goes through the escaping template
   const fmtMd = (txt) =>
@@ -618,13 +629,9 @@ async function openUpdateModal() {
   updateModal.hidden = false;
 }
 
-elVersionPill.addEventListener("click", openUpdateModal);
-document.getElementById("lnkCheckUpdate").addEventListener("click", (e) => {
-  e.preventDefault();
-  openUpdateModal();
-});
-document.getElementById("btnBannerOpenUpdate").addEventListener("click", openUpdateModal);
-document.getElementById("btnCloseUpdate").addEventListener("click", () => (updateModal.hidden = true));
+for (const id of ["btnOpenUpdate", "btnBannerOpenUpdate"]) {
+  document.getElementById(id).addEventListener("click", () => openUpdateModal().catch((err) => showToast(err.message)));
+}
 
 function readUpdateForm() {
   return {
@@ -648,7 +655,7 @@ document.getElementById("btnSaveUpdateCfg").addEventListener("click", async () =
 
 document.getElementById("btnCheckUpdateNow").addEventListener("click", async () => {
   elUpdOutput.hidden = false;
-  elUpdOutput.textContent = "Checking GitHub Releases...";
+  elUpdOutput.textContent = tr("Checking…", "확인 중…");
   try {
     const res = await api.checkUpdates(readUpdateForm());
     const assetsHtml = res.assets.length
@@ -658,7 +665,7 @@ document.getElementById("btnCheckUpdateNow").addEventListener("click", async () 
       : "";
     elUpdOutput.innerHTML = html`
       <div><strong style="color:${res.update_available ? "var(--accent-blue)" : res.status === "up_to_date" ? "var(--ok-green)" : "var(--warn-amber)"}">${res.message}</strong></div>
-      <div style="font-size:11.5px;color:var(--ink-muted);margin-top:3px">Checked: ${res.checked_at} · <a href="${res.release_url}" target="_blank" rel="noopener">Open Releases Page</a></div>
+      <div style="font-size:11.5px;color:var(--ink-muted);margin-top:3px">${res.checked_at} · <a href="${res.release_url}" target="_blank" rel="noopener">${tr("Open the release page", "배포 페이지 열기")}</a></div>
       ${assetsHtml}
     `;
   } catch (err) {
@@ -666,47 +673,39 @@ document.getElementById("btnCheckUpdateNow").addEventListener("click", async () 
   }
 });
 
-// --- New Manufacturer Organization Modal ---
+// --- New organization ---
 
-const tenantModal = document.getElementById("tenantModal");
-document.getElementById("btnNewTenant").addEventListener("click", () => {
-  tenantModal.hidden = false;
-  document.getElementById("tntName").focus();
-});
-document.getElementById("btnCloseTenant").addEventListener("click", () => (tenantModal.hidden = true));
-document.getElementById("btnCancelTenant").addEventListener("click", () => (tenantModal.hidden = true));
-document.getElementById("btnSaveTenant").addEventListener("click", async () => {
-  const name = document.getElementById("tntName").value.trim();
-  if (!name) {
-    showToast("Please enter a manufacturer / organization name.");
-    return;
-  }
-  const slug = name.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() || "ORG";
-  let created;
-  try {
-    created = await api.createTenant({
-    id: `TENANT-${slug}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36).toUpperCase()}`,
-    name,
-    industry: document.getElementById("tntIndustry").value.trim() || "Industrial Automation",
-    titleblock_company: name.toUpperCase(),
-    default_standard: document.getElementById("tntStandard").value,
-    default_vendor: document.getElementById("tntVendor").value,
-    default_plc: document.getElementById("tntPlc").value,
-    });
-  } catch (err) {
-    showToast(err.message);
-    return;
-  }
-  tenantModal.hidden = true;
-  document.getElementById("tntName").value = "";
+document.getElementById("btnNewTenant").addEventListener("click", async () => {
+  const created = await askForm({
+    title: tr("Add an organization", "조직 추가"),
+    message: tr("Each organization has its own projects, parts and users. It cannot see the data of others.", "조직마다 프로젝트·부품·사용자가 따로 있고, 다른 조직의 자료는 볼 수 없습니다."),
+    fields: [
+      { name: "name", label: tr("Company name", "회사 이름"), required: true, hint: tr("Printed in the title block of the drawings.", "도면 표제란에 들어갑니다.") },
+      { name: "default_standard", label: tr("Usual standard", "주로 쓰는 규격"), options: STANDARDS },
+      { name: "default_vendor", label: tr("Usual parts maker", "주로 쓰는 전장품 제조사"), options: VENDORS },
+      { name: "default_plc", label: tr("Usual PLC", "주로 쓰는 PLC"), options: PLCS },
+    ],
+    submitLabel: tr("Add", "추가"),
+    onSubmit: (v) => {
+      const name = v.name.trim();
+      const slug = name.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() || "ORG";
+      return api.createTenant({
+        ...v,
+        id: `TENANT-${slug}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36).toUpperCase()}`,
+        name,
+        industry: "Industrial Automation",
+        titleblock_company: name.toUpperCase(),
+      });
+    },
+  });
+  if (!created) return;
   await refreshTenantList(created.id);
-  showToast(`Created organization workspace: ${created.name}`);
+  showToast(tr(`Added: ${created.name}`, `조직을 추가했습니다: ${created.name}`));
 });
 
-// --- SaaS Authentication & RBAC Modal ---
+// --- Account and users ---
 
 const authModal = document.getElementById("authModal");
-const elAuthBadge = document.getElementById("authBadgeLabel");
 const elAuthStatus = document.getElementById("authStatusBox");
 const elAuthRegExtra = document.getElementById("authRegisterExtra");
 const btnToggleReg = document.getElementById("btnToggleReg");
@@ -720,12 +719,10 @@ async function refreshAuthStatus() {
   state.me = me.authenticated ? me.user : null;
   if (!state.me) setAuthToken("");
   const user = state.me;
-  elAuthBadge.textContent = user ? `${user.full_name} (${user.role})` : tr("Local mode", "로컬 모드");
+  updateAccountLabel();
   btnLogout.hidden = !user;
   document.getElementById("btnChangePassword").hidden = !user;
   document.getElementById("authLocalOnly").hidden = me.auth_required;
-  btnToggleReg.hidden = me.auth_required;
-  btnAuthSubmit.hidden = me.auth_required;
   // Only the platform administrator (or the local user) can change these; the server enforces it as well
   document.getElementById("btnNewTenant").hidden = !me.platform_admin;
   document.getElementById("btnSaveLlm").disabled = !me.platform_admin;
@@ -733,14 +730,9 @@ async function refreshAuthStatus() {
   document.getElementById("btnSaveUpdateCfg").disabled = !me.platform_admin;
   elAuthStatus.innerHTML = user
     ? html`
-        <div><strong>${tr("Signed in:", "로그인:")}</strong> ${user.full_name} (<span class="mono">${user.email}</span>) · <span class="tag-pill">${user.role.toUpperCase()}</span></div>
-        <div style="margin-top:4px;font-size:11.5px;color:var(--ink-muted)">DB: ${me.db?.backend || "-"}</div>`
-    : html`
-        <div><strong>${tr("Local mode without sign-in", "로그인 없는 로컬 모드")}</strong> — ${tr(
-          "only this computer can connect, with full permissions. For a team, run the server with PANELCRAFT_AUTH_REQUIRED=true.",
-          "이 컴퓨터에서만 접속할 수 있고 모든 권한이 있습니다. 여러 사람이 쓰려면 PANELCRAFT_AUTH_REQUIRED=true 로 서버를 실행하세요."
-        )}</div>
-        <div style="margin-top:4px;font-size:11.5px;color:var(--ink-muted)">DB: ${me.db?.backend || "-"}</div>`;
+        <strong>${user.full_name}</strong> · ${user.email} · ${t(`role${user.role[0].toUpperCase()}${user.role.slice(1)}`)}`
+    : html`<strong>${tr("Used on this computer without signing in.", "이 컴퓨터에서 로그인 없이 사용 중입니다.")}</strong>
+        ${tr("Others cannot connect. To work as a team, set up the shared server described in the README (1-B).", "다른 사람은 접속할 수 없습니다. 여러 명이 쓰려면 README의 1-B 공용 서버를 설치하세요.")}`;
 }
 
 async function refreshUserAdmin() {
@@ -752,11 +744,15 @@ async function refreshUserAdmin() {
   await renderUserAdmin(box, { tenants: state.tenants, tenantId: state.activeTenantId, me: state.me, showToast });
 }
 
+function setRegisterMode(on) {
+  isRegisterMode = on;
+  elAuthRegExtra.hidden = !on;
+  btnAuthSubmit.textContent = t(on ? "btnRegister" : "btnSignIn");
+  btnToggleReg.textContent = t(on ? "btnHaveAccount" : "btnRegister");
+}
+
 document.getElementById("btnOpenAuth").addEventListener("click", async () => {
-  isRegisterMode = false;
-  elAuthRegExtra.hidden = true;
-  btnAuthSubmit.textContent = "Sign In";
-  btnToggleReg.textContent = "Register New Account";
+  setRegisterMode(false);
   try {
     await refreshAuthStatus();
     authModal.hidden = false;
@@ -765,27 +761,24 @@ document.getElementById("btnOpenAuth").addEventListener("click", async () => {
     showToast(err.message);
   }
 });
-document.getElementById("btnCloseAuth").addEventListener("click", () => (authModal.hidden = true));
 document.getElementById("btnChangePassword").addEventListener("click", async () => {
   if (await changePassword()) showToast(tr("Password changed.", "비밀번호를 변경했습니다."));
 });
 
-btnToggleReg.addEventListener("click", () => {
-  isRegisterMode = !isRegisterMode;
-  elAuthRegExtra.hidden = !isRegisterMode;
-  btnAuthSubmit.textContent = isRegisterMode ? "Create Account & Sign In" : "Sign In";
-  btnToggleReg.textContent = isRegisterMode ? "Back to Sign In" : "Register New Account";
-});
+btnToggleReg.addEventListener("click", () => setRegisterMode(!isRegisterMode));
+
+function afterSignIn({ access_token: token, user }) {
+  setAuthToken(token);
+  closeModal(authModal);
+  showToast(tr(`Signed in as ${user.full_name}`, `${user.full_name} 계정으로 로그인했습니다.`));
+  return refreshAuthStatus();
+}
 
 document.querySelectorAll("[data-demo-login]").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const [email, password] = btn.dataset.demoLogin.split("|");
     try {
-      const res = await api.login(email, password);
-      setAuthToken(res.access_token);
-      await refreshAuthStatus();
-      authModal.hidden = true;
-      showToast(`Signed in as ${res.user.full_name} (${res.user.role})`);
+      await afterSignIn(await api.login(email, password));
     } catch (err) {
       showToast(err.message);
     }
@@ -796,7 +789,7 @@ btnAuthSubmit.addEventListener("click", async () => {
   const email = document.getElementById("authEmail").value.trim();
   const password = document.getElementById("authPassword").value;
   if (!email || !password) {
-    showToast("Please enter email and password.");
+    showToast(tr("Enter email and password.", "이메일과 비밀번호를 입력하세요."));
     return;
   }
   try {
@@ -809,10 +802,7 @@ btnAuthSubmit.addEventListener("click", async () => {
           tenant_id: state.activeTenantId,
         })
       : await api.login(email, password);
-    setAuthToken(res.access_token);
-    await refreshAuthStatus();
-    authModal.hidden = true;
-    showToast(`Welcome, ${res.user.full_name} (${res.user.role})!`);
+    await afterSignIn(res);
   } catch (err) {
     showToast(err.message);
   }
@@ -825,7 +815,7 @@ btnLogout.addEventListener("click", async () => {
   else await refreshAuthStatus();
 });
 
-// --- Model Context Protocol (MCP) Server & Live Tool Playground ---
+// --- MCP connection ---
 
 const mcpModal = document.getElementById("mcpModal");
 const elMcpMeta = document.getElementById("mcpMetaBox");
@@ -880,28 +870,18 @@ function updateMcpToolSelection() {
 document.getElementById("btnOpenMcp").addEventListener("click", async () => {
   try {
     mcpInfoCache = await api.getMcpInfo();
-    elMcpMeta.innerHTML = html`
-      <div><strong>Server:</strong> <span class="mono">${mcpInfoCache.name}</span> v${mcpInfoCache.version} · Protocol <span class="tag-pill">${mcpInfoCache.protocol_version}</span></div>
-      <div style="margin-top:4px;font-size:12px;color:var(--ink-secondary)">
-        <strong>Streamable HTTP:</strong> <span class="mono">${mcpInfoCache.transports.streamable_http}</span> &nbsp;|&nbsp;
-        <strong>Stdio:</strong> <span class="mono">${mcpInfoCache.transports.stdio_command.join(" ")}</span>
-      </div>
-      <div style="margin-top:4px;font-size:12px;color:var(--ok-green)">
-        <strong>Registered:</strong> ${mcpInfoCache.tools_count} Engineering Tools · ${mcpInfoCache.resources_count} Resources · ${mcpInfoCache.prompts_count} Prompts
-      </div>
-    `;
+    elMcpMeta.textContent = `${mcpInfoCache.name} v${mcpInfoCache.version} · MCP ${mcpInfoCache.protocol_version} · ${mcpInfoCache.tools_count} tools`;
     elMcpConfigCode.textContent = JSON.stringify(mcpInfoCache.client_configs.claude_desktop_stdio, null, 2);
     elMcpToolSelect.innerHTML = html`${mcpInfoCache.tools.map((tool) => html`<option value="${tool.name}">${tool.name}</option>`)}`;
     elMcpToolSelect.value = "get_panel_design_summary";
     updateMcpToolSelection();
-    elMcpOutput.textContent = "// Click 'Execute tools/call' to send a live JSON-RPC 2.0 request to POST /mcp";
+    elMcpOutput.textContent = "";
     mcpModal.hidden = false;
   } catch (err) {
     showToast(err.message);
   }
 });
 
-document.getElementById("btnCloseMcp").addEventListener("click", () => (mcpModal.hidden = true));
 elMcpToolSelect.addEventListener("change", updateMcpToolSelection);
 
 document.getElementById("btnMcpCfgStdio").addEventListener("click", () => {
@@ -915,9 +895,9 @@ document.getElementById("btnMcpCfgHttp").addEventListener("click", () => {
 document.getElementById("btnCopyMcpCfg").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(elMcpConfigCode.textContent);
-    showToast("Copied MCP client configuration JSON.");
+    showToast(tr("Copied.", "복사했습니다."));
   } catch {
-    showToast("Select and copy the MCP JSON block.");
+    showToast(tr("Select the text and copy it.", "글을 선택해 복사하세요."));
   }
 });
 
@@ -927,10 +907,10 @@ document.getElementById("btnRunMcpTool").addEventListener("click", async () => {
   try {
     parsedArgs = JSON.parse(elMcpArgsInput.value || "{}");
   } catch (e) {
-    showToast(`Invalid JSON arguments: ${e.message}`);
+    showToast(tr(`Invalid JSON: ${e.message}`, `JSON 형식이 잘못되었습니다: ${e.message}`));
     return;
   }
-  elMcpOutput.textContent = "Executing MCP JSON-RPC 2.0 tools/call ...";
+  elMcpOutput.textContent = "…";
   try {
     const rpcRes = await api.callMcpRpc({
       jsonrpc: "2.0",
@@ -948,7 +928,6 @@ document.getElementById("btnRunMcpTool").addEventListener("click", async () => {
     ];
     if (mutating.includes(toolName) && !rpcRes?.result?.isError) {
       await refreshProjectList(state.activeProjectId);
-      showToast(`MCP tool '${toolName}' applied to workspace.`);
     }
   } catch (err) {
     elMcpOutput.textContent = `ERROR: ${err.message}`;
@@ -1004,7 +983,7 @@ async function startWorkspace() {
         .checkUpdates()
         .then((u) => {
           if (!u.update_available) return;
-          document.getElementById("updateBannerText").textContent = `Update available: PanelCraft AI v${u.latest_version} (current v${u.current_version})`;
+          document.getElementById("updateBannerText").textContent = tr(`Version ${u.latest_version} is available (now ${u.current_version}).`, `새 버전 ${u.latest_version}이 나왔습니다 (현재 ${u.current_version}).`);
           document.getElementById("updateBanner").hidden = false;
         })
         .catch(() => {});
@@ -1015,5 +994,5 @@ async function startWorkspace() {
   }
 }
 
-syncLangButtons();
+syncLanguage();
 startWorkspace();

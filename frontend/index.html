@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PanelCraft AI — Control Panel Design Automation</title>
-  <meta name="description" content="Industrial electrical & control panel SSOT engineering platform: electrical sizing, BOM, PLC I/O & ST interlocks, IEC 61082 schematics, 2D layout, EPLAN AML, auto-updates, and cross-platform distribution." />
+  <title>PanelCraft AI — Control Panel Design</title>
+  <meta name="description" content="Control panel design: electrical sizing, parts list, PLC I/O and code, schematics and panel layout from one load list." />
   <meta name="theme-color" content="#0f172a" />
   <link rel="icon" href="/icons/favicon.ico" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
@@ -13,169 +13,87 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Workspace Header -->
-    <header class="topbar" role="banner">
-      <div class="topbar-left">
-        <div class="brand">
-          <img class="brand-icon" src="/icons/icon-64.png" alt="PanelCraft AI Logo" width="36" height="36" />
-          <div class="brand-text">
-            <div style="display:flex;align-items:center;gap:6px">
-              <h1 class="brand-title">PanelCraft AI</h1>
-              <button id="btnOpenUpdate" class="version-pill mono" type="button" title="Version & Auto-Update">v0.3.0</button>
-            </div>
-            <span class="brand-sub" data-i18n="brandSub">SSOT Control Panel Engineering</span>
-          </div>
+    <header class="topbar">
+      <img class="brand-icon" src="/icons/icon-64.png" alt="PanelCraft AI" width="32" height="32" />
+      <select id="projectSelect" class="project-select" aria-label="Project"></select>
+      <div class="menu-wrap">
+        <button class="btn btn-secondary" type="button" data-menu="newMenu" id="btnNewMenu" aria-expanded="false" data-i18n="btnNew">+ New project</button>
+        <div id="newMenu" class="dropdown-menu align-left" hidden>
+          <button id="btnOpenCopilot" type="button"><strong data-i18n="newFromSpec"></strong><small data-i18n="newFromSpecSub"></small></button>
+          <button id="btnNewProject" type="button"><strong data-i18n="newEmpty"></strong><small data-i18n="newEmptySub"></small></button>
         </div>
-        <div class="divider-v"></div>
-        <label class="selector-group" for="tenantSelect">
-          <span class="selector-label" data-i18n="org">Org</span>
-          <select id="tenantSelect" class="select-compact" style="max-width:175px"></select>
-        </label>
-        <button id="btnNewTenant" class="btn btn-secondary btn-sm" type="button" title="Add Manufacturer Organization">+ Org</button>
-        <label class="selector-group" for="projectSelect">
-          <span class="selector-label" data-i18n="project">Project</span>
-          <select id="projectSelect" class="select-compact"></select>
-        </label>
-        <button id="btnNewProject" class="btn btn-secondary btn-sm" type="button" data-i18n="btnNewProject">+ Project</button>
-        <button id="btnDeleteProject" class="btn btn-danger-ghost" type="button" data-i18n="btnDelete">Delete</button>
       </div>
+      <span class="save-state" role="status"><span class="status-dot" id="syncDot"></span><span id="syncText"></span></span>
 
       <div class="topbar-right">
-        <label class="selector-group" for="quickVendorSelect">
-          <span class="selector-label" data-i18n="vendor">Vendor</span>
-          <select id="quickVendorSelect" class="select-compact">
-            <option value="LS Electric">LS Electric</option>
-            <option value="Schneider Electric">Schneider Electric</option>
-            <option value="Siemens">Siemens</option>
-            <option value="Mitsubishi Electric">Mitsubishi Electric</option>
-            <option value="ABB">ABB</option>
-            <option value="Fuji Electric">Fuji Electric</option>
-            <option value="Omron">Omron</option>
-          </select>
-        </label>
-
-        <label class="selector-group" for="quickPlcSelect">
-          <span class="selector-label" data-i18n="plc">PLC</span>
-          <select id="quickPlcSelect" class="select-compact">
-            <option value="Mitsubishi Electric">Mitsubishi iQ-R</option>
-            <option value="LS Electric">LS XGT (XGI)</option>
-            <option value="Siemens">Siemens S7-1500</option>
-            <option value="Rockwell Automation">Rockwell ControlLogix</option>
-            <option value="Omron">Omron Sysmac NX</option>
-            <option value="Beckhoff">Beckhoff TwinCAT</option>
-          </select>
-        </label>
-
-        <!-- EN / KO Language Switcher (Default: EN) -->
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button id="btnLangEn" class="lang-btn active" type="button">EN</button>
-          <button id="btnLangKo" class="lang-btn" type="button">KO</button>
-        </div>
-
-        <button id="btnOpenLlmConfig" class="btn btn-secondary btn-sm" type="button" title="Cloud / Local LLM Gateway">
-          <span data-i18n="llmBtnPrefix">LLM</span>: <span id="llmStatusLabel" class="mono">Built-in</span>
-        </button>
-
-        <button id="btnOpenMcp" class="btn btn-secondary btn-sm" type="button" title="Model Context Protocol (MCP) Server & Tool Playground">
-          <span class="mono" style="font-weight:700;color:var(--accent-blue)">MCP</span>
-        </button>
-
-        <button id="btnOpenCopilot" class="btn btn-primary btn-sm" type="button" data-i18n="aiDraftBtn">
-          AI Spec · RFP Draft
-        </button>
-
-        <div class="export-dropdown">
-          <button id="btnExportMenu" class="btn btn-secondary btn-sm" type="button" aria-expanded="false" data-i18n="exportBtn">
-            Export ▾
-          </button>
+        <div class="menu-wrap">
+          <button class="btn btn-secondary" type="button" data-menu="exportMenuList" id="btnExportMenu" aria-expanded="false" data-i18n="exportBtn">Download ▾</button>
           <div id="exportMenuList" class="dropdown-menu" hidden>
-            <a data-export="package_zip" href="#" style="font-weight:700;color:var(--accent-blue)">Full Engineering Package (.zip)</a>
-            <a data-export="dossier_html" href="#">Printable Engineering Report (.html)</a>
-            <hr style="border:none;border-top:1px solid var(--border-subtle);margin:4px 0" />
-            <a data-export="eplan_aml" href="#" data-i18n="expEplan">EPLAN AML / XML (.aml)</a>
-            <a data-export="eplan_ema" href="#">EPLAN Window Macro (.ema)</a>
-            <a data-export="eplan_parts_csv" href="#">EPLAN Parts List (.csv)</a>
-            <a data-export="plcopen_xml" href="#">PLCopen TC6 XML (.xml)</a>
-            <a data-export="dxf" href="#" data-i18n="expDxf">Schematic AutoCAD (.dxf)</a>
-            <a data-export="layout_dxf" href="#" data-i18n="expLayoutDxf">2D Mounting Plate (.dxf)</a>
-            <a data-export="bom_csv" href="#" data-i18n="expBomCsv">Unified BOM (.csv)</a>
-            <a data-export="io_csv" href="#" data-i18n="expIoCsv">PLC I/O Schedule (.csv)</a>
-            <a data-export="terminals_csv" href="#" data-i18n="expTermCsv">Terminals &amp; Wire List (.csv)</a>
-            <a data-export="wire_labels_csv" href="#">Wire Markers &amp; Labels (.csv)</a>
-            <a data-export="plc_st" href="#" data-i18n="expPlcSt">PLC IEC 61131-3 ST (.st)</a>
-            <a data-export="fat_md" href="#" data-i18n="expFatMd">FAT / SAT Checklist (.md)</a>
+            <a data-export="package_zip" href="#"><strong data-i18n="expAll"></strong></a>
+            <a data-export="dossier_html" href="#" data-i18n="expReport"></a>
+            <a data-export="bom_csv" href="#" data-i18n="expBom"></a>
+            <a data-export="dxf" href="#" data-i18n="expDxf"></a>
+            <a data-export="layout_dxf" href="#" data-i18n="expLayoutDxf"></a>
+            <a data-export="plc_st" href="#" data-i18n="expPlcSt"></a>
+            <details>
+              <summary data-i18n="expMore"></summary>
+              <a data-export="io_csv" href="#" data-i18n="expIo"></a>
+              <a data-export="terminals_csv" href="#" data-i18n="expTerm"></a>
+              <a data-export="wire_labels_csv" href="#" data-i18n="expLabels"></a>
+              <a data-export="fat_md" href="#" data-i18n="expFat"></a>
+              <a data-export="plcopen_xml" href="#" data-i18n="expPlcopen"></a>
+              <a data-export="eplan_aml" href="#" data-i18n="expAml"></a>
+              <a data-export="eplan_ema" href="#" data-i18n="expEma"></a>
+              <a data-export="eplan_parts_csv" href="#" data-i18n="expEplanParts"></a>
+            </details>
           </div>
         </div>
 
-        <div class="export-dropdown">
-          <button id="btnCommunityMenu" class="btn btn-secondary btn-sm" type="button" aria-expanded="false" data-i18n="communityBtn">
-            Community ▾
-          </button>
-          <div id="communityMenuList" class="dropdown-menu" hidden>
-            <a id="lnkGhBug" href="#" target="_blank" rel="noopener" data-i18n="ghReportBug">Report Bug (GitHub Issues)</a>
-            <a id="lnkGhFeature" href="#" target="_blank" rel="noopener" data-i18n="ghFeatureReq">Request Feature (GitHub Issues)</a>
-            <a id="lnkGhDiscuss" href="#" target="_blank" rel="noopener" data-i18n="ghDiscussions">Community Q&amp;A (GitHub Discussions)</a>
-            <a id="lnkGhReleases" href="#" target="_blank" rel="noopener" data-i18n="ghReleases">Releases &amp; Installers</a>
-            <hr style="border:none;border-top:1px solid var(--border-subtle);margin:4px 0" />
-            <a id="lnkCheckUpdate" href="#" data-i18n="checkUpdates">Version &amp; Auto-Update...</a>
+        <div class="menu-wrap">
+          <button class="btn btn-secondary" type="button" data-menu="mainMenu" id="btnMainMenu" aria-expanded="false">☰ <span id="authBadgeLabel"></span></button>
+          <div id="mainMenu" class="dropdown-menu" hidden>
+            <button id="btnOpenAuth" type="button" data-i18n="mnAccount"></button>
+            <div class="menu-row" id="orgRow">
+              <label for="tenantSelect" data-i18n="org"></label>
+              <select id="tenantSelect" class="input"></select>
+            </div>
+            <button id="btnNewTenant" type="button" data-i18n="mnNewOrg"></button>
+            <div class="menu-row">
+              <span data-i18n="language"></span>
+              <div class="lang-switch" role="group" aria-label="Language">
+                <button id="btnLangKo" class="lang-btn" type="button">한국어</button>
+                <button id="btnLangEn" class="lang-btn" type="button">English</button>
+              </div>
+            </div>
+            <hr />
+            <button id="btnOpenLlmConfig" type="button"><span data-i18n="mnLlm"></span><small id="llmStatusLabel"></small></button>
+            <button id="btnOpenMcp" type="button" data-i18n="mnMcp"></button>
+            <button id="btnOpenUpdate" type="button"><span data-i18n="mnUpdate"></span><small id="versionLabel"></small></button>
+            <a id="lnkGhBug" href="#" target="_blank" rel="noopener" data-i18n="mnHelp"></a>
+            <hr />
+            <button id="btnDeleteProject" class="danger" type="button" data-i18n="mnDelete"></button>
           </div>
         </div>
-
-        <button id="btnOpenAuth" class="btn btn-secondary btn-sm" type="button" title="SaaS Authentication & RBAC Role">
-          <span id="authBadgeLabel">Account (Demo)</span>
-        </button>
       </div>
     </header>
 
-    <!-- Main Body: Left Rail + Content Canvas -->
     <div class="workspace-body">
-      <nav class="sidebar" aria-label="Engineering Workflow">
-        <div class="nav-section-title" data-i18n="navSection">Engineering Workflow</div>
-        <button class="nav-item active" data-tab="loads" id="nav-loads" type="button">
-          <span class="nav-step">01</span>
-          <span class="nav-label" data-i18n="navLoads">Specs · Excel Import</span>
-        </button>
-        <button class="nav-item" data-tab="bom" id="nav-bom" type="button">
-          <span class="nav-step">02</span>
-          <span class="nav-label" data-i18n="navBom">Sizing · BOM</span>
-        </button>
-        <button class="nav-item" data-tab="io" id="nav-io" type="button">
-          <span class="nav-step">03</span>
-          <span class="nav-label" data-i18n="navIo">PLC · I/O · Interlock</span>
-          <span class="nav-badge" id="badgeIoCount">0</span>
-        </button>
-        <button class="nav-item" data-tab="schematic" id="nav-schematic" type="button">
-          <span class="nav-step">04</span>
-          <span class="nav-label" data-i18n="navSchematic">Schematics · Terminals</span>
-        </button>
-        <button class="nav-item" data-tab="layout" id="nav-layout" type="button">
-          <span class="nav-step">05</span>
-          <span class="nav-label" data-i18n="navLayout">2D Panel Layout</span>
-        </button>
-        <button class="nav-item" data-tab="verify" id="nav-verify" type="button">
-          <span class="nav-step">06</span>
-          <span class="nav-label" data-i18n="navVerify">Verify · AI Review</span>
-          <span class="nav-badge" id="badgeRuleStatus">OK</span>
-        </button>
-        <button class="nav-item" data-tab="revisions" id="nav-revisions" type="button">
-          <span class="nav-step">07</span>
-          <span class="nav-label" data-i18n="navRevisions">Versions · ECN</span>
-        </button>
-
-        <div class="sidebar-footer">
-          <div class="ssot-status">
-            <span class="status-dot" id="syncDot"></span>
-            <span id="syncText" data-i18n="syncDone">SSOT Model Synchronized</span>
-          </div>
-          <p class="sidebar-hint" data-i18n="sidebarHint">Any change to specs or catalog updates sizing, BOM, I/O, schematics, and 2D layout immediately.</p>
-        </div>
+      <nav class="sidebar">
+        <button class="nav-item" data-tab="loads" type="button"><span class="nav-step">1</span><span class="nav-label" data-i18n="navLoads"></span></button>
+        <button class="nav-item" data-tab="bom" type="button"><span class="nav-step">2</span><span class="nav-label" data-i18n="navBom"></span></button>
+        <button class="nav-item" data-tab="io" type="button"><span class="nav-step">3</span><span class="nav-label" data-i18n="navIo"></span></button>
+        <button class="nav-item" data-tab="schematic" type="button"><span class="nav-step">4</span><span class="nav-label" data-i18n="navSchematic"></span></button>
+        <button class="nav-item" data-tab="layout" type="button"><span class="nav-step">5</span><span class="nav-label" data-i18n="navLayout"></span></button>
+        <button class="nav-item" data-tab="verify" type="button"><span class="nav-step">6</span><span class="nav-label" data-i18n="navVerify"></span><span class="nav-badge" id="badgeRuleStatus" hidden></span></button>
+        <button class="nav-item" data-tab="revisions" type="button"><span class="nav-step">7</span><span class="nav-label" data-i18n="navRevisions"></span></button>
+        <hr />
+        <button class="nav-item" data-tab="library" type="button"><span class="nav-step">DB</span><span class="nav-label" data-i18n="navLibrary"></span></button>
       </nav>
 
-      <main class="main-canvas" id="mainCanvas" role="main">
-        <!-- Auto-Update Available Banner (shown dynamically when newer release exists) -->
+      <main class="main-canvas" id="mainCanvas">
         <div id="updateBanner" class="inspector-bar" hidden>
           <span id="updateBannerText"></span>
-          <button id="btnBannerOpenUpdate" class="btn btn-primary btn-sm" type="button">View Release</button>
+          <button id="btnBannerOpenUpdate" class="btn btn-secondary btn-sm" type="button" data-i18n="btnViewUpdate"></button>
         </div>
 
         <!-- Findings to read: import warnings and AI draft notes -->
@@ -187,318 +105,179 @@
           <ul id="noticeList"></ul>
         </section>
 
-        <!-- Compact Live Telemetry Strip -->
-        <section class="summary-strip" id="summaryStrip" aria-label="Key Engineering Telemetry"></section>
-
-        <!-- Dynamic Active Tab View -->
-        <section class="view-container" id="viewContainer"></section>
+        <section class="summary-line" id="summaryStrip" hidden></section>
+        <section id="viewContainer"></section>
+        <footer class="step-nav" id="stepNav" hidden></footer>
       </main>
     </div>
   </div>
 
-  <!-- AI Copilot Spec & RFP PDF Upload Modal -->
+  <!-- Draft from a specification -->
   <div class="modal-backdrop" id="copilotModal" hidden role="dialog" aria-modal="true" aria-labelledby="copilotModalTitle">
     <div class="modal-panel">
       <div class="modal-header">
-        <div>
-          <h2 id="copilotModalTitle" data-i18n="copilotTitle">AI Spec &amp; RFP PDF → Control Panel Draft Generator</h2>
-          <p class="modal-sub" data-i18n="copilotSub">Upload a customer RFP (PDF/TXT) or describe requirements to generate loads, safety PL, I/O, schematics, and 2D layout.</p>
-        </div>
-        <button id="btnCloseCopilot" class="btn-icon" type="button" aria-label="Close">✕</button>
+        <h2 id="copilotModalTitle" data-i18n="specTitle"></h2>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="upload-box">
-          <div>
-            <strong style="font-size:13px" data-i18n="copilotUploadTitle">Upload RFP Document (PDF / TXT / MD)</strong>
-            <p style="margin:2px 0 0;font-size:12px;color:var(--ink-muted)" data-i18n="copilotUploadSub">Extracts text automatically and parses via your configured External/Local LLM or Built-in engine.</p>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input id="copilotPdfFile" type="file" accept=".pdf,.txt,.md" style="max-width:210px;font-size:12px" />
-            <button id="btnParsePdf" class="btn btn-secondary btn-sm" type="button" data-i18n="btnParsePdf">Analyze PDF</button>
-          </div>
-        </div>
-
+        <label class="field-group"><span class="field-label" data-i18n="specFile"></span>
+          <input id="copilotPdfFile" class="input" type="file" accept=".pdf,.txt,.md" /></label>
+        <label class="field-group"><span class="field-label" data-i18n="specText"></span>
+          <textarea id="copilotPrompt" class="input" rows="5" data-i18n-ph="specTextPh"></textarea></label>
         <div class="preset-chips">
-          <span class="chip-label">Presets:</span>
-          <button type="button" class="chip-btn" data-preset="3P 380V 60Hz, Inverter Conveyor 1.5kW 4 units, Lift Servo 750W 2 axes, Preheat Heater 3kW 1 unit, Solenoid Valve 12 ea, Proximity Sensor 16 ea, E-Stop 2 units PLd">Conveyor Line</button>
-          <button type="button" class="chip-btn" data-preset="3P 440V, Schneider, Siemens PLC, Circulation Pump Inverter 3.7kW 2 units, Blower Motor 5.5kW 1 unit, Drying Heater 6kW 2 units, Valves 16 ea, Sensors 24 ea, E-Stop 3 units PLe">Chemical Process</button>
-          <button type="button" class="chip-btn" data-preset="3상 380V, LS 산전, 갠트리 서보 1.5kW 3축, 컨베이어 인버터 0.75kW 2대, 솔레노이드 8개, 센서 14개, 비상정지 2개소 PLd">Gantry Cell (KR)</button>
+          <span class="chip-label" data-i18n="specExamples"></span>
+          <button type="button" class="chip-btn" data-i18n="specEx1" data-preset="3P 380V 60Hz, Inverter Conveyor 1.5kW 4 units, Lift Servo 750W 2 axes, Preheat Heater 3kW 1 unit, Solenoid Valve 12 ea, Proximity Sensor 16 ea, E-Stop 2 units PLd"></button>
+          <button type="button" class="chip-btn" data-i18n="specEx2" data-preset="3P 440V, Schneider, Siemens PLC, Circulation Pump Inverter 3.7kW 2 units, Blower Motor 5.5kW 1 unit, Drying Heater 6kW 2 units, Valves 16 ea, Sensors 24 ea, E-Stop 3 units PLe"></button>
+          <button type="button" class="chip-btn" data-i18n="specEx3" data-preset="3상 380V, LS 산전, 갠트리 서보 1.5kW 3축, 컨베이어 인버터 0.75kW 2대, 솔레노이드 8개, 센서 14개, 비상정지 2개소 PLd"></button>
         </div>
-
-        <label class="field-label" for="copilotProjectName" data-i18n="lblProjectName">Project Name</label>
-        <input id="copilotProjectName" class="input-full" type="text" value="New Automation Control Panel" />
-
-        <label class="field-label" for="copilotPrompt">Specification Prompt (EN / KO)</label>
-        <textarea id="copilotPrompt" class="textarea-full" rows="4" placeholder="e.g., 3P 380V, 1.5kW Inverter Conveyor 4 units, 750W Servo 2 axes, Solenoids 12 ea, Sensors 16 ea, E-Stop 2 units PLd"></textarea>
+        <label class="field-group" id="copilotNameField"><span class="field-label" data-i18n="specName"></span>
+          <input id="copilotProjectName" class="input" type="text" /></label>
+        <p class="ask-hint" id="copilotWhere"></p>
+        <p class="ask-error" id="copilotError" role="alert" hidden></p>
       </div>
       <div class="modal-footer">
-        <button id="btnCancelCopilot" class="btn btn-secondary" type="button" data-i18n="btnCancel">Cancel</button>
-        <button id="btnRunCopilot" class="btn btn-primary" type="button" data-i18n="btnRunCopilot">Generate Project Draft</button>
+        <button class="btn btn-secondary" type="button" data-close-modal data-i18n="btnCancel"></button>
+        <button id="btnRunCopilot" class="btn btn-primary" type="button" data-i18n="btnMakeDraft"></button>
       </div>
     </div>
   </div>
 
-  <!-- External / Local LLM Gateway Configuration Modal -->
+  <!-- AI engine -->
   <div class="modal-backdrop" id="llmModal" hidden role="dialog" aria-modal="true" aria-labelledby="llmModalTitle">
     <div class="modal-panel">
       <div class="modal-header">
-        <div>
-          <h2 id="llmModalTitle" data-i18n="llmTitle">External &amp; On-Premise Local LLM Gateway Settings</h2>
-          <p class="modal-sub" data-i18n="llmSub">Configure AI engine for RFP PDF parsing and natural-language ST interlocks. Electrical calculations remain 100% deterministic.</p>
-        </div>
-        <button id="btnCloseLlm" class="btn-icon" type="button" aria-label="Close">✕</button>
+        <div><h2 id="llmModalTitle" data-i18n="llmTitle"></h2><p class="modal-sub" data-i18n="llmSub"></p></div>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="field-group">
-          <label class="field-label" for="llmProvider">LLM Provider Mode</label>
+        <label class="field-group"><span class="field-label" data-i18n="llmProvider"></span>
           <select id="llmProvider" class="input">
-            <option value="builtin">Offline Built-in Engine (Zero API · 100% Local Deterministic Parser)</option>
-            <option value="ollama">On-Premise Local LLM — Ollama (Air-Gapped Security)</option>
-            <option value="openai_compat">External / Private OpenAI-Compatible API (OpenAI / vLLM / LiteLLM)</option>
-          </select>
-        </div>
-
+            <option value="builtin" data-i18n="llmOptBuiltin"></option>
+            <option value="ollama" data-i18n="llmOptOllama"></option>
+            <option value="openai_compat" data-i18n="llmOptOpenai"></option>
+          </select></label>
         <div class="grid-2" id="llmEndpointFields">
-          <div class="field-group">
-            <label class="field-label" for="llmBaseUrl">Endpoint Base URL</label>
-            <input id="llmBaseUrl" class="input mono" placeholder="http://localhost:11434 or https://api.openai.com/v1" />
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="llmModel">Model Name</label>
-            <input id="llmModel" class="input mono" placeholder="qwen2.5:14b / gpt-4o-mini / llama3.1" />
-          </div>
+          <label class="field-group"><span class="field-label" data-i18n="llmUrl"></span>
+            <input id="llmBaseUrl" class="input mono" placeholder="http://localhost:11434" /></label>
+          <label class="field-group"><span class="field-label" data-i18n="llmModel"></span>
+            <input id="llmModel" class="input mono" placeholder="qwen2.5:14b" /></label>
         </div>
-
-        <div class="field-group" id="llmApiKeyField">
-          <label class="field-label" for="llmApiKey">API Key (Optional for local servers)</label>
-          <input id="llmApiKey" class="input mono" type="password" placeholder="sk-..." />
-        </div>
-
-        <div id="llmTestResult" class="copilot-preview" hidden></div>
+        <label class="field-group" id="llmApiKeyField"><span class="field-label" data-i18n="llmKey"></span>
+          <input id="llmApiKey" class="input mono" type="password" placeholder="sk-..." /></label>
+        <div id="llmTestResult" class="info-box" hidden></div>
       </div>
       <div class="modal-footer">
-        <button id="btnTestLlm" class="btn btn-secondary" type="button" data-i18n="btnTestLlm">Test Connection</button>
-        <button id="btnSaveLlm" class="btn btn-primary" type="button" data-i18n="btnSave">Save Settings</button>
+        <button id="btnTestLlm" class="btn btn-secondary" type="button" data-i18n="btnTestLlm"></button>
+        <button id="btnSaveLlm" class="btn btn-primary" type="button" data-i18n="btnSave"></button>
       </div>
     </div>
   </div>
 
-  <!-- App Version, Auto-Update & GitHub Community Modal -->
+  <!-- Version and updates -->
   <div class="modal-backdrop" id="updateModal" hidden role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
-    <div class="modal-panel" style="max-width:720px">
+    <div class="modal-panel">
       <div class="modal-header">
-        <div>
-          <h2 id="updateModalTitle" data-i18n="updateTitle">Version Management, Auto-Updater &amp; GitHub Community</h2>
-          <p class="modal-sub" data-i18n="updateSub">Check GitHub Releases for new desktop/Android installers, view changelog, or open GitHub Issues &amp; Discussions.</p>
-        </div>
-        <button id="btnCloseUpdate" class="btn-icon" type="button" aria-label="Close">✕</button>
+        <div><h2 id="updateModalTitle" data-i18n="updateTitle"></h2><p class="modal-sub" id="updateRuntimeBar"></p></div>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div id="updateRuntimeBar" style="display:flex;gap:8px;flex-wrap:wrap"></div>
-
+        <div id="updateCheckOutput" class="info-box" hidden></div>
+        <div class="field-group"><span class="field-label" data-i18n="updHistory"></span><div id="changelogBox" class="info-box" style="max-height:240px;overflow-y:auto"></div></div>
+        <div class="field-group"><span class="field-label" data-i18n="updLinks"></span><div id="updateCommunityLinks" class="btn-row"></div></div>
         <div class="grid-2">
-          <div class="field-group">
-            <label class="field-label" for="updGithubRepo">GitHub Repository (owner/repo)</label>
-            <input id="updGithubRepo" class="input mono" placeholder="panelcraft-ai/panelcraft-ai" />
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="updChannel">Release Channel</label>
-            <select id="updChannel" class="input">
-              <option value="stable">Stable (Recommended)</option>
-              <option value="beta">Beta / Pre-release</option>
-            </select>
-          </div>
+          <label class="field-group"><span class="field-label" data-i18n="updRepo"></span>
+            <input id="updGithubRepo" class="input mono" /></label>
+          <label class="field-group"><span class="field-label" data-i18n="updChannel"></span>
+            <select id="updChannel" class="input"><option value="stable" data-i18n="updStable"></option><option value="beta" data-i18n="updBeta"></option></select></label>
         </div>
-
-        <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
-          <input id="updAutoCheck" type="checkbox" checked />
-          Automatically check GitHub Releases on application startup
-        </label>
-
-        <div id="updateCheckOutput" class="copilot-preview" hidden></div>
-
-        <div>
-          <strong style="font-size:13px">GitHub Community &amp; Multi-Platform Releases</strong>
-          <div id="updateCommunityLinks" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"></div>
-        </div>
-
-        <div>
-          <strong style="font-size:13px">Release Changelog (VERSION History)</strong>
-          <div id="changelogBox" class="copilot-preview" style="margin-top:6px;max-height:170px;overflow-y:auto"></div>
-        </div>
+        <label class="check-field"><input id="updAutoCheck" type="checkbox" /><span data-i18n="updAuto"></span></label>
       </div>
       <div class="modal-footer">
-        <button id="btnSaveUpdateCfg" class="btn btn-secondary" type="button" data-i18n="btnSaveUpdateCfg">Save Update Config</button>
-        <button id="btnCheckUpdateNow" class="btn btn-primary" type="button" data-i18n="btnCheckNow">Check for Updates Now</button>
+        <button id="btnSaveUpdateCfg" class="btn btn-secondary" type="button" data-i18n="btnSave"></button>
+        <button id="btnCheckUpdateNow" class="btn btn-primary" type="button" data-i18n="btnCheckNow"></button>
       </div>
     </div>
   </div>
 
-  <!-- New Manufacturer Organization Modal (Multi-Tenant SaaS) -->
-  <div class="modal-backdrop" id="tenantModal" hidden role="dialog" aria-modal="true" aria-labelledby="tenantModalTitle">
-    <div class="modal-panel" style="max-width:560px">
-      <div class="modal-header">
-        <div>
-          <h2 id="tenantModalTitle">Create Manufacturer Organization Workspace</h2>
-          <p class="modal-sub">Each manufacturer gets an isolated workspace with its own projects, standard component DB, and EPLAN title-block identity.</p>
-        </div>
-        <button id="btnCloseTenant" class="btn-icon" type="button" aria-label="Close">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="field-group">
-          <label class="field-label" for="tntName">Company / Manufacturer Name</label>
-          <input id="tntName" class="input" placeholder="e.g., Global Robotics OEM Corp." />
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="tntIndustry">Industry Sector</label>
-          <input id="tntIndustry" class="input" value="Factory Automation & Equipment OEM" />
-        </div>
-        <div class="grid-2">
-          <div class="field-group">
-            <label class="field-label" for="tntStandard">Default Standard</label>
-            <select id="tntStandard" class="input">
-              <option value="IEC 60204-1">IEC 60204-1</option>
-              <option value="KS C IEC 60364">KS C IEC 60364</option>
-              <option value="UL 508A">UL 508A (North America)</option>
-            </select>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="tntVendor">Default Electrical Vendor</label>
-            <select id="tntVendor" class="input">
-              <option value="LS Electric">LS Electric</option>
-              <option value="Schneider Electric">Schneider Electric</option>
-              <option value="Siemens">Siemens</option>
-              <option value="Mitsubishi Electric">Mitsubishi Electric</option>
-              <option value="ABB">ABB</option>
-              <option value="Fuji Electric">Fuji Electric</option>
-              <option value="Omron">Omron</option>
-            </select>
-          </div>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="tntPlc">Default PLC Platform</label>
-          <select id="tntPlc" class="input">
-            <option value="Mitsubishi Electric">Mitsubishi Electric (iQ-R)</option>
-            <option value="LS Electric">LS Electric (XGT)</option>
-            <option value="Siemens">Siemens (S7-1500)</option>
-            <option value="Rockwell Automation">Rockwell Automation (ControlLogix)</option>
-            <option value="Omron">Omron (Sysmac NX)</option>
-            <option value="Beckhoff">Beckhoff (TwinCAT)</option>
-          </select>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button id="btnCancelTenant" class="btn btn-secondary" type="button">Cancel</button>
-        <button id="btnSaveTenant" class="btn btn-primary" type="button">Create Organization</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- SaaS Authentication, RBAC Roles & DB Engine Modal -->
+  <!-- Account and users -->
   <div class="modal-backdrop" id="authModal" hidden role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
-    <div class="modal-panel" style="max-width:600px">
+    <div class="modal-panel">
       <div class="modal-header">
-        <div>
-          <h2 id="authModalTitle">SaaS Account, RBAC Permissions &amp; Cloud DB</h2>
-          <p class="modal-sub">Sign in to enforce role-based access control: only Reviewer/Admin can Release revisions; Viewer is read-only.</p>
-        </div>
-        <button id="btnCloseAuth" class="btn-icon" type="button" aria-label="Close">✕</button>
+        <h2 id="authModalTitle" data-i18n="authTitle"></h2>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div id="authStatusBox" class="copilot-preview"></div>
-        <button id="btnChangePassword" class="btn btn-secondary btn-sm" type="button" style="align-self:flex-start" data-i18n="btnChangePassword" hidden>Change password</button>
+        <div id="authStatusBox" class="info-box"></div>
+        <div class="btn-row">
+          <button id="btnChangePassword" class="btn btn-secondary btn-sm" type="button" data-i18n="btnChangePassword" hidden></button>
+          <button id="btnLogout" class="btn btn-secondary btn-sm" type="button" data-i18n="btnSignOut" hidden></button>
+        </div>
         <div id="userAdmin"></div>
 
-        <div id="authLocalOnly" class="stack-gap">
-        <div class="preset-chips">
-          <span class="chip-label">1-Click Demo Role:</span>
-          <button type="button" class="chip-btn" data-demo-login="admin@panelcraft.ai|admin1234">Admin</button>
-          <button type="button" class="chip-btn" data-demo-login="reviewer@panelcraft.ai|review1234">Lead Reviewer</button>
-          <button type="button" class="chip-btn" data-demo-login="designer@panelcraft.ai|design1234">Controls Designer</button>
-          <button type="button" class="chip-btn" data-demo-login="viewer@panelcraft.ai|view1234">Read-Only Viewer</button>
-        </div>
-
-        <div class="grid-2">
-          <div class="field-group">
-            <label class="field-label" for="authEmail">Email</label>
-            <input id="authEmail" class="input" type="email" placeholder="designer@panelcraft.ai" />
+        <details id="authLocalOnly" class="sub-fold">
+          <summary><span class="fold-title" data-i18n="authTry"></span></summary>
+          <div class="stack-gap">
+            <div class="preset-chips">
+              <span class="chip-label" data-i18n="authDemo"></span>
+              <button type="button" class="chip-btn" data-i18n="roleAdmin" data-demo-login="admin@panelcraft.ai|admin1234"></button>
+              <button type="button" class="chip-btn" data-i18n="roleReviewer" data-demo-login="reviewer@panelcraft.ai|review1234"></button>
+              <button type="button" class="chip-btn" data-i18n="roleDesigner" data-demo-login="designer@panelcraft.ai|design1234"></button>
+              <button type="button" class="chip-btn" data-i18n="roleViewer" data-demo-login="viewer@panelcraft.ai|view1234"></button>
+            </div>
+            <div class="grid-2">
+              <label class="field-group"><span class="field-label" data-i18n="lblEmail"></span><input id="authEmail" class="input" type="email" /></label>
+              <label class="field-group"><span class="field-label" data-i18n="lblPassword"></span><input id="authPassword" class="input" type="password" /></label>
+            </div>
+            <div id="authRegisterExtra" class="grid-2" hidden>
+              <label class="field-group"><span class="field-label" data-i18n="lblFullName"></span><input id="authFullName" class="input" /></label>
+              <label class="field-group"><span class="field-label" data-i18n="lblRole"></span>
+                <select id="authRole" class="input">
+                  <option value="designer" data-i18n="roleDesigner"></option>
+                  <option value="reviewer" data-i18n="roleReviewer"></option>
+                  <option value="admin" data-i18n="roleAdmin"></option>
+                  <option value="viewer" data-i18n="roleViewer"></option>
+                </select></label>
+            </div>
+            <div class="btn-row">
+              <button id="btnAuthSubmit" class="btn btn-primary btn-sm" type="button" data-i18n="btnSignIn"></button>
+              <button id="btnToggleReg" class="btn btn-secondary btn-sm" type="button" data-i18n="btnRegister"></button>
+            </div>
           </div>
-          <div class="field-group">
-            <label class="field-label" for="authPassword">Password</label>
-            <input id="authPassword" class="input" type="password" placeholder="••••••••" />
-          </div>
-        </div>
-
-        <div id="authRegisterExtra" class="grid-2" hidden>
-          <div class="field-group">
-            <label class="field-label" for="authFullName">Full Name</label>
-            <input id="authFullName" class="input" placeholder="Alex Kim" />
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="authRole">Role (RBAC)</label>
-            <select id="authRole" class="input">
-              <option value="designer">Designer (Edit + Draft/Review)</option>
-              <option value="reviewer">Reviewer (Approve/Release + Rollback)</option>
-              <option value="admin">Admin (Full Org &amp; Settings)</option>
-              <option value="viewer">Viewer (Read-Only)</option>
-            </select>
-          </div>
-        </div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button id="btnToggleReg" class="btn btn-secondary btn-sm" type="button">Register New Account</button>
-        <button id="btnLogout" class="btn btn-danger-ghost" type="button" hidden>Sign Out</button>
-        <button id="btnAuthSubmit" class="btn btn-primary" type="button">Sign In</button>
+        </details>
       </div>
     </div>
   </div>
 
-  <!-- Model Context Protocol (MCP) Server & Live Tool Playground Modal -->
+  <!-- MCP -->
   <div class="modal-backdrop" id="mcpModal" hidden role="dialog" aria-modal="true" aria-labelledby="mcpModalTitle">
     <div class="modal-panel" style="max-width:760px">
       <div class="modal-header">
-        <div>
-          <h2 id="mcpModalTitle">Model Context Protocol (MCP) Server &amp; Tool Playground</h2>
-          <p class="modal-sub">Connect Claude Desktop, Cursor, Windsurf, VS Code, or Antigravity to PanelCraft AI SSOT via Stdio or Streamable HTTP.</p>
-        </div>
-        <button id="btnCloseMcp" class="btn-icon" type="button" aria-label="Close">✕</button>
+        <div><h2 id="mcpModalTitle" data-i18n="mcpTitle"></h2><p class="modal-sub" data-i18n="mcpSub"></p></div>
+        <button class="btn-icon" type="button" data-close-modal aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div id="mcpMetaBox" class="copilot-preview"></div>
-
-        <div class="field-group">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
-            <label class="field-label" style="margin:0">Client Configuration Snippet</label>
-            <div style="display:flex;gap:6px">
-              <button id="btnMcpCfgStdio" class="chip-btn" type="button">Stdio (Claude / Cursor)</button>
-              <button id="btnMcpCfgHttp" class="chip-btn" type="button">Streamable HTTP (/mcp)</button>
-              <button id="btnCopyMcpCfg" class="btn btn-secondary btn-sm" type="button">Copy JSON</button>
-            </div>
-          </div>
-          <pre id="mcpConfigCode" style="max-height:130px;overflow:auto;margin:0;padding:10px 12px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-family:var(--font-mono);font-size:11.5px;line-height:1.4"></pre>
+        <div class="btn-row">
+          <button id="btnMcpCfgStdio" class="chip-btn" type="button">Stdio (Claude / Cursor)</button>
+          <button id="btnMcpCfgHttp" class="chip-btn" type="button">HTTP (/mcp)</button>
+          <button id="btnCopyMcpCfg" class="btn btn-secondary btn-sm" type="button">Copy JSON</button>
         </div>
+        <pre id="mcpConfigCode" class="json-box" style="max-height:200px"></pre>
+        <div id="mcpMetaBox" class="ask-hint"></div>
 
-        <div style="border-top:1px solid var(--border-subtle);padding-top:12px">
-          <div style="display:flex;gap:8px;align-items:end;margin-bottom:8px">
-            <div class="field-group" style="flex:1;margin:0">
-              <label class="field-label" for="mcpToolSelect">Live MCP Tool Explorer (12 Engineering Tools)</label>
-              <select id="mcpToolSelect" class="input mono"></select>
+        <details class="sub-fold" id="mcpTry">
+          <summary><span class="fold-title" data-i18n="mcpTry"></span></summary>
+          <div class="stack-gap">
+            <div class="btn-row">
+              <select id="mcpToolSelect" class="input mono" style="flex:1" aria-label="Tool"></select>
+              <button id="btnRunMcpTool" class="btn btn-primary btn-sm" type="button">Run</button>
             </div>
-            <button id="btnRunMcpTool" class="btn btn-primary btn-sm" type="button">Execute tools/call</button>
-          </div>
-          <p id="mcpToolDesc" style="margin:0 0 8px;font-size:12px;color:var(--ink-secondary)"></p>
-          <div class="grid-2">
-            <div class="field-group" style="margin:0">
-              <label class="field-label" for="mcpArgsInput">JSON Arguments</label>
-              <textarea id="mcpArgsInput" class="input mono" rows="8" style="font-size:11.5px;resize:vertical"></textarea>
-            </div>
-            <div class="field-group" style="margin:0">
-              <label class="field-label">JSON-RPC 2.0 Response</label>
-              <pre id="mcpOutputCode" style="height:178px;max-height:178px;margin:0;overflow:auto;padding:10px 12px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-family:var(--font-mono);font-size:11px;line-height:1.4"></pre>
+            <p id="mcpToolDesc" class="ask-hint" style="margin:0"></p>
+            <div class="grid-2">
+              <textarea id="mcpArgsInput" class="input mono" rows="8" style="font-size:12px" aria-label="Arguments (JSON)"></textarea>
+              <pre id="mcpOutputCode" class="json-box" style="height:178px"></pre>
             </div>
           </div>
-        </div>
+        </details>
       </div>
     </div>
   </div>
@@ -525,7 +304,6 @@
     </form>
   </div>
 
-  <!-- Toast Notification -->
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
   <script type="module" src="/js/app.js"></script>

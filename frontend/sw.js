@@ -1,5 +1,5 @@
 /** PanelCraft AI Service Worker for offline shell caching & Android/Desktop PWA installability */
-const CACHE_NAME = "panelcraft-ai-v0.9.0";
+const CACHE_NAME = "panelcraft-ai-v0.10.0";
 const SHELL_ASSETS = [
   "/",
   "/styles/app.css",
@@ -8,10 +8,12 @@ const SHELL_ASSETS = [
   "/js/dialog.js",
   "/js/html.js",
   "/js/i18n.js",
+  "/js/ui.js",
   "/js/components/accountView.js",
   "/js/components/bomView.js",
   "/js/components/ioPlcView.js",
   "/js/components/layoutView.js",
+  "/js/components/libraryView.js",
   "/js/components/loadTable.js",
   "/js/components/revisionView.js",
   "/js/components/schematicView.js",

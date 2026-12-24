@@ -50,6 +50,11 @@ class Circuit:
         return [("L", "BK"), ("N", "BU"), ("PE", "GN/YE")]
 
 
+def _ka(value: float) -> str:
+    """Breaking capacity or SCCR; 0 means that no part could be selected or no value is known."""
+    return f"{value:g}kA" if value > 0 else "TBD"
+
+
 def expand_circuits(calcs: list[LoadCalculationResult]) -> list[Circuit]:
     circuits: list[Circuit] = []
     for c in calcs:
@@ -169,7 +174,7 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
     esc = html.escape
     wire_txt = f"{summary.main_wire_sq} SQ ({summary.main_wire_awg})" if project.settings.standard_profile == "UL 508A" else f"{summary.main_wire_sq} SQ"
     parts = [
-        f'<text x="72" y="84" font-size="12" font-weight="700" fill="#0f172a" font-family="monospace">INCOMING {summary.phases}P {summary.system_voltage_v}V 60Hz | SCCR: {summary.panel_sccr_ka}kA</text>',
+        f'<text x="72" y="84" font-size="12" font-weight="700" fill="#0f172a" font-family="monospace">INCOMING {summary.phases}P {summary.system_voltage_v}V 60Hz | SCCR: {_ka(summary.panel_sccr_ka)}</text>',
         f'<text x="72" y="102" font-size="10" fill="#475569" font-family="monospace">MAIN CABLE: {esc(wire_txt)} | DEMAND: {summary.total_demand_current_a}A</text>',
     ]
     incoming = (
@@ -185,7 +190,7 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
 
     # Main MCCB -Q0
     parts.append(f'''
-    <g class="sch-device" data-device="-Q0" data-desc="Main MCCB {esc(summary.main_breaker_part)} ({summary.main_breaker_rating_a}AT / {summary.main_breaker_icu_ka}kA Icu)">
+    <g class="sch-device" data-device="-Q0" data-desc="Main MCCB {esc(summary.main_breaker_part)} ({summary.main_breaker_rating_a}AT / Icu {_ka(summary.main_breaker_icu_ka)})">
       <rect x="98" y="210" width="110" height="78" rx="4" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
       <line x1="120" y1="210" x2="112" y2="257" stroke="#1d4ed8" stroke-width="2"/>
       <line x1="148" y1="210" x2="140" y2="257" stroke="#1d4ed8" stroke-width="2"/>
@@ -193,7 +198,7 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
       <line x1="114" y1="238" x2="174" y2="238" stroke="#1d4ed8" stroke-width="1.2" stroke-dasharray="3,2"/>
       <text x="218" y="232" font-size="12" font-weight="700" fill="#1d4ed8" font-family="monospace">-Q0 (MAIN MCCB)</text>
       <text x="218" y="250" font-size="10" fill="#0f172a" font-family="monospace">{esc(summary.main_breaker_part)}</text>
-      <text x="218" y="266" font-size="10" fill="#475569" font-family="monospace">{summary.main_breaker_rating_a}AT / {summary.main_breaker_icu_ka}kA | {esc(wire_txt)}</text>
+      <text x="218" y="266" font-size="10" fill="#475569" font-family="monospace">{summary.main_breaker_rating_a}AT / {_ka(summary.main_breaker_icu_ka)} | {esc(wire_txt)}</text>
     </g>''')
 
     bus_ys = [("L1", 336, "#1e293b"), ("L2", 361, "#92400e"), ("L3", 386, "#64748b"), ("PE", 411, "#15803d")]
@@ -274,9 +279,9 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
     parts.append(f'''
     <g transform="translate(695, 110)">
       <rect x="0" y="0" width="385" height="172" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-      <text x="16" y="25" font-size="11" font-weight="700" fill="#0f172a" font-family="sans-serif">Enclosure, SCCR &amp; Thermal Summary (SSOT)</text>
+      <text x="16" y="25" font-size="11" font-weight="700" fill="#0f172a" font-family="sans-serif">Enclosure, SCCR &amp; Thermal Summary</text>
       <line x1="16" y1="35" x2="369" y2="35" stroke="#e2e8f0"/>
-      <text x="16" y="56" font-size="10" fill="#334155" font-family="monospace">Power / SCCR : {summary.total_connected_kw}kW (Dem {summary.total_demand_kw}kW) | {summary.panel_sccr_ka}kA</text>
+      <text x="16" y="56" font-size="10" fill="#334155" font-family="monospace">Power / SCCR : {summary.total_connected_kw}kW (Dem {summary.total_demand_kw}kW) | {_ka(summary.panel_sccr_ka)}</text>
       <text x="16" y="78" font-size="10" fill="#334155" font-family="monospace">Heat Loss    : {summary.total_heat_loss_w} W ({summary.cooling_required_m3h} m³/h)</text>
       <text x="16" y="100" font-size="10" fill="#334155" font-family="monospace">Enclosure    : {esc(summary.enclosure_part)}</text>
       <text x="16" y="122" font-size="10" fill="#334155" font-family="monospace">Dimensions   : {esc(summary.enclosure_size_mm[:34])}</text>
@@ -599,7 +604,7 @@ def export_dxf(
         dwg.text(ox + 15, 24, f"PANELCRAFT AI - {project.id} {project.name} | {title} | {no:02d}/{total:02d}", 3.8)
         if status:
             dwg.text(ox + 15, 281, status[:150], 3.0)
-        dwg.text(ox + 15, 17, f"{project.settings.standard_profile} | {project.settings.power_system} | MAIN: {summary.main_breaker_part} ({summary.main_breaker_rating_a}A) SCCR {summary.panel_sccr_ka}kA", 2.8)
+        dwg.text(ox + 15, 17, f"{project.settings.standard_profile} | {project.settings.power_system} | MAIN: {summary.main_breaker_part} ({summary.main_breaker_rating_a}A) SCCR {_ka(summary.panel_sccr_ka)}", 2.8)
         dwg.text(ox + 15, 12, f"SMPS: {summary.smps_selected_part} (FROM {summary.smps_feed}) | TR: {summary.transformer_part or 'NONE'}", 2.8)
 
     for page_idx, chunk in enumerate(pages):

@@ -2,6 +2,25 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.10.0] - 2026-12-25
+The user interface was rebuilt to be simpler. Calculations and file formats are the same as in 0.9.0.
+### Changed
+- The top bar has one line: project, new project, save state, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.
+- The left menu shows the work as **seven numbered steps**, and every step has a button to the next one.
+- Step 1 starts with the load list. Design conditions are one line that opens on demand, and every way to add a load is behind one button. An empty project asks how to start: specification, Excel file or by hand.
+- Each step shows its main result first. Selectivity, heat, formulas, wires, positions, terminals and the change log are folded sections with a one-line summary.
+- **Checks** lists errors before warnings, and each finding has a button that opens the place where it is fixed.
+- Company parts and EPLAN macros have their own page, because every project of the organization shares them.
+- Five large result tiles became one line, shown on every step.
+- The language follows the browser until you choose one. Dialogs that were only in English are now also in Korean.
+- Importing a load list into a project that already has loads now adds to them by default. Before, replacing was the default.
+- Screens work on phones without sideways scrolling of the page; wide tables scroll inside their frame.
+### Fixed
+- The layout drawing shows narrow parts at their real width. Before, they were widened and looked as if they overlapped.
+- Voltage drop of 24 V circuits is marked red only above the limit of the check (5%), not above 3%.
+- Drawings and results show `TBD` / `미확정` instead of `0kA` when no main breaker could be selected.
+- `ERC-007` names the kind of part that could not be selected.
+
 ## [0.9.0] - 2026-12-25
 Release for real project work. **Recalculate designs made with 0.8.0 or earlier before using them**: sizing, tags, PLC addresses and enclosure choice can change.
 ### Changed — engineering
