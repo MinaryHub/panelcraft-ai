@@ -100,9 +100,20 @@ def install(app: FastAPI) -> None:
         )
 
 
-def read_upload(file: UploadFile) -> bytes:
+def read_upload(file: UploadFile, limit: int = MAX_UPLOAD_BYTES) -> bytes:
     """Read an uploaded file without ever holding more than the limit."""
-    data = file.file.read(MAX_UPLOAD_BYTES + 1)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"파일이 너무 큽니다 (최대 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB).")
+    data = file.file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail=f"파일이 너무 큽니다 (최대 {limit // (1024 * 1024)}MB).")
     return data
+
+
+def image_type(data: bytes) -> str:
+    """Media type of a photo by its content, never by its name. SVG is not accepted because it can contain scripts."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise HTTPException(status_code=415, detail="JPG, PNG, WebP 사진만 등록할 수 있습니다.")

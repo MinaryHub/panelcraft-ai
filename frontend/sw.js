@@ -8,6 +8,7 @@ const SHELL_ASSETS = [
   "/js/dialog.js",
   "/js/html.js",
   "/js/i18n.js",
+  "/js/photos.js",
   "/js/ui.js",
   "/js/components/accountView.js",
   "/js/components/bomView.js",

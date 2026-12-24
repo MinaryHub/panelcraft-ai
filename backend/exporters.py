@@ -374,15 +374,25 @@ def export_eplan_parts_csv(design: ComputedDesign) -> str:
     return writer.text()
 
 
-def export_engineering_dossier_html(design: ComputedDesign) -> str:
+Photos = dict[str, tuple[str, bytes]]  # photo id -> media type, content
+
+
+def export_engineering_dossier_html(design: ComputedDesign, photos: Photos | None = None) -> str:
     """Generate a clean, printable HTML Engineering Calculation & BOM Report (Print -> PDF)."""
+    import base64
     import html as _h
+
+    sources = {pid: f"data:{media};base64,{base64.b64encode(content).decode('ascii')}" for pid, (media, content) in (photos or {}).items()}
+
+    def photo_cell(photo_id: str) -> str:
+        return f'<td class="photo"><img src="{sources[photo_id]}" alt=""></td>' if photo_id in sources else '<td class="photo">-</td>'
+
     p = design.project
     s = design.power_summary
     unpriced = sum(1 for b in design.bom if b.unit_price_krw == 0)
     unpriced_note = f", 단가 미확정 {unpriced}건 제외" if unpriced else ""
     bom_rows = "".join(
-        f"<tr><td>{b.line_no}</td><td>{_h.escape(b.category)}</td><td><code>{_h.escape(b.part_number)}</code></td>"
+        f"<tr><td>{b.line_no}</td>{photo_cell(b.photo_id) if sources else ''}<td>{_h.escape(b.category)}</td><td><code>{_h.escape(b.part_number)}</code></td>"
         f"<td>{_h.escape(b.manufacturer)}</td><td>{_h.escape(b.spec)}</td><td>{_h.escape(BOM_SOURCE_LABEL.get(b.source, b.source))}</td>"
         f"<td style='text-align:right'>{b.quantity:g} {_h.escape(b.unit)}</td>"
         f"<td style='text-align:right'>₩{b.total_price_krw:,}</td></tr>"
@@ -405,6 +415,7 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
 <style>body{{font-family:sans-serif;margin:32px;color:#0f172a;font-size:13px}}h1,h2{{margin:0 0 8px}}
 table{{width:100%;border-collapse:collapse;margin:12px 0 24px}}th,td{{border:1px solid #cbd5e1;padding:6px 8px;text-align:left}}
 th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{background:#f8fafc;padding:12px;border:1px solid #cbd5e1;margin-bottom:18px}}
+.photo{{width:72px;text-align:center}}.photo img{{max-width:72px;max-height:72px;display:block;margin:auto}}tr{{break-inside:avoid}}
 .notes{{border:1px solid #d97706;background:#fffbeb;padding:10px 12px 10px 28px;margin:0 0 18px}}</style>
 </head><body>
 <h1>Control Panel Engineering Dossier — {_h.escape(p.name)}</h1>
@@ -423,13 +434,13 @@ th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{backg
 <h2>1. Branch Circuit Calculations &amp; EPLAN Macros</h2>
 <table><thead><tr><th>Tag</th><th>Load</th><th>Rated A</th><th>Wire</th><th>ΔV</th><th>Breaker</th><th>EPLAN Macro</th></tr></thead><tbody>{calc_rows}</tbody></table>
 <h2>2. Unified Vendor BOM (Total: ₩{design.bom_total_krw:,}{unpriced_note})</h2>
-<table><thead><tr><th>#</th><th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Source</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
+<table><thead><tr><th>#</th>{"<th>Photo</th>" if sources else ""}<th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Source</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
 <h2>3. Design Rule Check</h2>
 <table><thead><tr><th>Severity</th><th>Rule</th><th>Target</th><th>Title</th><th>Detail</th><th>Recommendation</th></tr></thead><tbody>{rule_rows}</tbody></table>
 </body></html>"""
 
 
-def export_full_package_zip(design: ComputedDesign, custom_macros: list | None = None) -> bytes:
+def export_full_package_zip(design: ComputedDesign, custom_macros: list | None = None, photos: Photos | None = None) -> bytes:
     """Bundle all synchronized engineering deliverables into a single downloadable ZIP archive."""
     import zipfile
     from backend.engine.macros import generate_eplan_ema_xml
@@ -460,7 +471,7 @@ def export_full_package_zip(design: ComputedDesign, custom_macros: list | None =
         zf.writestr(f"BOM/{pid}_BOM.csv", export_bom_csv(design).encode("utf-8"))
         zf.writestr(f"BOM/{pid}_Terminals_Wires.csv", export_terminals_csv(design).encode("utf-8"))
         zf.writestr(f"BOM/{pid}_WireMarkers_Labels.csv", export_wire_labels_csv(design).encode("utf-8"))
-        zf.writestr(f"DOCS/{pid}_Engineering_Report.html", export_engineering_dossier_html(design).encode("utf-8"))
+        zf.writestr(f"DOCS/{pid}_Engineering_Report.html", export_engineering_dossier_html(design, photos).encode("utf-8"))
         zf.writestr(f"DOCS/{pid}_FAT_Checklist.md", export_fat_checklist_md(design).encode("utf-8"))
     return buf.getvalue()
 

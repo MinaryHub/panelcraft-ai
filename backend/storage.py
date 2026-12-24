@@ -17,6 +17,7 @@ from backend.models import (
     CustomEplanMacro,
     LlmConfig,
     LoadUnit,
+    PartPhoto,
     Project,
     ProjectSettings,
     RevisionRecord,
@@ -172,6 +173,25 @@ def _init_db(db_path: Path) -> None:
             )
             """
         )
+
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS part_photos (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                part_key TEXT NOT NULL,
+                manufacturer TEXT NOT NULL,
+                part_number TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                content {"BYTEA" if conn.dialect == "postgresql" else "BLOB"} NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                uploaded_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS part_photos_by_part ON part_photos (tenant_id, part_key)")
 
         _migrate_columns(conn)
 
@@ -510,6 +530,79 @@ def delete_project(project_id: str, db_path: Path = DB_PATH) -> bool:
         deleted = cur.rowcount > 0
     conn.close()
     return deleted
+
+
+# --- Product Photos (Tenant-Scoped) ---
+
+def part_key(manufacturer: str, part_number: str) -> str:
+    """Same part regardless of upper/lower case and spacing."""
+    return "|".join(" ".join(text.split()).casefold() for text in (manufacturer, part_number))
+
+
+def current_photo_ids(tenant_id: str, db_path: Path = DB_PATH) -> dict[str, str]:
+    """part_key -> id of the photo in use."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT part_key, id FROM part_photos WHERE tenant_id = ? AND active = 1 ORDER BY created_at", (tenant_id,)
+        ).fetchall()
+    except Exception as exc:
+        if not is_missing_table(exc):
+            raise
+        rows = []
+    finally:
+        conn.close()
+    return {r["part_key"]: r["id"] for r in rows}
+
+
+def _retire_photos(conn: DatabaseSession, tenant_id: str, key: str) -> None:
+    """Take photos out of use. Those shown in an archived revision are kept, so that it can be exported unchanged."""
+    for row in conn.execute("SELECT id FROM part_photos WHERE tenant_id = ? AND part_key = ? AND active = 1", (tenant_id, key)).fetchall():
+        archived = conn.execute("SELECT 1 AS hit FROM revisions WHERE design_json LIKE ? LIMIT 1", (f"%{row['id']}%",)).fetchone()
+        conn.execute("UPDATE part_photos SET active = 0 WHERE id = ?" if archived else "DELETE FROM part_photos WHERE id = ?", (row["id"],))
+
+
+def save_part_photo(
+    tenant_id: str, manufacturer: str, part_number: str, media_type: str, content: bytes, uploaded_by: str, db_path: Path = DB_PATH
+) -> PartPhoto:
+    """Store a photo and use it from now on for this part, instead of an earlier one."""
+    photo = PartPhoto(
+        id=f"PHOTO-{uuid.uuid4().hex}", tenant_id=tenant_id, manufacturer=manufacturer.strip(), part_number=part_number.strip(),
+        media_type=media_type, size_bytes=len(content), uploaded_by=uploaded_by, created_at=_now(),
+    )
+    key = part_key(manufacturer, part_number)
+    conn = _connect(db_path)
+    with conn:
+        _retire_photos(conn, tenant_id, key)
+        conn.execute(
+            """
+            INSERT INTO part_photos (id, tenant_id, part_key, manufacturer, part_number, media_type, content, size_bytes, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (photo.id, tenant_id, key, photo.manufacturer, photo.part_number, media_type, content, photo.size_bytes, uploaded_by, photo.created_at),
+        )
+    conn.close()
+    return photo
+
+
+def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> Optional[tuple[PartPhoto, bytes]]:
+    conn = _connect(db_path)
+    row = conn.execute(
+        "SELECT * FROM part_photos WHERE id = ?" + (" AND tenant_id = ?" if tenant_id else ""),
+        (photo_id, tenant_id) if tenant_id else (photo_id,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    data = dict(row)
+    return PartPhoto(**{name: data[name] for name in PartPhoto.model_fields}), bytes(data["content"])
+
+
+def remove_part_photo(photo: PartPhoto, db_path: Path = DB_PATH) -> None:
+    conn = _connect(db_path)
+    with conn:
+        _retire_photos(conn, photo.tenant_id, part_key(photo.manufacturer, photo.part_number))
+    conn.close()
 
 
 # --- Custom Company Component Catalog (Tenant-Scoped) ---

@@ -5,6 +5,7 @@ Set TEST_DATABASE_URL=postgresql://... to run the same tests on PostgreSQL (ever
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -326,6 +327,52 @@ class SharedServerTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/catalog/custom", who=("admin", "b"))[1], [])
         self.assertEqual(self.call("DELETE", f"/api/catalog/custom/{item['id']}", who=("admin", "b"))[0], 404)
         self.assertEqual(self.call("DELETE", f"/api/catalog/custom/{item['id']}", who=("admin", "a"))[0], 200)
+
+    def test_part_photos(self) -> None:
+        self.call("POST", "/api/projects", project("PRJ-A4", self.org_a))
+        design = "/api/projects/PRJ-A4/design"
+        report = "/api/projects/PRJ-A4/export/dossier_html"
+        part = next(b for b in self.call("GET", design)[1]["bom"] if b["source"] == "reference")
+        self.assertEqual(part["photo_id"], "")
+        jpg, png = b"\xff\xd8\xff\xe0first" + b"\x00\xff" * 50, b"\x89PNG\r\n\x1a\nsecond"
+
+        def send(data: bytes, who: tuple[str, str] = ("designer", "a"), **over: str) -> tuple[int, Any]:
+            fields = {"tenant_id": self.org_a, "manufacturer": part["manufacturer"], "part_number": part["part_number"], **over}
+            return self.srv.upload("/api/parts/photos", "photo.jpg", data, self.tokens[who], **fields)
+
+        def current() -> str:
+            return next(b for b in self.call("GET", design)[1]["bom"] if b["part_number"] == part["part_number"])["photo_id"]
+
+        self.assertEqual(send(jpg, ("viewer", "a"))[0], 403)
+        self.assertEqual(send(jpg, ("admin", "b"))[0], 403)
+        self.assertEqual(send(b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>")[0], 415)
+        self.assertEqual(send(b"\xff\xd8\xff" + b"0" * (2 * 1024 * 1024))[0], 413)
+        self.assertEqual(send(jpg, part_number="미선정 (차단기 ≥500A)")[0], 422)
+        self.assertEqual(current(), "")
+
+        # Shown for the part however its name is spaced, to every role of this organization only
+        status, first = send(jpg, part_number=f"  {part['part_number'].lower()} ")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(current(), first["id"])
+        url = f"/api/parts/photos/{first['id']}"
+        self.assertEqual(self.call("GET", url, who=("viewer", "a")), (200, jpg))
+        self.assertEqual(self.srv.last_headers["content-type"], "image/jpeg")
+        self.assertEqual(self.srv.request("GET", url)[0], 401)
+        self.assertEqual(self.call("GET", url, who=("admin", "b"))[0], 404)
+        self.assertEqual(self.call("DELETE", url, who=("admin", "b"))[0], 404)
+        self.assertEqual(self.call("DELETE", url, who=("viewer", "a"))[0], 403)
+        self.assertIn(base64.b64encode(jpg), self.call("GET", report)[1])
+
+        # An archived revision keeps its photo after the photo was replaced and deleted
+        rev = self.call("POST", "/api/projects/PRJ-A4/revisions", {"version_tag": "R1"})[1]
+        second = send(png)[1]
+        self.assertEqual(current(), second["id"])
+        third = send(jpg)[1]
+        self.assertEqual(self.call("GET", f"/api/parts/photos/{second['id']}")[0], 404)  # never archived, so really gone
+        self.assertEqual(self.call("DELETE", f"/api/parts/photos/{third['id']}")[0], 200)
+        self.assertEqual(current(), "")
+        self.assertNotIn(b"data:image", self.call("GET", report)[1])
+        self.assertIn(base64.b64encode(jpg), self.call("GET", f"{report}?revision_id={rev['id']}")[1])
 
     def test_bad_input_is_refused(self) -> None:
         for pid in ("../etc", "a b", 'x"y', ""):

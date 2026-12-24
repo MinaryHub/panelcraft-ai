@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { askConfirm, askForm } from "../dialog.js";
 import { html } from "../html.js";
 import { t, tr } from "../i18n.js";
+import { bindPhotos, importPhotos, photoCell } from "../photos.js";
 import { fold, startCards, won } from "../ui.js";
 
 const LOAD_TYPES = ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"];
@@ -18,7 +19,7 @@ const CATEGORY = () => ({
 });
 const RATING_UNIT = { INVERTER: "kW", SERVO: "kW", TRANSFORMER: "kVA" };
 
-export async function renderLibraryView(container, { project, tenantId, onReload, showToast, showNotice }) {
+export async function renderLibraryView(container, { project, tenantId, canEdit, onReload, showToast, showNotice }) {
   const [parts, macros] = await Promise.all([api.listCustomCatalog(tenantId), api.listCustomMacros(tenantId)]);
   const category = CATEGORY();
 
@@ -28,6 +29,7 @@ export async function renderLibraryView(container, { project, tenantId, onReload
         <table class="data-table">
           <thead>
             <tr>
+              <th>${tr("Photo", "사진")}</th>
               <th>${tr("Kind", "종류")}</th>
               <th>${tr("Maker", "제조사")}</th>
               <th>${tr("Part number", "형번")}</th>
@@ -39,8 +41,9 @@ export async function renderLibraryView(container, { project, tenantId, onReload
           </thead>
           <tbody>
             ${parts.map(
-              (it) => html`
+              (it, index) => html`
               <tr>
+                ${photoCell(it, index, canEdit)}
                 <td>${category[it.category] || it.category}</td>
                 <td>${it.manufacturer}</td>
                 <td class="mono"><b>${it.part_number}</b></td>
@@ -103,6 +106,7 @@ export async function renderLibraryView(container, { project, tenantId, onReload
               ? html`
               <div class="btn-row">
                 <button class="btn btn-danger-ghost" data-act="clear" type="button">${tr("Delete all", "모두 삭제")}</button>
+                ${canEdit ? html`<button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr("Add photos", "사진 여러 장 넣기")}</button>` : ""}
                 <a class="btn btn-secondary btn-sm" href="${api.templateUrl("catalog_csv")}">${tr("Template", "양식")}</a>
                 <button class="btn btn-primary btn-sm" data-act="import" type="button">${tr("Import Excel", "엑셀 가져오기")}</button>
               </div>`
@@ -126,6 +130,10 @@ export async function renderLibraryView(container, { project, tenantId, onReload
       showToast(err.message);
     }
   };
+
+  const photoCtx = { tenantId, canEdit, onReload, showToast, showNotice };
+  bindPhotos(container, parts, photoCtx);
+  on('[data-act="photos"]', () => importPhotos(parts, photoCtx).catch((err) => showToast(err.message)));
 
   on('[data-act="template"]', () => container.querySelector("[data-template]").click());
 

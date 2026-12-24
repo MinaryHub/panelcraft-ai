@@ -126,6 +126,20 @@ class CustomCatalogItem(BaseModel):
     unit_price_krw: int = Field(default=0, ge=0)
     lead_time_days: int = Field(default=3, ge=0)
     lifecycle_status: str = "Preferred (사내표준)"
+    photo_id: str = Field(default="", description="Registered product photo; filled when the list is read")
+
+
+class PartPhoto(BaseModel):
+    """Photo of a real product, registered by the organization for one manufacturer and part number."""
+
+    id: str
+    tenant_id: str
+    manufacturer: str
+    part_number: str
+    media_type: str
+    size_bytes: int
+    uploaded_by: str
+    created_at: str
 
 
 class LoadCalculationResult(BaseModel):
@@ -284,6 +298,7 @@ class BomItem(BaseModel):
     lead_time_days: int
     lifecycle_status: str = "참고품목 (형번·단가 확인 필요)"
     source: Literal["company", "reference", "unselected", "calculated"] = "reference"
+    photo_id: str = Field(default="", description="Registered product photo, empty if there is none")
 
 
 class PlcModule(BaseModel):

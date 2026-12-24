@@ -4,8 +4,8 @@ import { html } from "./html.js";
 import { tr } from "./i18n.js";
 
 /**
- * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint?, accept? }]; a ticked checkbox gives "on".
- * extra: more markup made with html`...`. onSubmit(values) may throw: the message is shown and the dialog stays open. Resolves to its result, or null if cancelled.
+ * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint?, accept?, multiple? }]; a ticked checkbox gives "on".
+ * extra: more markup made with html`...`. onSubmit(values, form) may throw: the message is shown and the dialog stays open. Resolves to its result, or null if cancelled.
  */
 export function askForm({ title, message = "", extra = "", fields = [], submitLabel = "", danger = false, onSubmit = (v) => v }) {
   const box = document.createElement("dialog");
@@ -29,7 +29,7 @@ export function askForm({ title, message = "", extra = "", fields = [], submitLa
                 : f.type === "checkbox"
                   ? html`<input name="${f.name}" type="checkbox" ${f.value ? "checked" : ""} />`
                   : f.type === "file"
-                    ? html`<input class="input" name="${f.name}" type="file" accept="${f.accept}" ${f.required ? "required" : ""} />`
+                    ? html`<input class="input" name="${f.name}" type="file" accept="${f.accept}" ${f.multiple ? "multiple" : ""} ${f.required ? "required" : ""} />`
                     : html`<input class="input" name="${f.name}" type="${f.type || "text"}" step="any" value="${f.value ?? ""}" ${f.required ? "required" : ""} />`
           }
           ${f.hint ? html`<span class="ask-hint">${f.hint}</span>` : ""}
@@ -58,7 +58,7 @@ export function askForm({ title, message = "", extra = "", fields = [], submitLa
       button.disabled = true;
       error.hidden = true;
       try {
-        result = (await onSubmit(Object.fromEntries(new FormData(form)))) ?? true;
+        result = (await onSubmit(Object.fromEntries(new FormData(form)), form)) ?? true;
         box.close();
       } catch (err) {
         error.textContent = err.message;

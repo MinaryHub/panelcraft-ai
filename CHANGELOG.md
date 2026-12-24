@@ -3,7 +3,11 @@
 All notable changes to **PanelCraft AI** are documented in this file.
 
 ## [0.10.0] - 2026-12-25
-The user interface was rebuilt to be simpler. Calculations and file formats are the same as in 0.9.0.
+The user interface was rebuilt to be simpler, and the parts list shows product photos. Calculations are the same as in 0.9.0.
+### Added
+- **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.
+- No photos are supplied with the program. A part without a photo shows an empty field, never a substitute picture.
+- Released revisions keep the photos they were released with, even if a photo is replaced or deleted later.
 ### Changed
 - The top bar has one line: project, new project, save state, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.
 - The left menu shows the work as **seven numbered steps**, and every step has a button to the next one.

@@ -159,8 +159,9 @@ async function renderActiveView() {
 
   // Built off-screen so that a slow view never replaces the one the user has switched to meanwhile
   const view = document.createElement("div");
+  const canEdit = !state.me || state.me.permissions.includes("manage_catalog");
   if (tab === "library") {
-    await renderLibraryView(view, { project: design?.project ?? null, tenantId: state.activeTenantId, onReload: handleReloadDesign, showToast, showNotice });
+    await renderLibraryView(view, { project: design?.project ?? null, tenantId: state.activeTenantId, canEdit, onReload: handleReloadDesign, showToast, showNotice });
   } else if (!design) {
     renderStart(view, tr("How do you want to start?", "어떻게 시작할까요?"), [
       { action: ["press", "btnOpenCopilot"], title: t("newFromSpec"), text: t("newFromSpecSub") },
@@ -176,7 +177,7 @@ async function renderActiveView() {
         await renderLoadsView(view, design, { onUpdateProject: handleUpdateProject, onReload: handleReloadDesign, onSpec: () => openSpecDialog(design.project), showToast, showNotice });
         break;
       case "bom":
-        renderBomView(view, design);
+        renderBomView(view, design, { canEdit, onReload: handleReloadDesign, showToast, showNotice });
         break;
       case "io":
         renderIoPlcView(view, design, showToast);

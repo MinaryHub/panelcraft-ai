@@ -3,6 +3,7 @@
 import { api } from "../api.js";
 import { html } from "../html.js";
 import { tr } from "../i18n.js";
+import { bindPhotos, importPhotos, photoCell } from "../photos.js";
 import { fold, isUnselected, won } from "../ui.js";
 
 const price = (n) => (n > 0 ? won(n) : html`<span class="text-err">${tr("no price", "단가 없음")}</span>`);
@@ -10,7 +11,7 @@ const part = (name) => (isUnselected(name) ? html`<b class="text-err">${name}</b
 const ka = (value) => (value > 0 ? `${value} kA` : tr("unknown", "미확정"));
 const facts = (rows) => html`<table class="data-table"><tbody>${rows.map(([label, value]) => html`<tr><td>${label}</td><td class="num">${value}</td></tr>`)}</tbody></table>`;
 
-export function renderBomView(container, design) {
+export function renderBomView(container, design, ctx) {
   const { project, power_summary: s, load_calculations: calcs, bom, bom_total_krw } = design;
   const { settings } = project;
   const thm = s.thermal_analysis;
@@ -21,10 +22,15 @@ export function renderBomView(container, design) {
   const voltageDropBad = new Set(design.rule_checks.filter((r) => r.rule_id === "ERC-001").map((r) => r.target_tag));
   const hot = thm && thm.predicted_uncooled_temp_c > settings.max_internal_temp_c;
 
-  const bomRows = bom.map((b) => {
+  const photoCtx = { ...ctx, tenantId: project.tenant_id };
+  const withPart = bom.filter((b) => b.source !== "unselected");
+  const photos = withPart.filter((b) => b.photo_id).length;
+
+  const bomRows = bom.map((b, index) => {
     const own = b.lifecycle_status.includes("사내표준");
     return html`
       <tr>
+        ${b.source === "unselected" ? html`<td></td>` : photoCell(b, index, ctx.canEdit)}
         <td><b>${b.category}</b></td>
         <td class="mono" style="font-size:12px">${b.iec_tags.map((tag, i) => html`${i ? ", " : ""}<span class="nowrap">${tag}</span>`)}</td>
         <td>${b.manufacturer}</td>
@@ -59,12 +65,16 @@ export function renderBomView(container, design) {
             <h2 class="panel-title">${tr("Parts list", "부품표")} <span class="text-muted">${bom.length}</span></h2>
             <p class="panel-subtitle">${tr("Confirm reference parts with the maker before ordering.", "‘참고품목’은 주문 전에 제조사 자료로 형번과 단가를 확인하세요.")}</p>
           </div>
-          <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "bom_csv")}">${tr("Download parts list", "부품표 내려받기")}</a>
+          <div class="btn-row">
+            ${ctx.canEdit && withPart.length ? html`<button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr(`Add photos (${photos}/${withPart.length})`, `사진 여러 장 넣기 (${photos}/${withPart.length})`)}</button>` : ""}
+            <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "bom_csv")}">${tr("Download parts list", "부품표 내려받기")}</a>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
+                <th>${tr("Photo", "사진")}</th>
                 <th>${tr("Item", "품목")}</th>
                 <th>${tr("Tag", "태그")}</th>
                 <th>${tr("Maker", "제조사")}</th>
@@ -79,7 +89,7 @@ export function renderBomView(container, design) {
             <tbody>
               ${bomRows}
               <tr class="total-row">
-                <td colspan="7" style="text-align:right">${tr("Total before tax", "합계 (부가세 별도)")}${unpriced ? html` <span class="text-err">${tr(`${unpriced} without price not included`, `단가 없는 ${unpriced}건 제외`)}</span>` : ""}</td>
+                <td colspan="8" style="text-align:right">${tr("Total before tax", "합계 (부가세 별도)")}${unpriced ? html` <span class="text-err">${tr(`${unpriced} without price not included`, `단가 없는 ${unpriced}건 제외`)}</span>` : ""}</td>
                 <td class="num">${won(bom_total_krw)}</td>
                 <td></td>
               </tr>
@@ -201,4 +211,7 @@ export function renderBomView(container, design) {
           </div>`
       )}
     </div>`;
+
+  bindPhotos(container, bom, photoCtx);
+  container.querySelector('[data-act="photos"]')?.addEventListener("click", () => importPhotos(withPart, photoCtx).catch((err) => ctx.showToast(err.message)));
 }

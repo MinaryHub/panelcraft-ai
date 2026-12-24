@@ -202,6 +202,17 @@ export const api = {
         : `/api/catalog/custom/${encodeURIComponent(itemId)}`,
       { method: "DELETE" }
     ),
+  // Photos of real products, one per manufacturer and part number of the organization
+  getPartPhoto: async (photoId) => (await send(`/api/parts/photos/${encodeURIComponent(photoId)}`)).blob(),
+  savePartPhoto: (tenantId, manufacturer, partNumber, blob) => {
+    const fd = new FormData();
+    fd.append("file", blob, "photo.jpg");
+    fd.append("tenant_id", tenantId);
+    fd.append("manufacturer", manufacturer);
+    fd.append("part_number", partNumber);
+    return request("/api/parts/photos", { method: "POST", body: fd });
+  },
+  deletePartPhoto: (photoId) => request(`/api/parts/photos/${encodeURIComponent(photoId)}`, { method: "DELETE" }),
   templateUrl: (kind) => `/api/templates/${encodeURIComponent(kind)}`,
 
   // External / Local LLM Gateway & Copilot

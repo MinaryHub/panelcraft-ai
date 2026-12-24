@@ -97,6 +97,7 @@ from backend.models import (
     LayoutPositionsUpdateRequest,
     LlmConfig,
     LoadUnit,
+    PartPhoto,
     PasswordChangeRequest,
     Project,
     ProjectSettings,
@@ -114,6 +115,7 @@ from backend.storage import (
     clear_custom_catalog,
     create_revision,
     create_user,
+    current_photo_ids,
     delete_custom_catalog_item,
     delete_custom_macro,
     delete_project,
@@ -135,8 +137,12 @@ from backend.storage import (
     list_revisions,
     list_tenants,
     list_users,
+    part_key,
+    read_part_photo,
     record_audit_log,
+    remove_part_photo,
     save_llm_config,
+    save_part_photo,
     save_project,
     save_tenant,
     save_update_config,
@@ -294,6 +300,11 @@ def compute_full_design(
         )
         bom_total += w.total_price_krw
         next_line += 1
+
+    photos = current_photo_ids(project.tenant_id)
+    for b in bom:
+        if b.source != "unselected":
+            b.photo_id = photos.get(part_key(b.manufacturer, b.part_number), "")
 
     power_summary.reference_part_count = sum(1 for b in bom if b.source == "reference")
     rule_checks = run_design_verification(project, power_summary, load_calcs, plc_modules, plc_channels, bom)
@@ -755,7 +766,57 @@ def api_import_loads(
 
 @app.get("/api/catalog/custom", response_model=list[CustomCatalogItem])
 def api_list_custom_catalog(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[CustomCatalogItem]:
-    return list_custom_catalog(tenant_id=tenant_filter(user, tenant_id))
+    items = list_custom_catalog(tenant_id=tenant_filter(user, tenant_id))
+    photos = {tid: current_photo_ids(tid) for tid in {i.tenant_id for i in items}}
+    for i in items:
+        i.photo_id = photos[i.tenant_id].get(part_key(i.manufacturer, i.part_number), "")
+    return items
+
+
+# --- Product Photos ---
+
+MAX_PHOTO_BYTES = 2 * 1024 * 1024  # the app scales photos down before it sends them
+
+
+def _load_photo(photo_id: str, user: Optional[dict]) -> tuple[PartPhoto, bytes]:
+    found = read_part_photo(photo_id, tenant_id=tenant_filter(user, None))
+    if not found:
+        raise HTTPException(status_code=404, detail="사진을 찾을 수 없습니다.")
+    return found
+
+
+@app.post("/api/parts/photos", response_model=PartPhoto)
+def api_save_part_photo(
+    file: UploadFile = File(...),
+    tenant_id: str = Form(...),
+    manufacturer: str = Form(..., max_length=200),
+    part_number: str = Form(..., max_length=200),
+    user: CurrentUser = None,
+) -> PartPhoto:
+    actor = enforce_permission(user, "manage_catalog")
+    enforce_tenant(user, tenant_id)
+    if not part_number.strip() or part_number.strip().startswith("미선정"):
+        raise HTTPException(status_code=422, detail="형번이 정해진 품목에만 사진을 등록할 수 있습니다.")
+    raw = security.read_upload(file, MAX_PHOTO_BYTES)
+    photo = save_part_photo(tenant_id, manufacturer, part_number, security.image_type(raw), raw, uploaded_by=actor)
+    record_audit_log(tenant_id, "CATALOG", "PART_PHOTO_SAVED", f"{photo.manufacturer} {photo.part_number}", actor=actor)
+    return photo
+
+
+@app.get("/api/parts/photos/{photo_id}")
+def api_get_part_photo(photo_id: str, user: CurrentUser = None) -> Response:
+    enforce_permission(user, "read")
+    photo, content = _load_photo(photo_id, user)
+    return Response(content=content, media_type=photo.media_type)
+
+
+@app.delete("/api/parts/photos/{photo_id}")
+def api_delete_part_photo(photo_id: str, user: CurrentUser = None) -> dict[str, bool]:
+    actor = enforce_permission(user, "manage_catalog")
+    photo, _ = _load_photo(photo_id, user)
+    remove_part_photo(photo)
+    record_audit_log(photo.tenant_id, "CATALOG", "PART_PHOTO_DELETED", f"{photo.manufacturer} {photo.part_number}", actor=actor)
+    return {"deleted": True}
 
 
 @app.post("/api/import/catalog", response_model=ImportCatalogResponse)
@@ -1052,9 +1113,13 @@ def api_export(
         "layout_dxf": (export_project_layout_dxf, "application/dxf", "MountingPlate_2D.dxf"),
         "eplan_aml": (export_eplan_aml, xml, "EPLAN.aml"),
         "plcopen_xml": (export_plcopen_xml, xml, "PLCopen.xml"),
-        "dossier_html": (export_engineering_dossier_html, "text/html; charset=utf-8", "Engineering_Report.html"),
         "fat_md": (export_fat_checklist_md, "text/markdown; charset=utf-8", "FAT_Checklist.md"),
     }
+    if fmt in ("dossier_html", "package_zip"):
+        wanted = {b.photo_id for b in design.bom if b.photo_id}
+        photos = {pid: (found[0].media_type, found[1]) for pid in wanted if (found := read_part_photo(pid, tenant_id=prj.tenant_id))}
+    if fmt == "dossier_html":
+        return _file_response(export_engineering_dossier_html(design, photos), "text/html; charset=utf-8", f"{stem}_Engineering_Report.html")
     if fmt in simple:
         build, media, suffix = simple[fmt]
         return _file_response(build(design), media, f"{stem}_{suffix}")
@@ -1068,7 +1133,7 @@ def api_export(
         return _file_response(content, xml, name)
     if fmt == "package_zip":
         record_audit_log(prj.tenant_id, prj.id, "PACKAGE_EXPORTED", f"Downloaded full engineering package ZIP ({design.document_status}, {len(design.schematic_sheets)} sheets, {len(design.bom)} BOM items)", actor=actor)
-        return _file_response(export_full_package_zip(design, custom_macros=custom_macros), "application/zip", f"{stem}_Engineering_Package.zip")
+        return _file_response(export_full_package_zip(design, custom_macros=custom_macros, photos=photos), "application/zip", f"{stem}_Engineering_Package.zip")
     raise HTTPException(status_code=400, detail=f"Unsupported export format: {fmt}")
 
 
