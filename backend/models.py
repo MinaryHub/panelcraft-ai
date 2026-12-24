@@ -127,6 +127,8 @@ class CustomCatalogItem(BaseModel):
     lead_time_days: int = Field(default=3, ge=0)
     lifecycle_status: str = "Preferred (사내표준)"
     photo_id: str = Field(default="", description="Registered product photo; filled when the list is read")
+    photo_shows: str = Field(default="", description="Product in the photo if it is another size of the same series")
+    photo_page: str = Field(default="", description="Manufacturer's page the photo comes from")
 
 
 class PartPhoto(BaseModel):
@@ -140,6 +142,26 @@ class PartPhoto(BaseModel):
     size_bytes: int
     uploaded_by: str
     created_at: str
+    shows: str = Field(default="", description="Product in the photo if it is another size of the same series")
+    source_page: str = Field(default="", description="Manufacturer's page, empty for a photo a person added")
+
+
+class PartName(BaseModel):
+    manufacturer: str = Field(max_length=200)
+    part_number: str = Field(max_length=200)
+
+
+class MakerPhotosRequest(BaseModel):
+    tenant_id: str
+    parts: list[PartName] = Field(max_length=2000)
+
+
+class MakerPhotosResponse(BaseModel):
+    """What happened to each part that had no photo."""
+
+    saved: list[PartPhoto]
+    unknown: list[PartName] = Field(description="No checked address on a manufacturer's site")
+    failed: list[PartName] = Field(description="The manufacturer's site did not deliver the photo")
 
 
 class LoadCalculationResult(BaseModel):
@@ -299,6 +321,8 @@ class BomItem(BaseModel):
     lifecycle_status: str = "참고품목 (형번·단가 확인 필요)"
     source: Literal["company", "reference", "unselected", "calculated"] = "reference"
     photo_id: str = Field(default="", description="Registered product photo, empty if there is none")
+    photo_shows: str = Field(default="", description="Product in the photo if it is another size of the same series")
+    photo_page: str = Field(default="", description="Manufacturer's page the photo comes from")
 
 
 class PlcModule(BaseModel):

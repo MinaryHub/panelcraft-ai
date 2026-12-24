@@ -6,7 +6,8 @@ All notable changes to **PanelCraft AI** are documented in this file.
 The user interface was rebuilt to be simpler, and the parts list shows product photos. Calculations are the same as in 0.9.0.
 ### Added
 - **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.
-- No photos are supplied with the program. A part without a photo shows an empty field, never a substitute picture.
+- **Fill in makers' photos**: one button fetches the photos of all parts without one from the manufacturers' own sites (LS Electric, Mitsubishi Electric, Omron, Schneider Electric, Fuji Electric, Beckhoff, Rittal). A photo of another size of the same series is marked as a series photo and names the product shown; the photo dialog and the report give the source. Photos you added yourself are never replaced, and parts for which no checked photo is known are listed.
+- The photos belong to the manufacturers and are not part of the program; your server fetches them on request. A part without a photo shows an empty field, never a picture of a different kind of product.
 - Released revisions keep the photos they were released with, even if a photo is replaced or deleted later.
 ### Changed
 - The top bar has one line: project, new project, save state, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.

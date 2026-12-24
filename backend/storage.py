@@ -187,7 +187,9 @@ def _init_db(db_path: Path) -> None:
                 size_bytes INTEGER NOT NULL,
                 uploaded_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1
+                active INTEGER NOT NULL DEFAULT 1,
+                shows TEXT NOT NULL DEFAULT '',
+                source_page TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -214,6 +216,7 @@ def _migrate_columns(conn: DatabaseSession) -> None:
             "released_at": "TEXT NOT NULL DEFAULT ''",
             "design_json": "TEXT NOT NULL DEFAULT ''",
         },
+        "part_photos": {"shows": "TEXT NOT NULL DEFAULT ''", "source_page": "TEXT NOT NULL DEFAULT ''"},
     }
     for table, columns in wanted.items():
         if conn.dialect == "sqlite":
@@ -539,12 +542,13 @@ def part_key(manufacturer: str, part_number: str) -> str:
     return "|".join(" ".join(text.split()).casefold() for text in (manufacturer, part_number))
 
 
-def current_photo_ids(tenant_id: str, db_path: Path = DB_PATH) -> dict[str, str]:
-    """part_key -> id of the photo in use."""
+def current_photos(tenant_id: str, db_path: Path = DB_PATH) -> dict[str, PartPhoto]:
+    """part_key -> the photo in use."""
     conn = _connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT part_key, id FROM part_photos WHERE tenant_id = ? AND active = 1 ORDER BY created_at", (tenant_id,)
+            f"SELECT part_key, {', '.join(PartPhoto.model_fields)} FROM part_photos WHERE tenant_id = ? AND active = 1 ORDER BY created_at",
+            (tenant_id,),
         ).fetchall()
     except Exception as exc:
         if not is_missing_table(exc):
@@ -552,7 +556,7 @@ def current_photo_ids(tenant_id: str, db_path: Path = DB_PATH) -> dict[str, str]
         rows = []
     finally:
         conn.close()
-    return {r["part_key"]: r["id"] for r in rows}
+    return {r["part_key"]: PartPhoto(**{name: r[name] for name in PartPhoto.model_fields}) for r in rows}
 
 
 def _retire_photos(conn: DatabaseSession, tenant_id: str, key: str) -> None:
@@ -563,12 +567,14 @@ def _retire_photos(conn: DatabaseSession, tenant_id: str, key: str) -> None:
 
 
 def save_part_photo(
-    tenant_id: str, manufacturer: str, part_number: str, media_type: str, content: bytes, uploaded_by: str, db_path: Path = DB_PATH
+    tenant_id: str, manufacturer: str, part_number: str, media_type: str, content: bytes, uploaded_by: str,
+    shows: str = "", source_page: str = "", db_path: Path = DB_PATH,
 ) -> PartPhoto:
     """Store a photo and use it from now on for this part, instead of an earlier one."""
     photo = PartPhoto(
         id=f"PHOTO-{uuid.uuid4().hex}", tenant_id=tenant_id, manufacturer=manufacturer.strip(), part_number=part_number.strip(),
         media_type=media_type, size_bytes=len(content), uploaded_by=uploaded_by, created_at=_now(),
+        shows=shows, source_page=source_page,
     )
     key = part_key(manufacturer, part_number)
     conn = _connect(db_path)
@@ -576,10 +582,13 @@ def save_part_photo(
         _retire_photos(conn, tenant_id, key)
         conn.execute(
             """
-            INSERT INTO part_photos (id, tenant_id, part_key, manufacturer, part_number, media_type, content, size_bytes, uploaded_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO part_photos (id, tenant_id, part_key, manufacturer, part_number, media_type, content, size_bytes, uploaded_by, created_at, shows, source_page)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (photo.id, tenant_id, key, photo.manufacturer, photo.part_number, media_type, content, photo.size_bytes, uploaded_by, photo.created_at),
+            (
+                photo.id, tenant_id, key, photo.manufacturer, photo.part_number, media_type, content, photo.size_bytes, uploaded_by,
+                photo.created_at, shows, source_page,
+            ),
         )
     conn.close()
     return photo

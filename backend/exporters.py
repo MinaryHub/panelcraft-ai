@@ -11,7 +11,7 @@ from xml.dom import minidom
 from backend.engine.io_plc import build_st_program
 from backend.engine.layout import export_layout_dxf
 from backend.engine.schematic import export_dxf
-from backend.models import ComputedDesign
+from backend.models import BomItem, ComputedDesign
 from backend.version import get_app_version
 
 
@@ -384,15 +384,24 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Photos | Non
 
     sources = {pid: f"data:{media};base64,{base64.b64encode(content).decode('ascii')}" for pid, (media, content) in (photos or {}).items()}
 
-    def photo_cell(photo_id: str) -> str:
-        return f'<td class="photo"><img src="{sources[photo_id]}" alt=""></td>' if photo_id in sources else '<td class="photo">-</td>'
+    def photo_cell(b: BomItem) -> str:
+        if b.photo_id not in sources:
+            return '<td class="photo">-</td>'
+        series = f"<small>시리즈 대표<br>({_h.escape(b.photo_shows)})</small>" if b.photo_shows else ""
+        return f'<td class="photo"><img src="{sources[b.photo_id]}" alt="">{series}</td>'
+
+    owners = sorted({b.manufacturer for b in design.bom if b.photo_id in sources and b.photo_page})
+    photo_note = (
+        f"<p>제품 사진 출처: 제조사 홈페이지, © {_h.escape(', '.join(owners))}. ‘시리즈 대표’는 괄호 안 제품의 사진이며 실제 크기·단자 배치가 다를 수 있습니다.</p>"
+        if owners else ""
+    )
 
     p = design.project
     s = design.power_summary
     unpriced = sum(1 for b in design.bom if b.unit_price_krw == 0)
     unpriced_note = f", 단가 미확정 {unpriced}건 제외" if unpriced else ""
     bom_rows = "".join(
-        f"<tr><td>{b.line_no}</td>{photo_cell(b.photo_id) if sources else ''}<td>{_h.escape(b.category)}</td><td><code>{_h.escape(b.part_number)}</code></td>"
+        f"<tr><td>{b.line_no}</td>{photo_cell(b) if sources else ''}<td>{_h.escape(b.category)}</td><td><code>{_h.escape(b.part_number)}</code></td>"
         f"<td>{_h.escape(b.manufacturer)}</td><td>{_h.escape(b.spec)}</td><td>{_h.escape(BOM_SOURCE_LABEL.get(b.source, b.source))}</td>"
         f"<td style='text-align:right'>{b.quantity:g} {_h.escape(b.unit)}</td>"
         f"<td style='text-align:right'>₩{b.total_price_krw:,}</td></tr>"
@@ -415,7 +424,7 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Photos | Non
 <style>body{{font-family:sans-serif;margin:32px;color:#0f172a;font-size:13px}}h1,h2{{margin:0 0 8px}}
 table{{width:100%;border-collapse:collapse;margin:12px 0 24px}}th,td{{border:1px solid #cbd5e1;padding:6px 8px;text-align:left}}
 th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{background:#f8fafc;padding:12px;border:1px solid #cbd5e1;margin-bottom:18px}}
-.photo{{width:72px;text-align:center}}.photo img{{max-width:72px;max-height:72px;display:block;margin:auto}}tr{{break-inside:avoid}}
+.photo{{width:84px;text-align:center}}.photo small{{font-size:10px}}.photo img{{max-width:72px;max-height:72px;display:block;margin:auto}}tr{{break-inside:avoid}}
 .notes{{border:1px solid #d97706;background:#fffbeb;padding:10px 12px 10px 28px;margin:0 0 18px}}</style>
 </head><body>
 <h1>Control Panel Engineering Dossier — {_h.escape(p.name)}</h1>
@@ -435,6 +444,7 @@ th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{backg
 <table><thead><tr><th>Tag</th><th>Load</th><th>Rated A</th><th>Wire</th><th>ΔV</th><th>Breaker</th><th>EPLAN Macro</th></tr></thead><tbody>{calc_rows}</tbody></table>
 <h2>2. Unified Vendor BOM (Total: ₩{design.bom_total_krw:,}{unpriced_note})</h2>
 <table><thead><tr><th>#</th>{"<th>Photo</th>" if sources else ""}<th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Source</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
+{photo_note}
 <h2>3. Design Rule Check</h2>
 <table><thead><tr><th>Severity</th><th>Rule</th><th>Target</th><th>Title</th><th>Detail</th><th>Recommendation</th></tr></thead><tbody>{rule_rows}</tbody></table>
 </body></html>"""

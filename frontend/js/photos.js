@@ -17,10 +17,12 @@ function photoUrl(id) {
   return loaded.get(id);
 }
 
-/** Table cell for a part { photo_id, manufacturer, part_number, spec }; index points into the list given to bindPhotos. */
+const seriesText = (part) => tr(`Series photo. Product shown: ${part.photo_shows}`, `시리즈 대표 사진 · 사진 속 제품: ${part.photo_shows}`);
+
+/** Table cell for a part { photo_id, photo_shows, manufacturer, part_number, spec }; index points into the list given to bindPhotos. */
 export function photoCell(part, index, canEdit) {
   if (part.photo_id) {
-    return html`<td class="photo-cell"><button type="button" class="photo-thumb" data-photo-part="${index}" aria-label="${tr(`Photo of ${part.part_number}`, `${part.part_number} 사진 크게 보기`)}"><img data-photo="${part.photo_id}" alt="" /></button></td>`;
+    return html`<td class="photo-cell"><button type="button" class="photo-thumb" data-photo-part="${index}" aria-label="${tr(`Photo of ${part.part_number}`, `${part.part_number} 사진 크게 보기`)}"><img data-photo="${part.photo_id}" alt="" /></button>${part.photo_shows ? html`<div class="sub-text" title="${seriesText(part)}">${tr("series", "시리즈")}</div>` : ""}</td>`;
   }
   return html`<td class="photo-cell">${canEdit ? html`<button type="button" class="photo-thumb empty" data-photo-part="${index}" aria-label="${tr(`Add photo of ${part.part_number}`, `${part.part_number} 사진 넣기`)}">${tr("+ Photo", "+ 사진")}</button>` : html`<span class="text-muted">-</span>`}</td>`;
 }
@@ -76,6 +78,15 @@ async function openPhoto(part, { tenantId, canEdit, onReload, showToast }) {
         <span ${current ? "hidden" : ""}>${tr("Drop a photo here or paste it with Ctrl+V", "사진을 여기에 끌어 놓거나 Ctrl+V로 붙여넣으세요")}</span>
       </div>
       ${
+        part.photo_page
+          ? html`
+          <p class="photo-origin">
+            ${part.photo_shows ? html`<b>${seriesText(part)}</b><br />${tr("Size and terminals of the ordered type can differ.", "주문 형번과 크기·단자 배치가 다를 수 있습니다.")}<br />` : ""}
+            <a href="${part.photo_page}" target="_blank" rel="noopener noreferrer">${tr("Manufacturer's page ↗", "제조사 페이지 ↗")}</a> © ${part.manufacturer}
+          </p>`
+          : ""
+      }
+      ${
         canEdit
           ? html`
           <div class="btn-row">
@@ -118,6 +129,7 @@ async function openPhoto(part, { tenantId, canEdit, onReload, showToast }) {
       img.src = preview;
       img.hidden = false;
       box.querySelector(".photo-box span").hidden = true;
+      box.querySelector(".photo-origin")?.remove(); // it described the photo that is being replaced
       save.disabled = false;
     });
   const finish = async (message) => {
@@ -164,6 +176,35 @@ async function openPhoto(part, { tenantId, canEdit, onReload, showToast }) {
     );
   }
   box.showModal();
+}
+
+/** Photos from the manufacturers' sites for every part that has none. */
+export async function fetchMakerPhotos(parts, { tenantId, onReload, showToast, showNotice }, button) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = tr("Fetching photos…", "사진 받는 중…");
+  try {
+    const wanted = parts.filter((p) => !p.photo_id).map(({ manufacturer, part_number }) => ({ manufacturer, part_number }));
+    const { saved, unknown, failed } = await api.fetchMakerPhotos(tenantId, wanted);
+    const series = saved.filter((p) => p.shows).length;
+    if (saved.length) await onReload();
+    showToast(
+      saved.length
+        ? tr(`${saved.length} photos added, ${series} of them series photos.`, `사진 ${saved.length}장을 넣었습니다. 그중 ${series}장은 시리즈 대표 사진입니다.`)
+        : tr("No photo was added.", "넣은 사진이 없습니다.")
+    );
+    const names = (list) => list.map((p) => `${p.manufacturer} ${p.part_number}`).join(", ");
+    showNotice(
+      tr("Parts still without a photo", "아직 사진이 없는 품목"),
+      [
+        failed.length && tr(`Not received now, try again later: ${names(failed)}`, `지금 받지 못함, 나중에 다시 누르세요: ${names(failed)}`),
+        unknown.length && tr(`No checked photo on a manufacturer's site, add your own: ${names(unknown)}`, `확인된 제조사 사진 없음, 직접 넣으세요: ${names(unknown)}`),
+      ].filter(Boolean)
+    );
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
 }
 
 /** Letters and digits only: file names cannot contain every character of a part number. */

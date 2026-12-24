@@ -121,6 +121,8 @@ class SharedServerTest(unittest.TestCase):
             PANELCRAFT_ADMIN_EMAIL=ADMIN[0],
             PANELCRAFT_ADMIN_PASSWORD=ADMIN[1],
             PANELCRAFT_ORG_NAME="Org A",
+            HTTPS_PROXY="http://127.0.0.1:9",  # no internet
+            https_proxy="http://127.0.0.1:9",
         )
         cls.addClassCleanup(cls.srv.stop)
         req = cls.srv.request
@@ -373,6 +375,23 @@ class SharedServerTest(unittest.TestCase):
         self.assertEqual(current(), "")
         self.assertNotIn(b"data:image", self.call("GET", report)[1])
         self.assertIn(base64.b64encode(jpg), self.call("GET", f"{report}?revision_id={rev['id']}")[1])
+
+    def test_maker_photos_without_internet(self) -> None:
+        def fetch(parts: list[tuple[str, str]], who: tuple[str, str] = ("designer", "a")) -> tuple[int, Any]:
+            named = [{"manufacturer": m, "part_number": p} for m, p in parts]
+            return self.call("POST", "/api/parts/photos/makers", {"tenant_id": self.org_a, "parts": named}, who=who)
+
+        own = {"tenant_id": self.org_a, "manufacturer": "LS Electric", "part_number": "XGP-ACF2"}
+        jpg = b"\xff\xd8\xff\xe0own"
+        photo = self.srv.upload("/api/parts/photos", "photo.jpg", jpg, self.tokens["designer", "a"], **own)[1]
+        self.assertEqual(fetch([("LS Electric", "XGI-CPUUN")], ("viewer", "a"))[0], 403)
+        self.assertEqual(fetch([("LS Electric", "XGI-CPUUN")], ("admin", "b"))[0], 403)
+        status, result = fetch([("LS Electric", "xgp-acf2"), ("LS Electric", "XGI-CPUUN"), ("Nobody", "X-1")])
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["saved"], [])
+        self.assertEqual([p["part_number"] for p in result["failed"]], ["XGI-CPUUN"])
+        self.assertEqual([p["part_number"] for p in result["unknown"]], ["X-1"])
+        self.assertEqual(self.call("GET", f"/api/parts/photos/{photo['id']}"), (200, jpg))
 
     def test_bad_input_is_refused(self) -> None:
         for pid in ("../etc", "a b", 'x"y', ""):

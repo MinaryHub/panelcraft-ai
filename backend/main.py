@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend import security
+from backend import maker_photos, security
 from backend.auth import (
     ROLE_PERMISSIONS,
     auth_required,
@@ -97,6 +97,8 @@ from backend.models import (
     LayoutPositionsUpdateRequest,
     LlmConfig,
     LoadUnit,
+    MakerPhotosRequest,
+    MakerPhotosResponse,
     PartPhoto,
     PasswordChangeRequest,
     Project,
@@ -115,7 +117,7 @@ from backend.storage import (
     clear_custom_catalog,
     create_revision,
     create_user,
-    current_photo_ids,
+    current_photos,
     delete_custom_catalog_item,
     delete_custom_macro,
     delete_project,
@@ -237,6 +239,11 @@ def _to_user_public(row: dict) -> UserPublic:
     )
 
 
+def _attach_photo(part: BomItem | CustomCatalogItem, photos: dict[str, PartPhoto]) -> None:
+    if photo := photos.get(part_key(part.manufacturer, part.part_number)):
+        part.photo_id, part.photo_shows, part.photo_page = photo.id, photo.shows, photo.source_page
+
+
 def compute_full_design(
     project: Project,
     custom_catalog: list[CustomCatalogItem] | None = None,
@@ -301,10 +308,10 @@ def compute_full_design(
         bom_total += w.total_price_krw
         next_line += 1
 
-    photos = current_photo_ids(project.tenant_id)
+    photos = current_photos(project.tenant_id)
     for b in bom:
         if b.source != "unselected":
-            b.photo_id = photos.get(part_key(b.manufacturer, b.part_number), "")
+            _attach_photo(b, photos)
 
     power_summary.reference_part_count = sum(1 for b in bom if b.source == "reference")
     rule_checks = run_design_verification(project, power_summary, load_calcs, plc_modules, plc_channels, bom)
@@ -767,15 +774,15 @@ def api_import_loads(
 @app.get("/api/catalog/custom", response_model=list[CustomCatalogItem])
 def api_list_custom_catalog(tenant_id: Optional[str] = None, user: CurrentUser = None) -> list[CustomCatalogItem]:
     items = list_custom_catalog(tenant_id=tenant_filter(user, tenant_id))
-    photos = {tid: current_photo_ids(tid) for tid in {i.tenant_id for i in items}}
+    photos = {tid: current_photos(tid) for tid in {i.tenant_id for i in items}}
     for i in items:
-        i.photo_id = photos[i.tenant_id].get(part_key(i.manufacturer, i.part_number), "")
+        _attach_photo(i, photos[i.tenant_id])
     return items
 
 
 # --- Product Photos ---
 
-MAX_PHOTO_BYTES = 2 * 1024 * 1024  # the app scales photos down before it sends them
+MAX_PHOTO_BYTES = maker_photos.MAX_BYTES  # the app scales photos down before it sends them
 
 
 def _load_photo(photo_id: str, user: Optional[dict]) -> tuple[PartPhoto, bytes]:
@@ -801,6 +808,38 @@ def api_save_part_photo(
     photo = save_part_photo(tenant_id, manufacturer, part_number, security.image_type(raw), raw, uploaded_by=actor)
     record_audit_log(tenant_id, "CATALOG", "PART_PHOTO_SAVED", f"{photo.manufacturer} {photo.part_number}", actor=actor)
     return photo
+
+
+@app.post("/api/parts/photos/makers", response_model=MakerPhotosResponse)
+def api_fetch_maker_photos(req: MakerPhotosRequest, user: CurrentUser = None) -> MakerPhotosResponse:
+    """Photos from the manufacturers' sites for the parts that have none. A photo that is there already stays."""
+    actor = enforce_permission(user, "manage_catalog")
+    enforce_tenant(user, req.tenant_id)
+    have = current_photos(req.tenant_id)
+    parts = {key: p for p in req.parts if (key := part_key(p.manufacturer, p.part_number)) not in have}
+    known = {key: found for key, p in parts.items() if (found := maker_photos.find(p.manufacturer, p.part_number))}
+    pictures: dict[str, tuple[str, bytes]] = {}
+    for url, raw in maker_photos.fetch_all(known.values()).items():
+        try:
+            pictures[url] = security.image_type(raw), raw
+        except HTTPException:  # a web page instead of a picture
+            continue
+    have = current_photos(req.tenant_id)  # again, because someone may have added a photo during the download
+    saved = [
+        save_part_photo(
+            req.tenant_id, parts[key].manufacturer, parts[key].part_number, *pictures[found.image],
+            uploaded_by=actor, shows=found.shows, source_page=found.page,
+        )
+        for key, found in known.items()
+        if found.image in pictures and key not in have
+    ]
+    if saved:
+        record_audit_log(req.tenant_id, "CATALOG", "MAKER_PHOTOS_SAVED", f"{len(saved)} photos from manufacturers' sites", actor=actor)
+    return MakerPhotosResponse(
+        saved=saved,
+        unknown=[p for key, p in parts.items() if key not in known],
+        failed=[parts[key] for key, found in known.items() if found.image not in pictures],
+    )
 
 
 @app.get("/api/parts/photos/{photo_id}")

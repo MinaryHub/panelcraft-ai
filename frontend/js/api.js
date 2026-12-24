@@ -212,6 +212,8 @@ export const api = {
     fd.append("part_number", partNumber);
     return request("/api/parts/photos", { method: "POST", body: fd });
   },
+  /** Photos from the manufacturers' sites, fetched by the server. parts: [{ manufacturer, part_number }] */
+  fetchMakerPhotos: (tenantId, parts) => request("/api/parts/photos/makers", { method: "POST", body: JSON.stringify({ tenant_id: tenantId, parts }) }),
   deletePartPhoto: (photoId) => request(`/api/parts/photos/${encodeURIComponent(photoId)}`, { method: "DELETE" }),
   templateUrl: (kind) => `/api/templates/${encodeURIComponent(kind)}`,
 

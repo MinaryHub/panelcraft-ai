@@ -3,7 +3,7 @@
 import { api } from "../api.js";
 import { html } from "../html.js";
 import { tr } from "../i18n.js";
-import { bindPhotos, importPhotos, photoCell } from "../photos.js";
+import { bindPhotos, fetchMakerPhotos, importPhotos, photoCell } from "../photos.js";
 import { fold, isUnselected, won } from "../ui.js";
 
 const price = (n) => (n > 0 ? won(n) : html`<span class="text-err">${tr("no price", "단가 없음")}</span>`);
@@ -66,6 +66,7 @@ export function renderBomView(container, design, ctx) {
             <p class="panel-subtitle">${tr("Confirm reference parts with the maker before ordering.", "‘참고품목’은 주문 전에 제조사 자료로 형번과 단가를 확인하세요.")}</p>
           </div>
           <div class="btn-row">
+            ${ctx.canEdit && photos < withPart.length ? html`<button class="btn btn-secondary btn-sm" data-act="maker-photos" type="button">${tr("Fill in makers' photos", "제조사 사진 채우기")}</button>` : ""}
             ${ctx.canEdit && withPart.length ? html`<button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr(`Add photos (${photos}/${withPart.length})`, `사진 여러 장 넣기 (${photos}/${withPart.length})`)}</button>` : ""}
             <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "bom_csv")}">${tr("Download parts list", "부품표 내려받기")}</a>
           </div>
@@ -213,5 +214,7 @@ export function renderBomView(container, design, ctx) {
     </div>`;
 
   bindPhotos(container, bom, photoCtx);
+  const makers = container.querySelector('[data-act="maker-photos"]');
+  makers?.addEventListener("click", () => fetchMakerPhotos(withPart, photoCtx, makers).catch((err) => ctx.showToast(err.message)));
   container.querySelector('[data-act="photos"]')?.addEventListener("click", () => importPhotos(withPart, photoCtx).catch((err) => ctx.showToast(err.message)));
 }

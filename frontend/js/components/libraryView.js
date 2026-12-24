@@ -4,7 +4,7 @@ import { api } from "../api.js";
 import { askConfirm, askForm } from "../dialog.js";
 import { html } from "../html.js";
 import { t, tr } from "../i18n.js";
-import { bindPhotos, importPhotos, photoCell } from "../photos.js";
+import { bindPhotos, fetchMakerPhotos, importPhotos, photoCell } from "../photos.js";
 import { fold, startCards, won } from "../ui.js";
 
 const LOAD_TYPES = ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"];
@@ -106,6 +106,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
               ? html`
               <div class="btn-row">
                 <button class="btn btn-danger-ghost" data-act="clear" type="button">${tr("Delete all", "모두 삭제")}</button>
+                ${canEdit && parts.some((p) => !p.photo_id) ? html`<button class="btn btn-secondary btn-sm" data-act="maker-photos" type="button">${tr("Fill in makers' photos", "제조사 사진 채우기")}</button>` : ""}
                 ${canEdit ? html`<button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr("Add photos", "사진 여러 장 넣기")}</button>` : ""}
                 <a class="btn btn-secondary btn-sm" href="${api.templateUrl("catalog_csv")}">${tr("Template", "양식")}</a>
                 <button class="btn btn-primary btn-sm" data-act="import" type="button">${tr("Import Excel", "엑셀 가져오기")}</button>
@@ -133,6 +134,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
 
   const photoCtx = { tenantId, canEdit, onReload, showToast, showNotice };
   bindPhotos(container, parts, photoCtx);
+  on('[data-act="maker-photos"]', (el) => fetchMakerPhotos(parts, photoCtx, el).catch((err) => showToast(err.message)));
   on('[data-act="photos"]', () => importPhotos(parts, photoCtx).catch((err) => showToast(err.message)));
 
   on('[data-act="template"]', () => container.querySelector("[data-template]").click());

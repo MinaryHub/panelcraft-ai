@@ -619,6 +619,10 @@ table.data-table tr.total-row td {
   min-height: 0;
   object-fit: contain;
 }
+.photo-origin {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+}
 .photo-dialog {
   width: min(560px, calc(100vw - 32px));
 }
