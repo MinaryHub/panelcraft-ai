@@ -1,16 +1,17 @@
-name: CI — Test & Lint
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # also part of every release
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +35,25 @@ jobs:
         run: |
           find frontend/js -name '*.js' -print0 | xargs -0 -n1 node --check
           node --check frontend/sw.js
-          for f in desktop/*.js; do node --check "$f"; done
+          node --check desktop/main.js
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack of docker-compose.yml
+        run: |
+          sed -e 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/' -e 's/^PANELCRAFT_ADMIN_EMAIL=$/PANELCRAFT_ADMIN_EMAIL=admin@example.com/' \
+            -e 's/^PANELCRAFT_ADMIN_PASSWORD=$/PANELCRAFT_ADMIN_PASSWORD=ci-only-password/' .env.example > .env
+          docker compose up --build --wait --wait-timeout 180
+      - name: Sign in through the proxy
+        run: |
+          curl --silent --show-error --fail http://127.0.0.1/api/health
+          curl --silent --show-error --fail --output /dev/null -H 'Content-Type: application/json' \
+            -d '{"email":"admin@example.com","password":"ci-only-password"}' http://127.0.0.1/api/auth/login
+      - if: failure()
+        run: docker compose logs
 
   test:
     runs-on: ubuntu-latest

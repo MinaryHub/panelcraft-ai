@@ -20,18 +20,14 @@ def build_github_links(repo: str, version: str | None = None) -> dict[str, str]:
     ver = version or get_app_version()
     rt = get_runtime_info()
     base = f"https://github.com/{clean_repo}"
-    bug_body = urllib.parse.quote(
-        f"## Environment\n- PanelCraft AI Version: v{ver}\n- OS: {rt['os']} {rt['os_release']} ({rt['arch']})\n- Python: {rt['python_version']}\n\n## Description\n\n## Steps to Reproduce\n1. \n"
-    )
-    feat_body = urllib.parse.quote(
-        f"## Feature Summary\n\n## Control Panel / Engineering Context\n- Version: v{ver}\n"
-    )
+    # Issue forms take the ids of their fields as query parameters.
+    bug_version = urllib.parse.quote(f"{ver} ({rt['os']} {rt['os_release']} {rt['arch']}, Python {rt['python_version']})")
     return {
         "repo_url": base,
         "releases_url": f"{base}/releases",
         "issues_url": f"{base}/issues",
-        "new_bug_url": f"{base}/issues/new?template=bug_report.yml&labels=bug&body={bug_body}",
-        "new_feature_url": f"{base}/issues/new?template=feature_request.yml&labels=enhancement&body={feat_body}",
+        "new_bug_url": f"{base}/issues/new?template=bug_report.yml&version={bug_version}",
+        "new_feature_url": f"{base}/issues/new?template=feature_request.yml",
         "discussions_url": f"{base}/discussions",
         "new_discussion_url": f"{base}/discussions/new/choose",
     }

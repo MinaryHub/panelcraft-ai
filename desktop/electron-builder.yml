@@ -4,51 +4,45 @@ copyright: Copyright © 2026 PanelCraft AI Contributors
 
 directories:
   output: ../dist/desktop
-  buildResources: build
 
 files:
   - main.js
-  - preload.js
-  - build/**/*
 
 extraResources:
-  - from: ../dist/backend
+  - from: ../dist/backend/panelcraft-backend
     to: backend
-    filter:
-      - "**/*"
+  - from: ../assets/icons/icon-256.png
+    to: icon.png
 
 publish:
   - provider: github
-    owner: knoxxr
+    owner: MinaryHub
     repo: panelcraft-ai
 
+# No spaces: GitHub renames such files, and the updater would not find them.
+# Without an architecture here, each runner builds for its own: the bundled server is a native program.
+artifactName: PanelCraft-AI-${version}-${os}-${arch}.${ext}
+
 win:
-  icon: build/icon.ico
-  target:
-    - target: nsis
-      arch: [x64]
-    - target: portable
-      arch: [x64]
+  icon: ../assets/icons/icon.ico
+  target: [nsis, portable]
 
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
-  createStartMenuShortcut: true
+  artifactName: PanelCraft-AI-${version}-win-${arch}-setup.${ext}
+
+portable:
+  artifactName: PanelCraft-AI-${version}-win-${arch}-portable.${ext}
 
 mac:
-  icon: build/icon.png
+  icon: ../assets/icons/icon-1024.png
   category: public.app-category.developer-tools
-  target:
-    - target: dmg
-      arch: [arm64, x64]
+  target: [dmg]
 
 linux:
-  icon: build/icon.png
+  icon: ../assets/icons/icon-512.png
   maintainer: PanelCraft AI Contributors <dev@panelcraft.ai>
-  category: Development;Engineering
-  target:
-    - target: AppImage
-      arch: [x64]
-    - target: deb
-      arch: [x64]
+  category: Engineering
+  syncDesktopName: true
+  target: [AppImage, deb]

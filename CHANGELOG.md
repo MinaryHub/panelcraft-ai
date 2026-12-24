@@ -2,6 +2,39 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.9.0] - 2026-12-24
+### Before you update
+- **Servers now require a sign-in.** With PostgreSQL, `PANELCRAFT_ENV=production` or `PANELCRAFT_AUTH_REQUIRED=true` every request needs an account. Set `PANELCRAFT_ADMIN_EMAIL` and `PANELCRAFT_ADMIN_PASSWORD` to create the first administrator. Demo accounts work only on the local computer.
+- **Everyone has to sign in again.** Published example values are no longer accepted as `PANELCRAFT_JWT_SECRET`. Without the setting a random key is created and kept in the database.
+- **`docker compose` needs `POSTGRES_PASSWORD` in `.env`**, and its application service is now called `api`.
+- **Results change.** Corrected calculations can select other parts than version 0.8. Compare existing projects before you build from them.
+- **Import and copilot**: a specification without any load is now an error. Earlier versions created an invented example design.
+
+### Security
+- Projects, parts, macros, AI settings, revisions and MCP tools are isolated by organization, and every change is checked against the role of the user.
+- Failed sign-ins are limited, disabled accounts lose access at once, and changing the password ends other sessions.
+- All project texts are escaped in the interface, drawings, reports and spreadsheets. A strict content security policy is active.
+- AI keys are never sent back to the browser. Servers refuse AI addresses in their private network unless the operator allows them.
+- The container runs without root rights and with a read-only file system.
+
+### Engineering
+- When no catalog part is large enough, the design reports it as an error. It no longer takes a part that is too small.
+- Corrected short-circuit currents, breaking capacity checks, selectivity, transformer and 24 V supply sizing, enclosure surface and cooling selection.
+- PLC addresses follow the notation of each vendor. Structured Text and PLCopen XML use the real symbols of the project.
+- New drawings for power, safety and I/O with consistent device tags, and a layout with clearances, several enclosure sections and wire lengths in the bill of materials.
+- Documents in Korean or English, chosen for each project.
+
+### Interface
+- New interface with keyboard operation and phone layout, a sign-in page, member management, undo for deleted loads and a warning when somebody else changed the project.
+- Messages of the server and of file imports in English and Korean.
+- Links lead to a project and step, and the back button works.
+
+### Desktop, Android and releases
+- The desktop app keeps projects in the user folder. Earlier versions could lose them when the app was closed.
+- The desktop app starts only once, reports a server that does not start, and stops the server when it quits.
+- Separate macOS installers for Apple silicon and Intel. The Android app connects to your server and shares exported files.
+- Releases are tested first and created as drafts with checksums.
+
 ## [0.8.0] - 2026-11-27
 ### Added
 - **Model Context Protocol (MCP) Server — Stdio & Streamable HTTP (`2025-03-26` / `2024-11-05`)**:

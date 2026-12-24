@@ -1,0 +1,8 @@
+# Only what the image needs
+*
+!requirements.txt
+!VERSION
+!CHANGELOG.md
+!backend
+!frontend
+**/__pycache__

@@ -1,12 +1,12 @@
+# Server with PostgreSQL behind nginx. Copy .env.example to .env and set the passwords first.
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: panelcraft-ai-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-panelcraft}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-panelcraft_secret}
-      POSTGRES_DB: ${POSTGRES_DB:-panelcraft}
+      POSTGRES_USER: panelcraft
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: panelcraft
     volumes:
       - panelcraft_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,34 +15,33 @@ services:
       timeout: 5s
       retries: 5
 
-  panelcraft-api:
+  api:
     build: .
-    container_name: panelcraft-ai-saas
     restart: unless-stopped
-    env_file:
-      - .env
+    env_file: .env
     environment:
-      - PANELCRAFT_DB_PATH=/data/panelcraft.db
-      - DATABASE_URL=${DATABASE_URL:-postgresql://panelcraft:panelcraft_secret@postgres:5432/panelcraft}
-    volumes:
-      - panelcraft_data:/data
+      DATABASE_URL: postgresql://panelcraft:${POSTGRES_PASSWORD}@postgres:5432/panelcraft
+      # Only nginx can reach this container, and it always sets the client address itself.
+      FORWARDED_ALLOW_IPS: "*"
     depends_on:
       postgres:
         condition: service_healthy
-    expose:
-      - "8000"
+    expose: ["8000"]
+    read_only: true
+    tmpfs: [/tmp, /data]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
-  nginx:
-    image: nginx:1.27-alpine
-    container_name: panelcraft-ai-proxy
+  proxy:
+    image: nginx:1.28-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
+      - "${HTTP_PORT:-80}:80"
     volumes:
       - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
-      - panelcraft-api
+      api:
+        condition: service_healthy
 
 volumes:
-  panelcraft_data:
   panelcraft_pgdata:

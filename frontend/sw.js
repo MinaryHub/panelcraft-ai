@@ -2,7 +2,7 @@
  * Keeps the interface available when the connection drops and makes the app installable.
  * Always asks the network first. Project data (/api, /mcp) is never stored.
  */
-const CACHE_NAME = "panelcraft-ai-v0.8.0";
+const CACHE_NAME = "panelcraft-ai-v0.9.0";
 const SHELL = [
   "/",
   "/manifest.json",

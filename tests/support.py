@@ -54,7 +54,9 @@ class ApiTestCase(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         kept = {k: v for k, v in os.environ.items() if not k.startswith("PANELCRAFT_") and k != "DATABASE_URL"}
-        values = {**kept, "PANELCRAFT_DB_PATH": str(Path(folder.name) / "test.db"), **self.environment}
+        database = Path(folder.name) / "test.db"
+        self.prepare_database(database)
+        values = {**kept, "PANELCRAFT_DB_PATH": str(database), **self.environment}
         if TEST_DATABASE_URL:
             reset_postgres(TEST_DATABASE_URL)
             values["DATABASE_URL"] = TEST_DATABASE_URL
@@ -70,6 +72,9 @@ class ApiTestCase(unittest.TestCase):
         started = self.client()
         started.__enter__()
         self.addCleanup(started.__exit__, None, None, None)
+
+    def prepare_database(self, path: Path) -> None:
+        """Called before the app starts for the first time."""
 
     def client(self, host: str = "203.0.113.9", base_url: str = "http://panel.example") -> TestClient:
         return TestClient(self.app, base_url=base_url, client=(host, 50000), raise_server_exceptions=False)

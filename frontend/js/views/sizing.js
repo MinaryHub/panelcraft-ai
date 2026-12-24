@@ -32,7 +32,7 @@ function powerPanel({ project, power_summary: s }) {
       [tr("Connected / demand power", "설비 용량 / 수용 용량"), html`${s.total_connected_kw} kW / <strong>${s.total_demand_kw} kW</strong>`],
       [tr("Rated / demand current", "정격 전류 / 수용 전류"), html`${s.total_rated_current_a} A / <strong>${s.total_demand_current_a} A</strong>`],
       [tr("Main breaker (-Q0)", "주 차단기 (-Q0)"), html`<strong>${s.main_breaker_part}</strong> (${s.main_breaker_rating_a} A, ${icu(s.main_breaker_icu_ka)})`],
-      [tr("Panel short-circuit rating (SCCR)", "제어반 단락 정격 (SCCR)"), s.panel_sccr_ka ? `${s.panel_sccr_ka} kA` : unknown()],
+      [tr("Lowest breaker capacity (Icu)", "차단기 최소 차단용량 (Icu)"), s.panel_sccr_ka ? `${s.panel_sccr_ka} kA` : unknown()],
       [tr("Main cable", "인입 케이블"), html`<strong>${wireSize(s.main_wire_sq, s.main_wire_parallel)}</strong> (${s.main_wire_awg}, Iz ${s.main_wire_ampacity_a} A)`],
       [tr("Step-down transformer (-T1)", "강압 변압기 (-T1)"), s.transformer_part ? html`<strong>${s.transformer_part}</strong> (${s.transformer_kva} kVA, ${s.transformer_phases}~)` : tr("Not required", "불필요")],
       [tr("24 V DC supply", "DC 24V 전원"), html`<strong>${s.smps_count > 1 && `${s.smps_count}× `}${s.smps_selected_part}</strong> (${s.total_dc24v_current_a} / ${s.smps_capacity_a} A, ${smpsLoad} %)`],
@@ -68,7 +68,7 @@ function selectivityPanel({ power_summary: s }) {
     title: tr("Short circuit and selectivity (IEC 60909)", "단락전류 및 보호협조 (IEC 60909)"),
     subtitle: tr(
       `Main busbar: Ik3 ${s.ik3_main_ka} kA, peak ${s.ip_peak_ka} kA, minimum Ik1 ${s.ik1_min_ka} kA`,
-      `주모선: Ik3 ${s.ik3_main_ka} kA, 최대 비대칭 ${s.ip_peak_ka} kA, 최소 Ik1 ${s.ik1_min_ka} kA`,
+      `주모선: Ik3 ${s.ik3_main_ka} kA, 피크 ${s.ip_peak_ka} kA, 최소 Ik1 ${s.ik1_min_ka} kA`,
     ),
     content: table(
       [

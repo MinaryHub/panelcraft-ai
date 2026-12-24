@@ -271,13 +271,14 @@ class TestPanelCraftEngine(unittest.TestCase):
         from backend.updater import build_github_links
         from backend.version import get_app_version, is_newer_version, read_changelog_entries
 
-        self.assertEqual(get_app_version(), "0.8.0")
+        changelog = read_changelog_entries()
+        self.assertEqual(changelog[0]["version"], get_app_version())
         self.assertTrue(is_newer_version("0.9.0", "0.8.0"))
         self.assertFalse(is_newer_version("0.8.0", "0.8.0"))
-        self.assertGreaterEqual(len(read_changelog_entries()), 8)
+        self.assertGreaterEqual(len(changelog), 9)
 
         links = build_github_links("myorg/panelcraft-ai", "0.8.0")
-        self.assertIn("issues/new", links["new_bug_url"])
+        self.assertIn("issues/new?template=bug_report.yml&version=0.8.0", links["new_bug_url"])
         self.assertIn("discussions", links["discussions_url"])
 
         with tempfile.TemporaryDirectory() as tmp:

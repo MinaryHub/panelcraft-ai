@@ -198,7 +198,7 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary)
         shown_en = f"The {sccr} kA shown is the lowest breaker rating." if sccr else "The rating of at least one breaker is unknown."
         checks.add(
             "UL-001", "WARNING", "ERC", "UL 508A Supplement SB", "=A1+P1",
-            Text("SCCR 별도 평가 필요", f"{shown_ko} 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 SB4.2 표의 기본값을 적용합니다."),
+            Text("SCCR 별도 평가 필요", f"{shown_ko} 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 표 SB4.1의 기본값을 적용합니다."),
             Text("SCCR needs a separate evaluation", f"{shown_en} Contactors, drives and other power components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure. Unmarked components take the default values of Table SB4.1."),
         )
 

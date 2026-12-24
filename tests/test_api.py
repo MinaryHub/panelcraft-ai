@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import unittest
 import zipfile
+from contextlib import closing
+from pathlib import Path
 
 from backend import config
 from backend.security import encode_token
-from tests.support import PASSWORD, ApiTestCase, ServerTestCase
+from tests.support import PASSWORD, TEST_DATABASE_URL, ApiTestCase, ServerTestCase
 
 
 class LocalWorkspaceTest(ApiTestCase):
@@ -269,6 +272,35 @@ class ProjectApiTest(ApiTestCase):
                 self.assertTrue(call("switch_panel_vendor_or_standard", project_id="PRJ-BAT01", **arguments)["isError"])
         self.assertEqual(self.http.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code, 202)
         self.assertEqual(self.http.post("/mcp", content=b"{").status_code, 400)
+
+
+@unittest.skipIf(TEST_DATABASE_URL, "The old database is an SQLite file")
+class UpgradeTest(ApiTestCase):
+    """The data of version 0.8.0 stays usable."""
+
+    def prepare_database(self, path: Path) -> None:
+        script = Path(__file__).with_name("fixtures") / "v0.8.0.sql"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(script.read_text(encoding="utf-8"))
+
+    def test_old_data_is_kept(self) -> None:
+        client = self.local_client()
+        (project,) = client.get("/api/projects").json()
+        self.assertEqual((project["name"], len(project["loads"])), ("Edited in 0.8", 2))
+        url = f"/api/projects/{project['id']}"
+
+        design = client.get(f"{url}/design").json()
+        placed = {c["tag"]: (c["x_mm"], c["y_mm"]) for c in design["panel_layout"]["components"]}
+        self.assertEqual(placed["-Q0"], (200, 90))
+
+        (revision,) = client.get(f"{url}/revisions").json()
+        self.assertEqual(revision["version_tag"], "Rev.A")
+        self.assertEqual(client.post(f"{url}/revisions/{revision['id']}/restore").status_code, 200)
+
+        tenant = {"tenant_id": project["tenant_id"]}
+        self.assertEqual(len(client.get("/api/catalog/custom", params=tenant).json()), 5)
+        self.assertEqual([m["name"] for m in client.get("/api/macros/custom", params=tenant).json()], ["Own macro"])
+        self.assertEqual(client.get("/api/llm/config", params=tenant).json()["model"], "llama3")
 
 
 if __name__ == "__main__":

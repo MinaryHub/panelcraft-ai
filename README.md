@@ -1,30 +1,89 @@
-<p align="center">
-  <img src="assets/icons/icon-256.png" alt="PanelCraft AI Icon" width="110" />
-</p>
-
+<p align="center"><img src="assets/icons/icon-256.png" alt="" width="96" /></p>
 <h1 align="center">PanelCraft AI</h1>
+<p align="center">Design automation for industrial control panels.<br />One load list becomes sizing, bill of materials, PLC I/O, schematics and panel layout.</p>
 
-<p align="center">
-  <strong>B2B Cloud SaaS Control Panel SSOT Design Automation Platform (v0.8.0)</strong><br />
-  MCP Server (Stdio &amp; HTTP) · IEC 60909 Short-Circuit &amp; Selectivity · IEC 60890 Thermal · EPLAN .ema Editor · Multi-Tenant RBAC · 2D Drag-and-Drop
-</p>
+![Sizing and bill of materials](screenshots/02_sizing_and_bom_en.png)
 
----
+> **Engineering responsibility.** PanelCraft AI assists a qualified engineer and does not replace one. Check every calculation, part number, dimension and safety function before you build a panel. See [Limits](#limits).
 
-## Key Capabilities
+## What it does
 
-- **Model Context Protocol (MCP) Server — Stdio & Streamable HTTP (`v0.8.0`)**: Connect Claude Desktop, Cursor, Windsurf, VS Code, or Antigravity directly to PanelCraft AI via `python3 -m backend.mcp_server` (Stdio) or `POST /mcp` (Streamable HTTP) with **12 engineering tools**, **7 `panelcraft://` resources**, **3 engineering prompts**, RBAC token enforcement, and an in-app **MCP Tool Playground**.
-- **IEC 60909 Short-Circuit, Breaker Selectivity & IEC 60890 Precision Thermal (`v0.7.0`)**: Prospective 3-phase fault current ($I''_{k3}$), peak $i_p$, main/branch $I_{cu}$ breaking check (`ERC-005`), upstream/downstream selectivity matrix (`TOTAL`/`PARTIAL`/`NON-SEL`, `ERC-006`), and IEC 60890 effective enclosure dissipation ($A_e$, $P_{\text{nat}}$, uncooled vs cooled temperature, automatic Rittal TopTherm Fan / Blue e+ Panel AC BOM sizing).
-- **Company EPLAN Electric P8 `.ema` Macro Library Editor & XML Exporter (`v0.7.0`)**: Manage tenant-scoped `.ema` macro paths, Variants (`A–P`), and Placeholder Object variables; auto-applied across EPLAN AML, schematics, standalone `.ema` XML export (`<EplanPxfRoot>` / `<O117>` / `<ValueSet>`), and Full Engineering ZIP (`EPLAN/macros/*.ema`).
-- **Multi-Tenant B2B Cloud SaaS, JWT Auth & 4-Role RBAC (`v0.6.0`)**: Organization workspaces (`Org`), PBKDF2-SHA256 + HS256 JWT authentication, 4-role RBAC (`admin`, `reviewer`, `designer`, `viewer`) enforced on mutations and `Released` revision approvals, audit trail, and unified **SQLite / PostgreSQL (`DATABASE_URL`)** database adapter with Docker Compose.
-- **Interactive 2D Mounting Plate Drag-and-Drop, Collision & Wire BOM (`v0.6.0`)**: 10mm grid-snapped SVG Drag-and-Drop placement with persisted coordinates, real-time collision (`LAY-001`), plate boundary (`LAY-002`), and drive thermal clearance (`LAY-003`) alerts synced to Rule Checks, Thermal Heatmap overlay, 1:1 mm DXF, and **Manhattan duct-routed Panel Internal Wire length estimation** automatically injected into the Unified BOM (`M`).
-- **Deterministic Electrical Sizing, 7 Electrical Vendors, 6 PLC Vendors & Multi-Sheet Schematics**: UL 508A / IEC 60204-1 / KS C IEC 60364, step-down transformer sizing, PLCopen TC6 XML, auto-paginated schematics & multi-sheet DXF, Excel/CSV & PDF RFP LLM Gateway, and GitHub Auto-Update + Issues/Discussions.
+| Step | Result |
+| --- | --- |
+| **Specification** | Load list by hand, from Excel or CSV, from a text or PDF specification, or from circuit macros |
+| **Sizing** | Currents, wires with voltage drop, breakers, contactors, drives, transformer, 24 V supply; short circuit (IEC 60909) and selectivity; enclosure temperature and cooling (IEC 60890) |
+| **Bill of materials** | Parts of 7 vendors with reference prices; your company parts come first |
+| **PLC** | Rack, native addresses and I/O list for 6 PLC families; IEC 61131-3 Structured Text, PLCopen XML, interlock and alarm code |
+| **Schematics** | Power, safety and I/O sheets as SVG and DXF; AutomationML and parts list for EPLAN |
+| **Panel layout** | Mounting plate to scale with drag and drop, collision and clearance checks, heat view, wire lengths, DXF 1:1 |
+| **Checks** | Electrical, PLC and layout rules for IEC 60204-1, UL 508A and KS C IEC 60364; FAT/SAT checklist |
+| **Revisions** | Snapshots, comparison, release approval and restore |
 
----
+The interface is in English and Korean. Each project sets the language of its documents.
 
-## MCP (Model Context Protocol) Integration
+The calculations are deterministic and work offline. A language model is optional: it only reads specifications and drafts interlock code.
 
-PanelCraft AI exposes its full electrical control-panel SSOT engine via **MCP (`2025-03-26` / `2024-11-05`)**:
+## Start
+
+### On your computer
+
+Python 3.11 or later:
+
+```bash
+pip install -r requirements.txt
+uvicorn backend.main:app
+```
+
+Open <http://127.0.0.1:8000>. This is a **local workspace**: example projects, an SQLite file, and no sign-in. Requests from other computers must sign in.
+
+### As a server for a team
+
+```bash
+cp .env.example .env      # set POSTGRES_PASSWORD and the first administrator
+docker compose up -d --build
+```
+
+This starts PostgreSQL, the application and nginx on port 80. Everyone must sign in, and no example data is created.
+
+- **HTTPS**: put `fullchain.pem` and `privkey.pem` into `deploy/certs/` and run
+  `docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build`. Use HTTPS on every network you do not fully control.
+- **Backup**: `docker compose exec postgres pg_dump -U panelcraft panelcraft > backup.sql`. The backup contains the AI keys of the organizations and the signing key of the sessions, so store it safely.
+- **Settings**: [.env.example](.env.example) explains all of them.
+
+Each organization sees only its own projects, parts and macros. The roles are:
+
+| Role | May |
+| --- | --- |
+| Viewer | read and export |
+| Designer | also edit projects, parts and macros |
+| Reviewer | also release and restore revisions |
+| Administrator | also manage members, the organization and the AI engine |
+
+### Desktop app
+
+Windows, macOS and Linux installers are on the [releases page](https://github.com/MinaryHub/panelcraft-ai/releases). They contain everything and keep the projects in your user folder. The installers are not code-signed, so Windows and macOS show a warning.
+
+To build one for the system you are on (Node.js 22 or later):
+
+```bash
+pip install -r requirements.txt -r packaging/requirements.txt
+pyinstaller --clean --noconfirm --distpath dist/backend packaging/panelcraft-backend.spec
+cd desktop && npm ci && npm run dist:linux   # or dist:win, dist:mac
+```
+
+### Android
+
+Open your server in Chrome and choose **Install app**. For a native app (Node.js 24, JDK 21 and the Android SDK):
+
+```bash
+cd mobile && npm ci && npm run android:add && npm run android:debug
+```
+
+The app asks for the address of your server. The server needs HTTPS and `PANELCRAFT_CORS_ORIGINS=https://localhost`.
+
+## Connect an AI assistant (MCP)
+
+The MCP server gives assistants 12 tools, for example to create a project from a specification, change loads, run the checks and export files. For the projects on this computer:
 
 ```json
 {
@@ -38,72 +97,38 @@ PanelCraft AI exposes its full electrical control-panel SSOT engine via **MCP (`
 }
 ```
 
-Or connect remotely via **Streamable HTTP** (`POST http://<host>:8000/mcp` with optional `Authorization: Bearer <JWT>`).
+A server offers the same tools at `POST /mcp` with the header `Authorization: Bearer <token>`. They have the rights of the signed-in user. **Settings › MCP server** shows the configuration and lets you try each tool.
 
----
+## Limits
 
-## Screenshots
+- **Part numbers** are partly generated from the numbering scheme of the vendor. Those lines are marked *Confirm part number*.
+- **Dimensions, heat losses and prices** are typical values, not data sheet values.
+- **Missing parts**: when no part of the catalog is large enough, the design says so instead of choosing a smaller one. Such a project cannot be released.
+- **UL 508A**: the panel SCCR needs a separate evaluation. The value shown is the lowest breaker rating.
+- **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2.
+- **EPLAN**: import the AutomationML file and the parts list. The `.ema` export is an XML description of the placeholders, not a native EPLAN macro.
+- **LS Electric analog modules**: compare the addresses with the module manual.
+- **AI keys** are stored in the database without encryption. Protect the database and its backups.
 
-| Specs & Excel/Catalog Import (EN) | Interactive 2D Drag-and-Drop Layout & Wire BOM |
-| :---: | :---: |
-| ![Specs & Import](screenshots/01_specs_and_import_en.png) | ![2D Mounting Plate](screenshots/05_mounting_plate_2d_layout_en.png) |
+## Development
 
-| IEC 60909 / 60890 Sizing & BOM | MCP Server & Live Tool Playground |
-| :---: | :---: |
-| ![Sizing & BOM](screenshots/02_sizing_and_bom_en.png) | ![MCP Playground](screenshots/09_mcp_server_playground_en.png) |
-
----
-
-## Cross-Platform & Cloud SaaS Deployment
-
-### 1. Local Web Server or Cloud Docker Compose (PostgreSQL 16 + FastAPI)
 ```bash
-# Local (SQLite)
-pip install -r requirements.txt
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
-
-# Cloud SaaS (PostgreSQL 16 + FastAPI)
-docker compose up -d
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -t .
+ruff check . && mypy
 ```
 
-### 2. Desktop Installers — Windows (`.exe`/`.msi`), macOS (`.dmg`), Linux (`.AppImage`/`.deb`)
-```bash
-# Bundle embedded Python backend binary
-pip install pyinstaller
-pyinstaller --clean --distpath dist/backend packaging/panelcraft-backend.spec
+The tests use SQLite. Set `TEST_DATABASE_URL` to run the API tests on PostgreSQL. They **erase** that database, so its name has to end with `_test`.
 
-# Build platform installer with Electron + Auto-Updater
-cd desktop
-npm install
-npm run dist:win    # Windows NSIS (.exe) & MSI
-npm run dist:mac    # macOS (.dmg arm64 + x64)
-npm run dist:linux  # Linux (.AppImage + .deb)
-```
+| Path | Content |
+| --- | --- |
+| `backend/engine/` | Calculations, PLC, schematics, layout, rules |
+| `backend/pipeline.py` | Runs the engines in order for one project |
+| `backend/api/`, `backend/auth.py` | REST API and access rules |
+| `backend/mcp_server.py` | MCP tools |
+| `frontend/js/views/` | One module for each step; no build step and no dependencies |
+| `desktop/`, `mobile/`, `packaging/`, `deploy/` | Installers and server setup |
 
-### 3. Android Installer (`.apk` / `.aab`) & PWA
-- **PWA**: Open PanelCraft AI in Chrome on Android and tap **Install App** (`manifest.json` + `sw.js`).
-- **Native Android APK/AAB (Capacitor)**:
-```bash
-cd mobile
-npm install
-npm run cap:add:android
-npm run android:apk   # or npm run android:aab
-```
+**Release**: run `python3 scripts/bump_version.py <version>`, add the changes to [CHANGELOG.md](CHANGELOG.md), commit, and push the tag `v<version>`. The workflow tests, builds all installers and creates a draft release.
 
-### 4. Automated GitHub Releases & Version Bumping
-```bash
-python3 scripts/bump_version.py 0.4.0
-git tag v0.4.0 && git push origin v0.4.0
-```
-Pushing a `v*.*.*` tag automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and attach Windows, macOS, Linux, and Android installers to GitHub Releases.
-
----
-
-## Community (Issues & Discussions)
-- **Bug Reports & Feature Requests**: Use the **Community ▾** menu inside the app or open an issue via `.github/ISSUE_TEMPLATE/`.
-- **Questions, Standards & Ideas**: Join **GitHub Discussions** directly from the app header.
-
-## Running Tests
-```bash
-python3 -m unittest discover -s tests -v
-```
+Questions and problems: [discussions](https://github.com/MinaryHub/panelcraft-ai/discussions) and [issues](https://github.com/MinaryHub/panelcraft-ai/issues).

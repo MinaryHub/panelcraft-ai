@@ -266,16 +266,16 @@ textarea.input { resize: vertical; }
 .data-table thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-subtle); font-size: 12px; font-weight: 700; color: var(--ink-secondary); white-space: nowrap; }
 .data-table tbody tr:hover { background: var(--bg-subtle); }
 .data-table .num { text-align: right; font-family: var(--font-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.data-table thead .num { font-family: inherit; font-size: 12px; }
+.data-table thead :is(.num, .mono) { font-family: inherit; font-size: 12px; }
 .data-table td.mono { font-size: 12.5px; }
 .data-table td.small { min-width: 300px; font-size: 11.5px; }
 .data-table .empty { padding: 26px; text-align: center; color: var(--ink-muted); }
-.data-table:has(.input-inline) :is(th, td) { padding: 3px 6px; }
+.data-table:has(.input-inline) :is(th, td) { padding: 3px 4px; }
 .data-table:has(.input-inline) th { padding-block: 7px; }
-.data-table input.num { min-width: 64px; }
-.data-table input.input-inline:not(.num, [type="checkbox"]) { min-width: 118px; }
-.data-table input[data-field="name"] { min-width: 190px !important; }
-.data-table select.input-inline { min-width: 112px; }
+.data-table input.num { min-width: 52px; }
+.data-table input.input-inline:not(.num, [type="checkbox"]) { min-width: 104px; }
+.data-table input[data-field="name"] { min-width: 170px !important; }
+.data-table select.input-inline { min-width: 98px; }
 .data-table tfoot td { position: sticky; bottom: 0; background: var(--bg-subtle); border-top: 2px solid var(--border-strong); font-weight: 700; }
 .facts th { width: 42%; font-weight: 500; color: var(--ink-secondary); }
 
