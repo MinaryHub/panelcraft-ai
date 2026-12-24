@@ -130,7 +130,7 @@ npm run android:apk   # or npm run android:aab
 python3 scripts/bump_version.py 0.10.0
 git tag v0.10.0 && git push origin v0.10.0
 ```
-Pushing a `v*.*.*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it checks that the tag matches `VERSION`, builds Windows, macOS, Linux and Android packages (signed when the signing secrets are configured) and attaches them with `SHA256SUMS.txt`.
+Pushing a `v*.*.*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it checks that the tag matches `VERSION`, builds Windows, macOS, Linux and Android packages (signed when the signing secrets are configured) and attaches them with `SHA256SUMS.txt`. Windows, Linux and Android are required; macOS is optional, because GitHub's hosted macOS (arm64) runners are often unavailable. If the macOS build fails or never starts, the release is still published, with a warning on the run. Use **Re-run failed jobs** on that run to build macOS and add its files, plus an updated `SHA256SUMS.txt`, to the same release.
 
 ---
 

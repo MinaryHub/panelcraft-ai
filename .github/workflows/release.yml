@@ -205,7 +205,11 @@ jobs:
   publish-release:
     name: Publish GitHub release
     needs: [build-desktop, build-android]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Publish even when the macOS leg fails or never gets a runner (hosted macOS arm64 capacity is
+    # often exhausted): Windows, Linux and Android must be present (checked below), macOS is optional.
+    # To add macOS later, use "Re-run failed jobs" on this run: the macOS build and this job run again
+    # and the same release is updated with the macOS files and a new SHA256SUMS.txt.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -215,17 +219,40 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Check required installers (macOS optional)
+        working-directory: release-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ls -l
+          missing=0
+          need() {
+            local label="$1"; shift
+            if (( $# == 0 )); then echo "::error::Missing ${label} — not publishing."; missing=1; else echo "ok: ${label}: $*"; fi
+          }
+          need "Windows installer" PanelCraft-AI-Setup-*.exe
+          need "Windows auto-update metadata (latest.yml)" latest.yml
+          need "Linux AppImage" *.AppImage
+          need "Linux .deb" *.deb
+          need "Linux auto-update metadata (latest-linux.yml)" latest-linux.yml
+          need "Android package" *-android-*.apk *-android-*.aab
+          (( missing == 0 )) || exit 1
+          mac=( *.dmg latest-mac.yml )
+          if (( ${#mac[@]} < 2 )); then
+            echo "::warning::macOS build is missing (job result: ${{ needs.build-desktop.result }}). Publishing Windows, Linux and Android now; use 'Re-run failed jobs' on this run to add the macOS files to the same release."
+          fi
       - name: Generate SHA-256 checksums
         working-directory: release-artifacts
         run: |
           set -euo pipefail
-          ls -l
           sha256sum -- * | grep -v ' SHA256SUMS.txt$' > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create GitHub release
+      - name: Create or update GitHub release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
+          overwrite_files: true # a re-run replaces SHA256SUMS.txt and adds the macOS files
           files: release-artifacts/*
