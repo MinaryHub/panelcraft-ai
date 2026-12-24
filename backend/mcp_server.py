@@ -1,42 +1,48 @@
-"""PanelCraft AI — Model Context Protocol (MCP) Server (JSON-RPC 2.0, Stdio + Streamable HTTP).
+"""Model Context Protocol server: JSON-RPC 2.0 over stdio and over HTTP (POST /mcp).
 
-Implements MCP 2025-03-26 / 2024-11-05 with zero external SDK dependencies:
-- 12 Industrial Control Panel SSOT Engineering Tools (sizing, IEC 60909/60890, BOM, PLC I/O, 2D layout, EPLAN export)
-- Live MCP Resources & Resource Templates (panelcraft://...)
-- Engineering Prompt Templates (RFP design, compliance audit, vendor quote comparison)
+Every tool and resource runs with the rights of a :class:`Principal`, exactly like the REST API.
+The stdio transport is started by the person who owns the local workspace:
 
-Usage (Stdio transport for Claude Desktop, Cursor, Windsurf, VS Code, Antigravity):
     python3 -m backend.mcp_server
-
-Usage (Streamable HTTP transport):
-    Mounted on FastAPI at POST /mcp (and discovery at GET /mcp)
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import uuid
-from typing import Any, Optional
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Optional, get_args
 
-from backend.auth import enforce_permission
-from backend.engine.copilot import generate_interlock_code, parse_nl_spec
-from backend.engine.macros import STANDARD_MACROS, generate_eplan_ema_xml, instantiate_macro_units
-from backend.exporters import (
-    export_bom_csv,
-    export_eplan_aml,
-    export_eplan_parts_csv,
-    export_fat_checklist_md,
-    export_io_csv,
-    export_plcopen_xml,
-    export_project_dxf,
-    export_terminals_csv,
-    export_wire_labels_csv,
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from backend.auth import LOCAL_PRINCIPAL, Principal
+from backend.engine.calculator import POWER_SYSTEM_SPECS
+from backend.engine.copilot import DC_LOADS, SpecNotUnderstoodError, generate_interlock_code, parse_nl_spec
+from backend.engine.macros import STANDARD_MACROS, instantiate_macro_units
+from backend.exporters import TEXT_FORMATS, UnknownFormatError, render_artifact
+from backend.models import (
+    ComputedDesign,
+    CopilotParseRequest,
+    LoadType,
+    LoadUnit,
+    PlcVendor,
+    PowerSystem,
+    Project,
+    ProjectSettings,
+    SafetyLevel,
+    StandardProfile,
+    VendorProfile,
 )
-from backend.models import LoadUnit, Project
+from backend.pipeline import compute_full_design
 from backend.storage import (
+    ConflictError,
     get_llm_config,
     get_project,
+    get_tenant,
     init_db,
     list_custom_macros,
     list_projects,
@@ -46,783 +52,612 @@ from backend.storage import (
 )
 from backend.version import get_app_version
 
-MCP_PROTOCOL_VERSION = "2025-03-26"
-SUPPORTED_VERSIONS = {"2025-03-26", "2024-11-05"}
+MCP_PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_VERSIONS = (MCP_PROTOCOL_VERSION, "2025-03-26", "2024-11-05")
+MAX_BATCH = 50
+
+logger = logging.getLogger("panelcraft.mcp")
+
+Args = dict[str, Any]
 
 
-def _compute_design(project: Project):
-    # Lazy import avoids circular import when FastAPI mounts /mcp
-    from backend.main import compute_full_design
-
-    return compute_full_design(project)
+class McpError(Exception):
+    """A problem the caller can fix. The message is sent to the client."""
 
 
-# ---------------------------------------------------------------------------
-# MCP Tool Definitions (JSON Schema)
-# ---------------------------------------------------------------------------
+# -- shared steps ------------------------------------------------------------------
 
-MCP_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "list_tenants",
-        "description": "List all B2B manufacturer organization workspaces (tenants) with their default standard, electrical vendor, and PLC vendor.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "list_projects",
-        "description": "List control panel engineering projects stored in PanelCraft AI SSOT (optionally filtered by tenant_id).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "tenant_id": {"type": "string", "description": "Optional organization tenant ID (e.g. TENANT-KBAT)."},
-            },
-            "additionalProperties": False,
+
+def _project_of(args: Args, principal: Principal) -> Project:
+    project_id = args["project_id"]
+    project = get_project(project_id)
+    if not project or not principal.can_access(project.tenant_id):
+        raise McpError(f"Project not found: {project_id}")
+    return project
+
+
+def _save(project: Project, principal: Principal, action: str, detail: str) -> ComputedDesign:
+    """Validate, compute, save and log a changed project. Nothing is saved if it cannot be computed."""
+    actor = principal.require("edit_project")
+    validated = Project.model_validate(project.model_dump())
+    design = compute_full_design(validated)
+    save_project(validated)
+    record_audit_log(validated.tenant_id, validated.id, action, f"{detail} via MCP", actor=actor)
+    return design
+
+
+def _count(design: ComputedDesign, severity: str) -> int:
+    return sum(1 for rule in design.rule_checks if rule.severity == severity)
+
+
+def _summary(design: ComputedDesign) -> dict[str, Any]:
+    p, s, layout = design.project, design.power_summary, design.panel_layout
+    wire = f"{s.main_wire_parallel} x {s.main_wire_sq:g} mm2" if s.main_wire_parallel > 1 else f"{s.main_wire_sq:g} mm2"
+    return {
+        "project_id": p.id,
+        "project_name": p.name,
+        "tenant_id": p.tenant_id,
+        "standard": p.settings.standard_profile,
+        "power_system": p.settings.power_system,
+        "preferred_vendor": p.settings.preferred_vendor,
+        "plc_vendor": p.settings.plc_vendor,
+        "power_summary": {
+            "total_connected_kw": s.total_connected_kw,
+            "total_demand_kw": s.total_demand_kw,
+            "total_demand_current_a": s.total_demand_current_a,
+            "main_breaker": f"{s.main_breaker_part} ({s.main_breaker_rating_a} A, Icu {s.main_breaker_icu_ka} kA)",
+            "main_wire": f"{wire} ({s.main_wire_awg})",
+            "panel_sccr_ka": s.panel_sccr_ka,
+            "transformer": f"{s.transformer_part} ({s.transformer_kva:g} kVA)" if s.transformer_part else None,
+            "smps": f"{s.smps_count} x {s.smps_selected_part} ({s.total_dc24v_current_a} A of {s.smps_capacity_a} A)",
         },
-    },
-    {
-        "name": "get_panel_design_summary",
-        "description": "Run deterministic electrical sizing, IEC 60909 short-circuit & selectivity, IEC 60890 thermal cooling, PLC I/O, 2D mounting plate layout, and ERC/DRC verification for a project.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string", "description": "Project ID (e.g. PRJ-BAT01)."},
-            },
-            "required": ["project_id"],
-            "additionalProperties": False,
+        "unresolved_parts": [part.model_dump() for part in s.unresolved_parts],
+        "iec60909_short_circuit": {
+            "ik3_main_ka": s.ik3_main_ka,
+            "ip_peak_ka": s.ip_peak_ka,
+            "ik1_min_ka": s.ik1_min_ka,
+            "main_breaking_margin_pct": s.main_breaking_margin_pct,
+            "selectivity_summary": s.selectivity_summary,
+            "branches": [check.model_dump() for check in s.selectivity_checks],
         },
-    },
-    {
-        "name": "create_project_from_rfp",
-        "description": "Parse a natural-language or RFP control panel specification (English or Korean), create and persist a new SSOT project, and return its full calculated engineering summary.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "spec_text": {"type": "string", "description": "Natural-language specification or RFP requirements text."},
-                "project_name": {"type": "string", "description": "Optional custom project name."},
-                "client": {"type": "string", "description": "Optional client/plant name."},
-                "tenant_id": {"type": "string", "description": "Organization tenant ID (default TENANT-KBAT)."},
-            },
-            "required": ["spec_text"],
-            "additionalProperties": False,
+        "iec60890_thermal": s.thermal_analysis.model_dump() if s.thermal_analysis else None,
+        "plc_io": {"modules_count": len(design.plc_modules), "active_channels": len(design.plc_channels)},
+        "mounting_plate_2d": {
+            "enclosure": s.enclosure_part,
+            "size_mm": s.enclosure_size_mm,
+            "utilization_pct": layout.utilization_pct,
+            "total_panel_wire_m": layout.total_panel_wire_m,
+            "layout_issues": [issue.model_dump() for issue in layout.layout_issues],
         },
-    },
-    {
-        "name": "add_load_unit",
-        "description": "Add an electrical load or functional unit (motor_inv, motor_dol, servo, heater, solenoid_group, sensor_group, safety_circuit) to an existing project and recalculate the SSOT.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "tag": {"type": "string", "description": "Unique functional unit tag e.g. CONV_05"},
-                "name": {"type": "string", "description": "Descriptive name of the load"},
-                "load_type": {
-                    "type": "string",
-                    "enum": ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"],
-                },
-                "power_kw": {"type": "number", "default": 1.5},
-                "quantity": {"type": "integer", "default": 1, "minimum": 1},
-                "voltage": {"type": "integer", "default": 380},
-                "phases": {"type": "integer", "default": 3},
-                "cable_length_m": {"type": "number", "default": 15.0},
-                "safety_level": {"type": "string", "enum": ["PLc", "PLd", "PLe"]},
-            },
-            "required": ["project_id", "tag", "name", "load_type"],
-            "additionalProperties": False,
+        "bom": {"line_items": len(design.bom), "total_krw": design.bom_total_krw},
+        "verification": {
+            "errors": _count(design, "ERROR"),
+            "warnings": _count(design, "WARNING"),
+            "total_checks": len(design.rule_checks),
         },
-    },
-    {
-        "name": "apply_circuit_macro",
-        "description": "Insert a standardized EPLAN circuit macro module (MACRO-CONV-VFD, MACRO-SERVO-2AX, MACRO-HEATER-PID, MACRO-PUMP-DOL, MACRO-PNEU-IO, MACRO-SAFETY-PLE) into a project.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "macro_id": {
-                    "type": "string",
-                    "enum": [m.macro_id for m in STANDARD_MACROS],
-                },
+        "schematic_sheets": [f"{sheet.code}: {sheet.title}" for sheet in design.schematic_sheets],
+    }
+
+
+# -- tools -------------------------------------------------------------------------
+
+
+def _list_tenants(_args: Args, principal: Principal) -> dict[str, Any]:
+    return {"tenants": [t.model_dump() for t in list_tenants() if principal.can_access(t.id)]}
+
+
+def _list_projects(args: Args, principal: Principal) -> dict[str, Any]:
+    tenant = principal.resolve_tenant(args["tenant_id"]) if args.get("tenant_id") else principal.tenant_filter
+    return {
+        "projects": [
+            {
+                "id": p.id, "tenant_id": p.tenant_id, "name": p.name, "client": p.client,
+                "power_system": p.settings.power_system, "standard": p.settings.standard_profile,
+                "vendor": p.settings.preferred_vendor, "plc_vendor": p.settings.plc_vendor, "load_count": len(p.loads),
+            }
+            for p in list_projects(tenant_id=tenant)
+        ]
+    }
+
+
+def _design_summary(args: Args, principal: Principal) -> dict[str, Any]:
+    return _summary(compute_full_design(_project_of(args, principal)))
+
+
+def _create_project(args: Args, principal: Principal) -> dict[str, Any]:
+    principal.require("edit_project")
+    tenant = principal.resolve_tenant(args.get("tenant_id"))
+    if get_tenant(tenant) is None:
+        raise McpError(f"Organization not found: {tenant}")
+    request = CopilotParseRequest(prompt=args["spec_text"], tenant_id=tenant, project_name=args.get("project_name"))
+    parsed = parse_nl_spec(request, llm_cfg=get_llm_config(tenant))
+    project = parsed.suggested_project
+    if args.get("client"):
+        project.client = args["client"]
+    design = _save(project, principal, "MCP_RFP_CREATED", f"Created the project from a specification ({len(project.loads)} loads)")
+    return {"engine_used": parsed.engine_used, "extracted_notes": parsed.extracted_notes, "design_summary": _summary(design)}
+
+
+def _add_load(args: Args, principal: Principal) -> dict[str, Any]:
+    principal.require("edit_project")
+    project = _project_of(args, principal)
+    if any(load.tag.upper() == args["tag"].strip().upper() for load in project.loads):
+        raise McpError(f"The tag {args['tag']} is already used in this project.")
+    kind = args["load_type"]
+    volts, phases = POWER_SYSTEM_SPECS[project.settings.power_system]
+    if kind == "servo":
+        volts, phases = 220, 1
+    values = {key: value for key, value in args.items() if key != "project_id"}
+    if kind in DC_LOADS:
+        values.update(voltage=24, phases=0, power_kw=0.0)
+    if kind == "safety_circuit":
+        values.setdefault("safety_level", "PLd")
+    unit = LoadUnit(**{"id": f"mcp_{uuid.uuid4().hex[:12]}", "power_kw": 1.5, "voltage": volts, "phases": phases, **values})
+    project.loads.append(unit)
+    design = _save(project, principal, "MCP_LOAD_ADDED", f"Added load {unit.tag} ({unit.load_type})")
+    return {"added_unit": unit.model_dump(), "design_summary": _summary(design)}
+
+
+def _apply_macro(args: Args, principal: Principal) -> dict[str, Any]:
+    principal.require("edit_project")
+    project = _project_of(args, principal)
+    units = instantiate_macro_units(args["macro_id"], project)
+    project.loads.extend(units)
+    design = _save(project, principal, "MCP_MACRO_APPLIED", f"Inserted macro {args['macro_id']} (+{len(units)} units)")
+    return {"macro_id": args["macro_id"], "inserted_tags": [u.tag for u in units], "design_summary": _summary(design)}
+
+
+def _change_settings(args: Args, principal: Principal) -> dict[str, Any]:
+    principal.require("edit_project")
+    project = _project_of(args, principal)
+    changes = {key: value for key, value in args.items() if key != "project_id"}
+    if not changes:
+        raise McpError("Name at least one setting to change.")
+    project.settings = ProjectSettings.model_validate({**project.settings.model_dump(), **changes})
+    detail = ", ".join(f"{key}={value}" for key, value in changes.items())
+    return _summary(_save(project, principal, "MCP_SETTINGS_UPDATED", f"Changed settings: {detail}"))
+
+
+def _verify(args: Args, principal: Principal) -> dict[str, Any]:
+    design = compute_full_design(_project_of(args, principal))
+    return {
+        "project_id": design.project.id,
+        "errors": _count(design, "ERROR"),
+        "warnings": _count(design, "WARNING"),
+        "checks": [rule.model_dump() for rule in design.rule_checks],
+    }
+
+
+def _schedules(args: Args, principal: Principal) -> dict[str, Any]:
+    design = compute_full_design(_project_of(args, principal))
+    return {
+        "project_id": design.project.id,
+        "bom_total_krw": design.bom_total_krw,
+        "bom": [item.model_dump() for item in design.bom],
+        "plc_modules": [module.model_dump() for module in design.plc_modules],
+        "plc_channels": [channel.model_dump() for channel in design.plc_channels],
+    }
+
+
+def _interlock(args: Args, principal: Principal) -> dict[str, Any]:
+    project = _project_of(args, principal)
+    result = generate_interlock_code(compute_full_design(project), args["requirement_text"], llm_cfg=get_llm_config(project.tenant_id))
+    return result.model_dump()
+
+
+def _move_component(args: Args, principal: Principal) -> dict[str, Any]:
+    principal.require("edit_project")
+    project = _project_of(args, principal)
+    if args.get("reset"):
+        project.layout_overrides = {}
+        action, detail = "MCP_LAYOUT_RESET", "Reset the mounting plate to automatic placement"
+    else:
+        if not all(key in args for key in ("tag", "x_mm", "y_mm")):
+            raise McpError("Provide tag, x_mm and y_mm, or reset=true.")
+        tag = args["tag"]
+        if tag not in {c.tag for c in compute_full_design(project).panel_layout.components}:
+            raise McpError(f"Not on the mounting plate: {tag}")
+        project.layout_overrides[tag] = {"x_mm": round(args["x_mm"], 1), "y_mm": round(args["y_mm"], 1)}
+        action, detail = "MCP_LAYOUT_MOVED", f"Moved {tag} to ({args['x_mm']:g}, {args['y_mm']:g}) mm"
+    layout = _save(project, principal, action, detail).panel_layout
+    return {
+        "project_id": project.id,
+        "utilization_pct": layout.utilization_pct,
+        "total_panel_wire_m": layout.total_panel_wire_m,
+        "layout_issues": [issue.model_dump() for issue in layout.layout_issues],
+        "wire_length_summary": [wire.model_dump() for wire in layout.wire_length_summary],
+    }
+
+
+def _export(args: Args, principal: Principal) -> dict[str, Any]:
+    project = _project_of(args, principal)
+    macros = list_custom_macros(tenant_id=project.tenant_id)
+    design = compute_full_design(project, custom_macros=macros)
+    artifact = render_artifact(design, args["format"], macros, sheet=args.get("sheet", 1), macro_file=args.get("macro_file"))
+    assert isinstance(artifact.content, str)
+    return {
+        "filename": artifact.filename, "format": args["format"],
+        "size_bytes": len(artifact.content.encode("utf-8")), "content": artifact.content,
+    }
+
+
+# -- tool definitions ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Tool:
+    name: str
+    description: str
+    run: Callable[[Args, Principal], dict[str, Any]]
+    properties: dict[str, dict[str, Any]]
+    required: tuple[str, ...] = ()
+    changes_data: bool = False
+
+    def definition(self) -> dict[str, Any]:
+        schema: dict[str, Any] = {"type": "object", "properties": self.properties, "additionalProperties": False}
+        if self.required:
+            schema["required"] = list(self.required)
+        return {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": schema,
+            "annotations": {"readOnlyHint": not self.changes_data, "destructiveHint": False, "openWorldHint": False},
+        }
+
+
+def _text(description: str, **more: Any) -> dict[str, Any]:
+    return {"type": "string", "description": description, **more}
+
+
+def _choice(literal: Any) -> dict[str, Any]:
+    return {"type": "string", "enum": list(get_args(literal))}
+
+
+def _numeric(description: str, minimum: float, maximum: float, kind: str = "number") -> dict[str, Any]:
+    return {"type": kind, "description": description, "minimum": minimum, "maximum": maximum}
+
+
+_PROJECT_ID = {"project_id": _text("Project id, e.g. PRJ-BAT01. list_projects returns the ids.")}
+
+_TOOLS: dict[str, _Tool] = {
+    tool.name: tool
+    for tool in (
+        _Tool("list_tenants", "List the organizations you can access, with their default standard and vendors.", _list_tenants, {}),
+        _Tool(
+            "list_projects", "List control panel projects.", _list_projects,
+            {"tenant_id": _text("Only projects of this organization.")},
+        ),
+        _Tool(
+            "get_panel_design_summary",
+            "Calculate a project: electrical sizing, short circuit (IEC 60909), enclosure temperature (IEC 60890), PLC I/O, "
+            "mounting plate and the number of verification findings.",
+            _design_summary, _PROJECT_ID, ("project_id",),
+        ),
+        _Tool(
+            "create_project_from_rfp",
+            "Create a project from a specification in English or Korean. Values the text does not state are assumed and listed in extracted_notes.",
+            _create_project,
+            {
+                "spec_text": _text("Specification or RFP text that names the loads with power and quantity.", maxLength=100_000),
+                "project_name": _text("Name of the new project."),
+                "client": _text("Client or plant name."),
+                "tenant_id": _text("Organization that owns the project. Default: your own."),
             },
-            "required": ["project_id", "macro_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "switch_panel_vendor_or_standard",
-        "description": "Switch preferred electrical vendor, PLC vendor, compliance standard, or IEC 60909/60890 supply/thermal parameters on a project and return the recalculated BOM, SCCR, and cooling summary.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "preferred_vendor": {
-                    "type": "string",
-                    "enum": ["LS Electric", "Schneider Electric", "Siemens", "Mitsubishi Electric", "ABB", "Fuji Electric", "Omron"],
-                },
-                "plc_vendor": {
-                    "type": "string",
-                    "enum": ["Mitsubishi Electric", "LS Electric", "Siemens", "Rockwell Automation", "Omron", "Beckhoff"],
-                },
-                "standard_profile": {"type": "string", "enum": ["IEC 60204-1", "KS C IEC 60364", "UL 508A"]},
-                "power_system": {"type": "string", "enum": ["3P_380V_60Hz", "3P_440V_60Hz", "3P_480V_60Hz", "3P_220V_60Hz", "1P_220V_60Hz"]},
-                "ambient_temp_c": {"type": "number"},
-                "supply_transformer_kva": {"type": "number"},
-                "supply_impedance_pct": {"type": "number"},
-                "feeder_length_m": {"type": "number"},
+            ("spec_text",), changes_data=True,
+        ),
+        _Tool(
+            "add_load_unit", "Add a load to a project and recalculate it.", _add_load,
+            {
+                **_PROJECT_ID,
+                "tag": _text("Unique tag, e.g. CONV_05."),
+                "name": _text("Description of the load."),
+                "load_type": _choice(LoadType),
+                "power_kw": _numeric("Rated power of one unit in kW. Default 1.5, ignored for DC loads.", 0, 5000),
+                "quantity": _numeric("Number of identical units. Default 1.", 1, 500, "integer"),
+                "voltage": _numeric("Voltage in V. Default: supply of the panel, 220 V for servo drives, 24 V for DC loads.", 12, 1000, "integer"),
+                "phases": {"type": "integer", "enum": [1, 3]},
+                "cable_length_m": _numeric("Cable length in m. Default 15.", 1, 5000),
+                "safety_level": _choice(SafetyLevel),
+            },
+            ("project_id", "tag", "name", "load_type"), changes_data=True,
+        ),
+        _Tool(
+            "apply_circuit_macro", "Insert a standard circuit module into a project: " + ", ".join(f"{m.macro_id} ({m.name_en})" for m in STANDARD_MACROS) + ".",
+            _apply_macro,
+            {**_PROJECT_ID, "macro_id": {"type": "string", "enum": [m.macro_id for m in STANDARD_MACROS]}},
+            ("project_id", "macro_id"), changes_data=True,
+        ),
+        _Tool(
+            "switch_panel_vendor_or_standard",
+            "Change vendors, standard, supply or ambient conditions of a project and recalculate it. The change is saved.",
+            _change_settings,
+            {
+                **_PROJECT_ID,
+                "preferred_vendor": _choice(VendorProfile),
+                "plc_vendor": _choice(PlcVendor),
+                "standard_profile": _choice(StandardProfile),
+                "power_system": _choice(PowerSystem),
+                "ambient_temp_c": _numeric("Ambient temperature in °C.", 10, 55),
+                "supply_transformer_kva": _numeric("Rated power of the supply transformer.", 50, 5000),
+                "supply_impedance_pct": _numeric("Short-circuit voltage of the supply transformer in %.", 2, 12),
+                "feeder_length_m": _numeric("Length of the incoming cable.", 1, 500),
                 "enclosure_install_type": {"type": "string", "enum": ["freestanding_all_open", "wall_mounted", "bayed_side_by_side"]},
             },
-            "required": ["project_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "run_engineering_verification",
-        "description": "Execute deterministic ERC/DRC/Safety/IEC 60909/IEC 60890/2D Collision checks and AI Knowledge-Base reviews for a project.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"project_id": {"type": "string"}},
-            "required": ["project_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_bom_and_io_schedule",
-        "description": "Retrieve the synchronized Multi-Vendor BOM (including duct-routed internal panel wire meters) and PLC rack + I/O channel allocation schedule.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"project_id": {"type": "string"}},
-            "required": ["project_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "generate_plc_interlock_st",
-        "description": "Generate IEC 61131-3 Structured Text (ST) interlock & alarm routines from natural-language requirements mapped to the project's actual PLC I/O addresses.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "requirement_text": {"type": "string", "description": "Control interlock / alarm requirement in English or Korean."},
+            ("project_id",), changes_data=True,
+        ),
+        _Tool(
+            "run_engineering_verification",
+            "Run the electrical, design, safety, thermal and layout checks of a project. Returns each finding with its recommendation.",
+            _verify, _PROJECT_ID, ("project_id",),
+        ),
+        _Tool("get_bom_and_io_schedule", "Get the bill of materials, the PLC rack and the I/O list of a project.", _schedules, _PROJECT_ID, ("project_id",)),
+        _Tool(
+            "generate_plc_interlock_st",
+            "Write IEC 61131-3 Structured Text for interlocks and latched alarms, connected to the PLC symbols of the project.",
+            _interlock,
+            {**_PROJECT_ID, "requirement_text": _text("Interlock and alarm requirements in English or Korean.", maxLength=20_000)},
+            ("project_id", "requirement_text"),
+        ),
+        _Tool(
+            "move_mounting_plate_component",
+            "Move a component on the mounting plate, or reset all positions. Returns collisions (LAY-001 to LAY-004) and wire lengths.",
+            _move_component,
+            {
+                **_PROJECT_ID,
+                "tag": _text("Device tag, e.g. -Q0."),
+                "x_mm": _numeric("Distance from the left edge of the plate.", 0, 10_000),
+                "y_mm": _numeric("Distance from the top edge of the plate.", 0, 10_000),
+                "reset": {"type": "boolean", "description": "True discards all manual positions."},
             },
-            "required": ["project_id", "requirement_text"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "move_mounting_plate_component",
-        "description": "Reposition a component on the 2D Mounting Plate (mm coordinates) or reset to IEC 61439 auto-layout, returning real-time collision alerts (LAY-001/002/003) and updated duct-routed wire lengths.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "tag": {"type": "string", "description": "Component device tag e.g. -Q0, -F0, CONV_MAIN"},
-                "x_mm": {"type": "number"},
-                "y_mm": {"type": "number"},
-                "reset": {"type": "boolean", "default": False, "description": "Set true to reset all overrides back to IEC 61439 auto-layout."},
+            ("project_id",), changes_data=True,
+        ),
+        _Tool(
+            "export_engineering_artifact", "Create a deliverable of a project and return its text.", _export,
+            {
+                **_PROJECT_ID,
+                "format": {"type": "string", "enum": TEXT_FORMATS},
+                "macro_file": _text("Macro file for format eplan_ema. Default: the macro of the first circuit."),
+                "sheet": _numeric("Sheet number for format svg.", 1, 500, "integer"),
             },
-            "required": ["project_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "export_engineering_artifact",
-        "description": "Generate and return a synchronized engineering deliverable text/XML/CSV for a project (eplan_aml, eplan_ema, plcopen_xml, plc_st, bom_csv, io_csv, terminals_csv, wire_labels_csv, fat_md, dxf).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "format": {
-                    "type": "string",
-                    "enum": [
-                        "eplan_aml",
-                        "eplan_ema",
-                        "eplan_parts_csv",
-                        "plcopen_xml",
-                        "plc_st",
-                        "bom_csv",
-                        "io_csv",
-                        "terminals_csv",
-                        "wire_labels_csv",
-                        "fat_md",
-                        "dxf",
-                    ],
-                },
-                "macro_file": {"type": "string", "description": "Optional target .ema filename when format='eplan_ema'."},
-            },
-            "required": ["project_id", "format"],
-            "additionalProperties": False,
-        },
-    },
-]
+            ("project_id", "format"),
+        ),
+    )
+}
+MCP_TOOLS = [tool.definition() for tool in _TOOLS.values()]
 
-# ---------------------------------------------------------------------------
-# MCP Resources & Prompt Definitions
-# ---------------------------------------------------------------------------
+_JSON_TYPES: dict[str, tuple[type, ...]] = {"string": (str,), "number": (int, float), "integer": (int,), "boolean": (bool,)}
+
+
+def _check_arguments(tool: _Tool, args: Any) -> Args:
+    """Check the arguments against the published schema."""
+    if not isinstance(args, dict):
+        raise McpError("The arguments must be an object.")
+    unknown = sorted(set(args) - set(tool.properties))
+    if unknown:
+        raise McpError(f"Unknown arguments: {', '.join(unknown)}")
+    checked = {key: value for key, value in args.items() if value is not None}
+    for key, value in checked.items():
+        rule = tool.properties[key]
+        kind = rule["type"]
+        if not isinstance(value, _JSON_TYPES[kind]) or (kind != "boolean" and isinstance(value, bool)):
+            raise McpError(f"{key} must be of type {kind}.")
+        if "enum" in rule and value not in rule["enum"]:
+            raise McpError(f"{key} must be one of: {', '.join(map(str, rule['enum']))}")
+        if "minimum" in rule and not rule["minimum"] <= value <= rule["maximum"]:
+            raise McpError(f"{key} must be between {rule['minimum']} and {rule['maximum']}.")
+        if len(str(value)) > rule.get("maxLength", 500):
+            raise McpError(f"{key} is too long.")
+    missing = [key for key in tool.required if checked.get(key) in (None, "")]
+    if missing:
+        raise McpError(f"Missing arguments: {', '.join(missing)}")
+    return checked
+
+
+def execute_mcp_tool(name: str, arguments: Any, principal: Principal) -> dict[str, Any]:
+    tool = _TOOLS.get(name)
+    if tool is None:
+        raise McpError(f"Unknown tool: {name}")
+    return tool.run(_check_arguments(tool, arguments), principal)
+
+
+# -- resources and prompts -----------------------------------------------------------
+
+_JSON = "application/json"
 
 MCP_STATIC_RESOURCES: list[dict[str, Any]] = [
-    {
-        "uri": "panelcraft://tenants",
-        "name": "Organization Workspaces (Tenants)",
-        "description": "B2B equipment manufacturer workspaces and default electrical/PLC standards.",
-        "mimeType": "application/json",
-    },
-    {
-        "uri": "panelcraft://projects",
-        "name": "Control Panel Projects",
-        "description": "All control panel SSOT projects with power system, vendor, and load counts.",
-        "mimeType": "application/json",
-    },
-    {
-        "uri": "panelcraft://macros",
-        "name": "EPLAN Circuit Macro Library",
-        "description": "Standard and company custom EPLAN Electric P8 .ema macro templates.",
-        "mimeType": "application/json",
-    },
+    {"uri": "panelcraft://tenants", "name": "Organizations", "description": "Organizations and their defaults.", "mimeType": _JSON},
+    {"uri": "panelcraft://projects", "name": "Projects", "description": "All projects you can access.", "mimeType": _JSON},
+    {"uri": "panelcraft://macros", "name": "Circuit macros", "description": "Standard modules and company EPLAN macros.", "mimeType": _JSON},
 ]
 
+# Last part of the URI -> (name, description, MIME type, export format)
+_PROJECT_RESOURCES: dict[str, tuple[str, str, str, Optional[str]]] = {
+    "design": ("Design summary", "Calculated design of a project.", _JSON, None),
+    "eplan.aml": ("AutomationML", "CAEX 2.15 file for the exchange with EPLAN.", "application/xml", "eplan_aml"),
+    "plcopen.xml": ("PLCopen XML", "IEC 61131-3 project in PLCopen TC6 format.", "application/xml", "plcopen_xml"),
+    "main.st": ("Structured Text", "PLC program frame of the project.", "text/plain", "plc_st"),
+}
 MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
-    {
-        "uriTemplate": "panelcraft://projects/{project_id}/design",
-        "name": "Computed Control Panel SSOT Design",
-        "description": "Full electrical calculation, IEC 60909/60890 analysis, BOM, PLC I/O, and rule verification JSON.",
-        "mimeType": "application/json",
-    },
-    {
-        "uriTemplate": "panelcraft://projects/{project_id}/eplan.aml",
-        "name": "EPLAN AutomationML (CAEX 2.15)",
-        "description": "Synchronized EPLAN Electric P8 / Pro Panel AML exchange file.",
-        "mimeType": "application/xml",
-    },
-    {
-        "uriTemplate": "panelcraft://projects/{project_id}/plcopen.xml",
-        "name": "PLCopen TC6 XML",
-        "description": "Vendor-neutral IEC 61131-3 PLCopen TC6 XML project file.",
-        "mimeType": "application/xml",
-    },
-    {
-        "uriTemplate": "panelcraft://projects/{project_id}/main.st",
-        "name": "PLC IEC 61131-3 Structured Text",
-        "description": "Auto-generated PLC Main Control ST program mapped to actual I/O addresses.",
-        "mimeType": "text/plain",
-    },
+    {"uriTemplate": f"panelcraft://projects/{{project_id}}/{part}", "name": name, "description": description, "mimeType": mime}
+    for part, (name, description, mime, _) in _PROJECT_RESOURCES.items()
 ]
+
+
+def read_mcp_resource(uri: str, principal: Principal) -> dict[str, Any]:
+    def as_json(value: Any) -> dict[str, Any]:
+        return {"uri": uri, "mimeType": _JSON, "text": json.dumps(value, ensure_ascii=False, indent=2)}
+
+    if uri == "panelcraft://tenants":
+        return as_json(_list_tenants({}, principal)["tenants"])
+    if uri == "panelcraft://projects":
+        return as_json(_list_projects({}, principal))
+    if uri == "panelcraft://macros":
+        return as_json({
+            "standard_macros": [m.model_dump() for m in STANDARD_MACROS],
+            "company_custom_macros": [m.model_dump() for m in list_custom_macros(tenant_id=principal.home_tenant_id)],
+        })
+    prefix = "panelcraft://projects/"
+    project_id, _, part = uri.removeprefix(prefix).partition("/") if uri.startswith(prefix) else ("", "", "")
+    if part not in _PROJECT_RESOURCES:
+        raise McpError(f"Unknown resource: {uri}")
+    _, _, mime, fmt = _PROJECT_RESOURCES[part]
+    args = {"project_id": project_id}
+    if fmt is None:
+        return as_json(_design_summary(args, principal))
+    return {"uri": uri, "mimeType": mime, "text": _export({**args, "format": fmt}, principal)["content"]}
+
+
+def _argument(name: str, description: str, required: bool = True) -> dict[str, Any]:
+    return {"name": name, "description": description, "required": required}
+
 
 MCP_PROMPTS: list[dict[str, Any]] = [
     {
         "name": "design_panel_from_rfp",
-        "description": "End-to-end workflow to parse a customer RFP, verify IEC 60909/60890 & ISO 13849-1 compliance, and export EPLAN AML + BOM.",
-        "arguments": [
-            {"name": "rfp_text", "description": "Customer RFP or equipment specification text.", "required": True},
-            {"name": "target_standard", "description": "IEC 60204-1, KS C IEC 60364, or UL 508A.", "required": False},
-        ],
+        "description": "Create a panel from an RFP, resolve the findings and export the documents.",
+        "arguments": [_argument("rfp_text", "Text of the RFP."), _argument("target_standard", "IEC 60204-1, KS C IEC 60364 or UL 508A.", False)],
     },
     {
         "name": "audit_panel_compliance",
-        "description": "Comprehensive engineering compliance audit covering ERC/DRC, IEC 60909 short-circuit selectivity, IEC 60890 cooling, and 2D collisions.",
-        "arguments": [
-            {"name": "project_id", "description": "Target Project ID (e.g. PRJ-BAT01).", "required": True},
-        ],
+        "description": "Review a project against the applicable standards.",
+        "arguments": [_argument("project_id", "Project id, e.g. PRJ-BAT01.")],
     },
     {
         "name": "compare_vendor_quotes",
-        "description": "Compare BOM cost, SCCR, and lead-time across multiple electrical equipment vendors (LS Electric, Schneider, Siemens, ABB).",
-        "arguments": [
-            {"name": "project_id", "description": "Target Project ID (e.g. PRJ-BAT01).", "required": True},
-        ],
+        "description": "Compare cost and lead time of several vendors for one project.",
+        "arguments": [_argument("project_id", "Project id, e.g. PRJ-BAT01.")],
     },
 ]
 
 
-# ---------------------------------------------------------------------------
-# Tool Execution Engine
-# ---------------------------------------------------------------------------
-
-def _summarize_design(design) -> dict[str, Any]:
-    ps = design.power_summary
-    err_cnt = sum(1 for r in design.rule_checks if r.severity == "ERROR")
-    warn_cnt = sum(1 for r in design.rule_checks if r.severity == "WARNING")
+def get_mcp_prompt(name: str, arguments: Args) -> dict[str, Any]:
+    prompt = next((p for p in MCP_PROMPTS if p["name"] == name), None)
+    if prompt is None:
+        raise McpError(f"Unknown prompt: {name}")
+    missing = [a["name"] for a in prompt["arguments"] if a["required"] and not arguments.get(a["name"])]
+    if missing:
+        raise McpError(f"Missing arguments: {', '.join(missing)}")
+    project_id = arguments.get("project_id", "")
+    texts = {
+        "design_panel_from_rfp": (
+            f"Design an industrial control panel according to {arguments.get('target_standard') or 'IEC 60204-1'}.\n"
+            "1. Call `create_project_from_rfp` with the RFP below and show me every assumed value.\n"
+            "2. Call `run_engineering_verification` and propose a fix for each ERROR.\n"
+            "3. Summarize the power supply, short circuit, cooling, PLC I/O, parts that are not selected and the BOM total.\n"
+            f"4. Call `export_engineering_artifact` for `eplan_aml` and `fat_md`.\n\nRFP:\n{arguments.get('rfp_text', '')}"
+        ),
+        "audit_panel_compliance": (
+            f"Review the electrical design and the safety circuit of project `{project_id}`.\n"
+            "1. Call `get_panel_design_summary` and `run_engineering_verification`.\n"
+            "2. Check the breaking capacity and selectivity of the breakers.\n"
+            "3. Check the enclosure temperature and the cooling.\n"
+            "4. List the corrective actions by priority, each with the standard it refers to."
+        ),
+        "compare_vendor_quotes": (
+            f"Compare LS Electric, Schneider Electric, Siemens and ABB for project `{project_id}`.\n"
+            "`switch_panel_vendor_or_standard` saves each change, so note the current vendor first and restore it at the end.\n"
+            "Show BOM total, longest lead time, lowest breaking capacity and parts that are not selected in one table."
+        ),
+    }
     return {
-        "project_id": design.project.id,
-        "project_name": design.project.name,
-        "tenant_id": design.project.tenant_id,
-        "standard": design.project.settings.standard_profile,
-        "power_system": design.project.settings.power_system,
-        "preferred_vendor": design.project.settings.preferred_vendor,
-        "plc_vendor": design.project.settings.plc_vendor,
-        "power_summary": {
-            "total_connected_kw": ps.total_connected_kw,
-            "total_demand_kw": ps.total_demand_kw,
-            "total_demand_current_a": ps.total_demand_current_a,
-            "main_breaker": f"{ps.main_breaker_part} ({ps.main_breaker_rating_a}AT / Icu {ps.main_breaker_icu_ka}kA)",
-            "main_wire": f"{ps.main_wire_sq} mm2 ({ps.main_wire_awg})",
-            "panel_sccr_ka": ps.panel_sccr_ka,
-            "transformer": f"{ps.transformer_part} ({ps.transformer_kva}kVA)" if ps.transformer_part else None,
-            "smps": f"{ps.smps_selected_part} ({ps.total_dc24v_current_a}A / {ps.smps_capacity_a}A)",
-        },
-        "iec60909_short_circuit": {
-            "ik3_main_ka": ps.ik3_main_ka,
-            "ip_peak_ka": ps.ip_peak_ka,
-            "ik1_min_ka": ps.ik1_min_ka,
-            "main_breaking_margin_pct": ps.main_breaking_margin_pct,
-            "selectivity_summary": ps.selectivity_summary,
-            "branches": [s.model_dump() for s in ps.selectivity_checks],
-        },
-        "iec60890_thermal": ps.thermal_analysis.model_dump() if ps.thermal_analysis else None,
-        "plc_io": {
-            "modules_count": len(design.plc_modules),
-            "active_channels": len(design.plc_channels),
-        },
-        "mounting_plate_2d": {
-            "enclosure": ps.enclosure_part,
-            "size_mm": ps.enclosure_size_mm,
-            "utilization_pct": design.panel_layout.utilization_pct,
-            "total_panel_wire_m": design.panel_layout.total_panel_wire_m,
-            "layout_issues": [i.model_dump() for i in design.panel_layout.layout_issues],
-        },
-        "bom": {
-            "line_items": len(design.bom),
-            "total_krw": design.bom_total_krw,
-        },
-        "verification": {
-            "errors": err_cnt,
-            "warnings": warn_cnt,
-            "total_checks": len(design.rule_checks),
-        },
-        "schematic_sheets": [f"{sh.code}: {sh.title}" for sh in design.schematic_sheets],
+        "description": prompt["description"],
+        "messages": [{"role": "user", "content": {"type": "text", "text": texts[name]}}],
     }
 
 
-def execute_mcp_tool(
-    name: str,
-    arguments: dict[str, Any],
-    user: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
-    """Execute a registered PanelCraft AI MCP tool and return structured JSON result."""
-    init_db()
-    args = arguments or {}
-
-    if name == "list_tenants":
-        return {"tenants": [t.model_dump() for t in list_tenants()]}
-
-    if name == "list_projects":
-        prjs = list_projects(tenant_id=args.get("tenant_id"))
-        return {
-            "projects": [
-                {
-                    "id": p.id,
-                    "tenant_id": p.tenant_id,
-                    "name": p.name,
-                    "client": p.client,
-                    "power_system": p.settings.power_system,
-                    "standard": p.settings.standard_profile,
-                    "vendor": p.settings.preferred_vendor,
-                    "plc_vendor": p.settings.plc_vendor,
-                    "load_count": len(p.loads),
-                }
-                for p in prjs
-            ]
-        }
-
-    if name == "get_panel_design_summary":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        return _summarize_design(_compute_design(prj))
-
-    if name == "create_project_from_rfp":
-        actor = enforce_permission(user, "edit_project")
-        spec_text = str(args.get("spec_text", "")).strip()
-        if not spec_text:
-            raise ValueError("spec_text is required.")
-        cfg = get_llm_config()
-        parsed = parse_nl_spec(spec_text, llm_config=cfg)
-        prj = parsed.suggested_project
-        if args.get("project_name"):
-            prj.name = str(args["project_name"]).strip()
-        if args.get("client"):
-            prj.client = str(args["client"]).strip()
-        if args.get("tenant_id"):
-            prj.tenant_id = str(args["tenant_id"]).strip()
-        saved = save_project(prj)
-        record_audit_log(saved.tenant_id, saved.id, "MCP_RFP_CREATED", f"Created project via MCP from RFP ({len(saved.loads)} loads)", actor=actor)
-        return {
-            "engine_used": parsed.engine_used,
-            "extracted_notes": parsed.extracted_notes,
-            "design_summary": _summarize_design(_compute_design(saved)),
-        }
-
-    if name == "add_load_unit":
-        actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        ltype = args["load_type"]
-        is_dc = ltype in ("solenoid_group", "sensor_group", "safety_circuit")
-        unit = LoadUnit(
-            id=f"mcp_{uuid.uuid4().hex[:6]}",
-            tag=str(args["tag"]).strip(),
-            name=str(args["name"]).strip(),
-            load_type=ltype,
-            power_kw=0.0 if is_dc else float(args.get("power_kw", 1.5)),
-            quantity=int(args.get("quantity", 1)),
-            voltage=24 if is_dc else int(args.get("voltage", 220 if ltype == "servo" else 380)),
-            phases=0 if is_dc else int(args.get("phases", 1 if ltype == "servo" else 3)),
-            cable_length_m=float(args.get("cable_length_m", 15.0)),
-            safety_level=args.get("safety_level") or ("PLd" if ltype == "safety_circuit" else None),
-        )
-        prj.loads.append(unit)
-        save_project(prj)
-        record_audit_log(prj.tenant_id, prj.id, "MCP_LOAD_ADDED", f"Added load {unit.tag} ({unit.load_type}) via MCP", actor=actor)
-        return {"added_unit": unit.model_dump(), "design_summary": _summarize_design(_compute_design(prj))}
-
-    if name == "apply_circuit_macro":
-        actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        macro_id = str(args.get("macro_id", ""))
-        units = instantiate_macro_units(macro_id, prj)
-        if not units:
-            raise ValueError(f"Macro not found: {macro_id}")
-        prj.loads.extend(units)
-        save_project(prj)
-        record_audit_log(prj.tenant_id, prj.id, "MCP_MACRO_APPLIED", f"Applied macro {macro_id} (+{len(units)} units) via MCP", actor=actor)
-        return {
-            "macro_id": macro_id,
-            "inserted_tags": [u.tag for u in units],
-            "design_summary": _summarize_design(_compute_design(prj)),
-        }
-
-    if name == "switch_panel_vendor_or_standard":
-        actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        s = prj.settings
-        for field in (
-            "preferred_vendor",
-            "plc_vendor",
-            "standard_profile",
-            "power_system",
-            "ambient_temp_c",
-            "supply_transformer_kva",
-            "supply_impedance_pct",
-            "feeder_length_m",
-            "enclosure_install_type",
-        ):
-            if field in args and args[field] is not None:
-                setattr(s, field, args[field])
-        save_project(prj)
-        record_audit_log(prj.tenant_id, prj.id, "MCP_SETTINGS_UPDATED", f"Updated settings ({s.preferred_vendor}/{s.plc_vendor}/{s.standard_profile}) via MCP", actor=actor)
-        return _summarize_design(_compute_design(prj))
-
-    if name == "run_engineering_verification":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        design = _compute_design(prj)
-        return {
-            "project_id": prj.id,
-            "errors": sum(1 for r in design.rule_checks if r.severity == "ERROR"),
-            "warnings": sum(1 for r in design.rule_checks if r.severity == "WARNING"),
-            "checks": [r.model_dump() for r in design.rule_checks],
-        }
-
-    if name == "get_bom_and_io_schedule":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        design = _compute_design(prj)
-        return {
-            "project_id": prj.id,
-            "bom_total_krw": design.bom_total_krw,
-            "bom": [b.model_dump() for b in design.bom],
-            "plc_modules": [m.model_dump() for m in design.plc_modules],
-            "plc_channels": [ch.model_dump() for ch in design.plc_channels],
-        }
-
-    if name == "generate_plc_interlock_st":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        req_text = str(args.get("requirement_text", "")).strip()
-        if not req_text:
-            raise ValueError("requirement_text is required.")
-        design = _compute_design(prj)
-        res = generate_interlock_code(prj, design.plc_channels, req_text, llm_config=get_llm_config())
-        return res.model_dump()
-
-    if name == "move_mounting_plate_component":
-        actor = enforce_permission(user, "edit_project")
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        if args.get("reset"):
-            prj.layout_overrides = {}
-            action = "MCP_LAYOUT_RESET"
-            detail = "Reset 2D mounting plate layout via MCP"
-        else:
-            tag = str(args.get("tag", "")).strip()
-            if not tag or "x_mm" not in args or "y_mm" not in args:
-                raise ValueError("Provide tag, x_mm, and y_mm (or reset=true).")
-            overrides = dict(prj.layout_overrides)
-            overrides[tag] = {"x_mm": round(float(args["x_mm"]), 1), "y_mm": round(float(args["y_mm"]), 1)}
-            prj.layout_overrides = overrides
-            action = "MCP_LAYOUT_MOVED"
-            detail = f"Moved {tag} to ({args['x_mm']}, {args['y_mm']}) mm via MCP"
-        save_project(prj)
-        record_audit_log(prj.tenant_id, prj.id, action, detail, actor=actor)
-        design = _compute_design(prj)
-        return {
-            "project_id": prj.id,
-            "utilization_pct": design.panel_layout.utilization_pct,
-            "total_panel_wire_m": design.panel_layout.total_panel_wire_m,
-            "layout_issues": [i.model_dump() for i in design.panel_layout.layout_issues],
-            "wire_length_summary": [w.model_dump() for w in design.panel_layout.wire_length_summary],
-        }
-
-    if name == "export_engineering_artifact":
-        prj = get_project(str(args.get("project_id", "")))
-        if not prj:
-            raise ValueError(f"Project not found: {args.get('project_id')}")
-        fmt = str(args.get("format", "")).strip()
-        custom_macros = list_custom_macros(tenant_id=prj.tenant_id)
-        design = _compute_design(prj)
-        exporters = {
-            "eplan_aml": lambda: (f"{prj.id}_EPLAN.aml", export_eplan_aml(design)),
-            "eplan_ema": lambda: generate_eplan_ema_xml(prj, design.load_calculations, custom_macros=custom_macros, target_macro_file=args.get("macro_file")),
-            "eplan_parts_csv": lambda: (f"{prj.id}_EPLAN_Parts.csv", export_eplan_parts_csv(design)),
-            "plcopen_xml": lambda: (f"{prj.id}_PLCopen.xml", export_plcopen_xml(design)),
-            "plc_st": lambda: (f"{prj.id}_MainControl.st", design.plc_st_code),
-            "bom_csv": lambda: (f"{prj.id}_BOM.csv", export_bom_csv(design)),
-            "io_csv": lambda: (f"{prj.id}_IO_Map.csv", export_io_csv(design)),
-            "terminals_csv": lambda: (f"{prj.id}_Terminals.csv", export_terminals_csv(design)),
-            "wire_labels_csv": lambda: (f"{prj.id}_WireLabels.csv", export_wire_labels_csv(design)),
-            "fat_md": lambda: (f"{prj.id}_FAT_Checklist.md", export_fat_checklist_md(design)),
-            "dxf": lambda: (f"{prj.id}_Schematic.dxf", export_project_dxf(design)),
-        }
-        if fmt not in exporters:
-            raise ValueError(f"Unsupported format: {fmt}")
-        fname, content = exporters[fmt]()
-        return {"filename": fname, "format": fmt, "size_bytes": len(content.encode("utf-8")), "content": content}
-
-    raise ValueError(f"Unknown MCP tool: {name}")
+# -- JSON-RPC ------------------------------------------------------------------------
 
 
-def read_mcp_resource(uri: str) -> dict[str, Any]:
-    """Resolve a panelcraft:// MCP resource URI."""
-    init_db()
-    if uri == "panelcraft://tenants":
-        return {"uri": uri, "mimeType": "application/json", "text": json.dumps([t.model_dump() for t in list_tenants()], ensure_ascii=False, indent=2)}
-    if uri == "panelcraft://projects":
-        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(execute_mcp_tool("list_projects", {}), ensure_ascii=False, indent=2)}
-    if uri == "panelcraft://macros":
-        payload = {
-            "standard_macros": [m.model_dump() for m in STANDARD_MACROS],
-            "company_custom_macros": [m.model_dump() for m in list_custom_macros()],
-        }
-        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False, indent=2)}
-
-    if uri.startswith("panelcraft://projects/"):
-        parts = uri[len("panelcraft://projects/") :].split("/", 1)
-        if len(parts) == 2:
-            pid, sub = parts
-            prj = get_project(pid)
-            if not prj:
-                raise ValueError(f"Project not found: {pid}")
-            design = _compute_design(prj)
-            if sub == "design":
-                return {"uri": uri, "mimeType": "application/json", "text": json.dumps(_summarize_design(design), ensure_ascii=False, indent=2)}
-            if sub == "eplan.aml":
-                return {"uri": uri, "mimeType": "application/xml", "text": export_eplan_aml(design)}
-            if sub == "plcopen.xml":
-                return {"uri": uri, "mimeType": "application/xml", "text": export_plcopen_xml(design)}
-            if sub == "main.st":
-                return {"uri": uri, "mimeType": "text/plain", "text": design.plc_st_code}
-
-    raise ValueError(f"Unknown MCP resource URI: {uri}")
+def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def get_mcp_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Render a reusable PanelCraft AI MCP engineering prompt."""
-    args = arguments or {}
-    if name == "design_panel_from_rfp":
-        rfp = args.get("rfp_text", "")
-        std = args.get("target_standard", "IEC 60204-1")
-        return {
-            "description": "End-to-end RFP-to-EPLAN control panel design workflow",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            f"Use PanelCraft AI MCP tools to design an industrial control panel compliant with {std}:\n"
-                            f"1. Call `create_project_from_rfp` with the RFP below.\n"
-                            f"2. Call `run_engineering_verification` and fix any ERRORs (safety, voltage drop, IEC 60909 Icu, or 2D collisions).\n"
-                            f"3. Summarize Power, IEC 60909 short-circuit selectivity, IEC 60890 cooling, PLC I/O, and BOM total.\n"
-                            f"4. Call `export_engineering_artifact` for `eplan_aml` and `fat_md`.\n\nRFP:\n{rfp}"
-                        ),
-                    },
-                }
-            ],
-        }
-    if name == "audit_panel_compliance":
-        pid = args.get("project_id", "PRJ-BAT01")
-        return {
-            "description": f"Compliance audit for {pid}",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            f"Perform a complete electrical & safety engineering audit on project `{pid}`:\n"
-                            f"1. Call `get_panel_design_summary` and `run_engineering_verification`.\n"
-                            f"2. Evaluate IEC 60909 breaker breaking margins & selectivity ratios.\n"
-                            f"3. Verify IEC 60890 thermal margin & cooling equipment selection.\n"
-                            f"4. Report prioritized corrective actions with IEC/UL standard citations."
-                        ),
-                    },
-                }
-            ],
-        }
-    if name == "compare_vendor_quotes":
-        pid = args.get("project_id", "PRJ-BAT01")
-        return {
-            "description": f"Multi-vendor BOM cost & lead-time comparison for {pid}",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            f"Compare control panel BOM cost, SCCR, and lead-time for project `{pid}` across LS Electric, Schneider Electric, Siemens, and ABB "
-                            f"using `switch_panel_vendor_or_standard` and present a Markdown comparison table."
-                        ),
-                    },
-                }
-            ],
-        }
-    raise ValueError(f"Unknown MCP prompt: {name}")
+def _initialize(params: Args) -> dict[str, Any]:
+    requested = params.get("protocolVersion")
+    return {
+        "protocolVersion": requested if requested in SUPPORTED_VERSIONS else MCP_PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {"listChanged": False},
+            "resources": {"subscribe": False, "listChanged": False},
+            "prompts": {"listChanged": False},
+        },
+        "serverInfo": {"name": "panelcraft-ai-mcp", "title": "PanelCraft AI", "version": get_app_version()},
+        "instructions": (
+            "Control panel engineering: sizing, short circuit, enclosure temperature, BOM, PLC I/O, mounting plate and exports. "
+            "Results are calculated with fixed rules and need the review of a qualified engineer."
+        ),
+    }
 
 
-# ---------------------------------------------------------------------------
-# JSON-RPC 2.0 MCP Dispatcher (Shared by Stdio & Streamable HTTP)
-# ---------------------------------------------------------------------------
-
-def _rpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-
-def _rpc_err(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
-    err: dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return {"jsonrpc": "2.0", "id": req_id, "error": err}
-
-
-def handle_mcp_jsonrpc(
-    payload: dict[str, Any],
-    user: Optional[dict[str, Any]] = None,
-) -> Optional[dict[str, Any]]:
-    """Process a single MCP JSON-RPC 2.0 request or notification."""
-    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-        return _rpc_err(None, -32600, "Invalid Request: expected JSON-RPC 2.0 object.")
-
-    req_id = payload.get("id")
-    method = str(payload.get("method", ""))
-    params = payload.get("params") or {}
-
-    # Notifications have no 'id' and expect no JSON-RPC response body
-    if method.startswith("notifications/"):
-        return None
-
+def _call_tool(params: Args, principal: Principal) -> dict[str, Any]:
+    """A failed tool is a normal result with isError, so that the model can read the reason."""
+    name = str(params.get("name", ""))
     try:
-        if method == "initialize":
-            req_ver = params.get("protocolVersion", MCP_PROTOCOL_VERSION)
-            proto = req_ver if req_ver in SUPPORTED_VERSIONS else MCP_PROTOCOL_VERSION
-            return _rpc_ok(
-                req_id,
-                {
-                    "protocolVersion": proto,
-                    "capabilities": {
-                        "tools": {"listChanged": False},
-                        "resources": {"subscribe": False, "listChanged": False},
-                        "prompts": {"listChanged": False},
-                    },
-                    "serverInfo": {
-                        "name": "panelcraft-ai-mcp",
-                        "title": "PanelCraft AI Control Panel SSOT MCP Server",
-                        "version": get_app_version(),
-                    },
-                    "instructions": (
-                        "PanelCraft AI MCP Server provides deterministic industrial control panel engineering tools: "
-                        "electrical capacity sizing, IEC 60909 short-circuit & selectivity, IEC 60890 thermal cooling, "
-                        "7-vendor BOM, 6-vendor PLC I/O & ST interlocks, 2D mounting plate layout, and EPLAN AML/.ema export."
-                    ),
-                },
-            )
+        result = execute_mcp_tool(name, params.get("arguments") or {}, principal)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        message = f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
+    except (McpError, HTTPException, SpecNotUnderstoodError, UnknownFormatError, ConflictError) as exc:
+        message = str(exc)
+    except Exception:
+        reference = uuid.uuid4().hex[:12]
+        logger.exception("MCP tool %s failed [%s]", name, reference)
+        message = f"Unexpected server error. Reference: {reference}"
+    else:
+        text = json.dumps(result, ensure_ascii=False, indent=2)
+        return {"content": [{"type": "text", "text": text}], "structuredContent": result, "isError": False}
+    return {"content": [{"type": "text", "text": f"Tool '{name}' failed: {message}"}], "isError": True}
 
-        if method == "ping":
-            return _rpc_ok(req_id, {})
 
-        if method == "tools/list":
-            return _rpc_ok(req_id, {"tools": MCP_TOOLS})
+def _handle_request(payload: Any, principal: Principal) -> Optional[dict[str, Any]]:
+    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
+        return _error(None, -32600, "Invalid request: expected a JSON-RPC 2.0 object.")
+    if "id" not in payload:  # a notification never gets an answer
+        return None
+    request_id, method, params = payload["id"], payload["method"], payload.get("params") or {}
+    if not isinstance(params, dict):
+        return _error(request_id, -32602, "params must be an object.")
+    methods: dict[str, Callable[[], dict[str, Any]]] = {
+        "initialize": lambda: _initialize(params),
+        "ping": lambda: {},
+        "tools/list": lambda: {"tools": MCP_TOOLS},
+        "tools/call": lambda: _call_tool(params, principal),
+        "resources/list": lambda: {"resources": MCP_STATIC_RESOURCES},
+        "resources/templates/list": lambda: {"resourceTemplates": MCP_RESOURCE_TEMPLATES},
+        "resources/read": lambda: {"contents": [read_mcp_resource(str(params.get("uri", "")), principal)]},
+        "prompts/list": lambda: {"prompts": MCP_PROMPTS},
+        "prompts/get": lambda: get_mcp_prompt(str(params.get("name", "")), params.get("arguments") or {}),
+    }
+    if method not in methods:
+        return _error(request_id, -32601, f"Method not found: {method}")
+    try:
+        return {"jsonrpc": "2.0", "id": request_id, "result": methods[method]()}
+    except (McpError, HTTPException) as exc:
+        return _error(request_id, -32602, str(exc))
+    except Exception:
+        reference = uuid.uuid4().hex[:12]
+        logger.exception("MCP method %s failed [%s]", method, reference)
+        return _error(request_id, -32603, f"Unexpected server error. Reference: {reference}")
 
-        if method == "tools/call":
-            tool_name = str(params.get("name", ""))
-            tool_args = params.get("arguments") or {}
-            try:
-                out = execute_mcp_tool(tool_name, tool_args, user=user)
-                return _rpc_ok(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
-                        "structuredContent": out,
-                        "isError": False,
-                    },
-                )
-            except Exception as exc:
-                return _rpc_ok(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": f"Error executing tool '{tool_name}': {exc}"}],
-                        "isError": True,
-                    },
-                )
 
-        if method == "resources/list":
-            return _rpc_ok(req_id, {"resources": MCP_STATIC_RESOURCES})
-
-        if method == "resources/templates/list":
-            return _rpc_ok(req_id, {"resourceTemplates": MCP_RESOURCE_TEMPLATES})
-
-        if method == "resources/read":
-            uri = str(params.get("uri", ""))
-            res = read_mcp_resource(uri)
-            return _rpc_ok(req_id, {"contents": [res]})
-
-        if method == "prompts/list":
-            return _rpc_ok(req_id, {"prompts": MCP_PROMPTS})
-
-        if method == "prompts/get":
-            p_name = str(params.get("name", ""))
-            p_args = params.get("arguments") or {}
-            return _rpc_ok(req_id, get_mcp_prompt(p_name, p_args))
-
-        return _rpc_err(req_id, -32601, f"Method not found: {method}")
-    except Exception as exc:
-        return _rpc_err(req_id, -32603, f"Internal MCP server error: {exc}")
+def handle_mcp_message(payload: Any, principal: Principal) -> Any:
+    """Answer one message or a batch. Returns None when there is nothing to answer."""
+    if not isinstance(payload, list):
+        return _handle_request(payload, principal)
+    if not 0 < len(payload) <= MAX_BATCH:
+        return _error(None, -32600, f"A batch must contain 1 to {MAX_BATCH} messages.")
+    answers = [answer for message in payload if (answer := _handle_request(message, principal)) is not None]
+    return answers or None
 
 
 def get_mcp_server_metadata(base_url: str = "http://localhost:8000") -> dict[str, Any]:
-    """Return MCP server discovery metadata & ready-to-paste client configs."""
+    """Server description and client configuration examples for the settings page."""
+    endpoint = f"{base_url.rstrip('/')}/mcp"
     return {
         "name": "panelcraft-ai-mcp",
         "version": get_app_version(),
         "protocol_version": MCP_PROTOCOL_VERSION,
-        "transports": {
-            "streamable_http": f"{base_url.rstrip('/')}/mcp",
-            "stdio_command": ["python3", "-m", "backend.mcp_server"],
-        },
+        "transports": {"streamable_http": endpoint, "stdio_command": ["python3", "-m", "backend.mcp_server"]},
         "tools_count": len(MCP_TOOLS),
         "resources_count": len(MCP_STATIC_RESOURCES) + len(MCP_RESOURCE_TEMPLATES),
         "prompts_count": len(MCP_PROMPTS),
@@ -833,57 +668,34 @@ def get_mcp_server_metadata(base_url: str = "http://localhost:8000") -> dict[str
         "client_configs": {
             "claude_desktop_stdio": {
                 "mcpServers": {
-                    "panelcraft-ai": {
-                        "command": "python3",
-                        "args": ["-m", "backend.mcp_server"],
-                        "cwd": "/path/to/panelcraft-ai",
-                    }
+                    "panelcraft-ai": {"command": "python3", "args": ["-m", "backend.mcp_server"], "cwd": "/path/to/panelcraft-ai"}
                 }
             },
             "streamable_http": {
-                "mcpServers": {
-                    "panelcraft-ai": {
-                        "url": f"{base_url.rstrip('/')}/mcp",
-                        "headers": {"Authorization": "Bearer <OPTIONAL_JWT_TOKEN>"},
-                    }
-                }
+                "mcpServers": {"panelcraft-ai": {"url": endpoint, "headers": {"Authorization": "Bearer <ACCESS_TOKEN>"}}}
             },
         },
     }
 
 
-# ---------------------------------------------------------------------------
-# Stdio Transport Runner (`python3 -m backend.mcp_server`)
-# ---------------------------------------------------------------------------
+# -- stdio transport -------------------------------------------------------------------
+
 
 def run_stdio_server() -> None:
-    """Run MCP server over stdin/stdout (newline-delimited JSON-RPC 2.0 per MCP spec)."""
+    """One JSON message per line. Only protocol messages go to stdout; the log goes to stderr."""
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    for stream in (sys.stdin, sys.stdout):  # Windows would otherwise use its legacy code page
+        stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     init_db()
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        # Gracefully skip Content-Length header lines if a legacy LSP-style client sends them
-        if line.lower().startswith("content-length:"):
+    for line in sys.stdin:
+        if not line.strip():
             continue
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = _rpc_err(None, -32700, f"Parse error: {exc}")
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-            continue
-
-        if isinstance(msg, list):
-            batch_out = [r for item in msg if (r := handle_mcp_jsonrpc(item)) is not None]
-            if batch_out:
-                sys.stdout.write(json.dumps(batch_out, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-        else:
-            resp = handle_mcp_jsonrpc(msg)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+            answer = handle_mcp_message(json.loads(line), LOCAL_PRINCIPAL)
+        except ValueError:
+            answer = _error(None, -32700, "Parse error: invalid JSON.")
+        if answer is not None:
+            print(json.dumps(answer, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,19 @@ Electrical Vendors (7):
 PLC Vendors (6):
 - Mitsubishi Electric (MELSEC iQ-R), LS Electric (XGT XGI), Siemens (SIMATIC S7-1500),
   Rockwell Automation (ControlLogix 5580), Omron (Sysmac NX102), Beckhoff (TwinCAT CX/EL)
+
+Prices are planning estimates, not quotations. Part numbers with ``verified=False`` are composed from
+a series name and a rating and must be confirmed with the vendor before ordering; the BOM says so.
+
+Selection functions return ``None`` when nothing in the catalog is large enough. They never fall
+back to the largest part, because an undersized breaker or cable would look like a valid result.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -24,6 +32,7 @@ class BreakerSpec:
     price_krw: int
     lead_days: int
     heat_w: float = 4.0
+    verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,6 +45,7 @@ class ContactorSpec:
     price_krw: int
     lead_days: int
     heat_w: float = 3.5
+    verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -44,10 +54,11 @@ class DriveSpec:
     part_number: str
     drive_kind: str  # "inverter" or "servo"
     rated_kw: float
-    voltage_v: int
+    voltage_v: tuple[int, int]  # supply range, inclusive
     spec: str
     price_krw: int
     lead_days: int
+    verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +70,7 @@ class SmpsSpec:
     spec: str
     price_krw: int
     lead_days: int
+    input_v: tuple[int, int] = (100, 240)  # supply range, inclusive
 
 
 @dataclass(frozen=True)
@@ -74,6 +86,8 @@ class PlcCatalogItem:
     heat_w: float = 4.5
 
 
+# Current-carrying capacity (A) of PVC-insulated copper conductors at 40 °C ambient. The values are at
+# or below IEC 60204-1 Table 6, installation method B1.
 WIRE_AMPACITY_TABLE: list[tuple[float, float]] = [
     (0.75, 8.5),
     (1.5, 13.5),
@@ -91,6 +105,23 @@ WIRE_AMPACITY_TABLE: list[tuple[float, float]] = [
     (150.0, 216.0),
 ]
 
+# IEC 60204-1 Table D.1: correction of the 40 °C values above for other ambient temperatures.
+TEMP_CORRECTION: list[tuple[float, float]] = [
+    (30.0, 1.15),
+    (35.0, 1.08),
+    (40.0, 1.00),
+    (45.0, 0.91),
+    (50.0, 0.82),
+    (55.0, 0.71),
+    (60.0, 0.58),
+]
+
+GROUPING_FACTOR = 0.85  # several loaded circuits in one duct
+
+# IEC 60364-5-52 Annex G: copper in normal service and reactance of a circuit.
+RHO_SERVICE = 0.0225  # ohm mm2 / m
+REACTANCE = 0.00008  # ohm / m
+
 SQ_TO_AWG: dict[float, str] = {
     0.75: "18 AWG",
     1.5: "16 AWG",
@@ -101,16 +132,17 @@ SQ_TO_AWG: dict[float, str] = {
     16.0: "6 AWG",
     25.0: "4 AWG",
     35.0: "2 AWG",
-    50.0: "1 AWG",
+    50.0: "1/0 AWG",
     70.0: "2/0 AWG",
-    95.0: "3/0 AWG",
-    120.0: "4/0 AWG",
+    95.0: "4/0 AWG",
+    120.0: "250 kcmil",
     150.0: "300 kcmil",
 }
 
 
 def sq_to_awg(sq: float) -> str:
-    return SQ_TO_AWG.get(sq, "14 AWG")
+    """Nearest AWG size that is not smaller by more than a few percent."""
+    return SQ_TO_AWG[sq]
 
 
 @dataclass(frozen=True)
@@ -132,21 +164,7 @@ CONTROL_TRANSFORMERS: list[TransformerSpec] = [
 ]
 
 
-def select_control_transformer(required_kva: float) -> TransformerSpec:
-    for tr in CONTROL_TRANSFORMERS:
-        if tr.kva >= required_kva:
-            return tr
-    return CONTROL_TRANSFORMERS[-1]
-
-
-TEMP_DERATING: list[tuple[float, float]] = [
-    (30.0, 1.00),
-    (35.0, 0.94),
-    (40.0, 0.87),
-    (45.0, 0.79),
-    (50.0, 0.71),
-    (55.0, 0.61),
-]
+TRANSFORMER_IMPEDANCE_PCT = 3.0  # assumed; a low value gives the higher, conservative fault current
 
 
 def _make_breakers() -> dict[str, list[BreakerSpec]]:
@@ -330,27 +348,29 @@ def _make_drives() -> dict[str, list[DriveSpec]]:
     data: dict[str, list[DriveSpec]] = {}
 
     vendor_defs = [
-        ("LS Electric", "LSLV{code}G100-4EOFN", "L7NHB{watt:03d}U", 1.00),
-        ("Schneider Electric", "ATV320U{code}N4C", "LXM32MD{watt:03d}", 1.28),
-        ("Siemens", "6SL3210-1PE{code}-0UL0", "6SL3210-5FB1{watt:02d}", 1.35),
-        ("Mitsubishi Electric", "FR-E840-{code}K-1", "MR-J5-{watt:02d}G", 1.22),
-        ("ABB", "ACS380-040S-{code}A-4", "MFE190-04AN-{watt:02d}A", 1.30),
-        ("Fuji Electric", "FRN{code}E2S-4K", "RYH{watt:03d}F5-VV2", 1.08),
-        ("Omron", "3G3MX2-A4{code}-E", "R88D-1SN{watt:02d}H-ECT", 1.25),
+        # (vendor, 400 V inverter, 200 V inverter, servo part number, price factor)
+        ("LS Electric", "LSLV{code}G100-4EOFN", "LSLV{code}G100-2EONN", "L7NHB{watt:03d}U", 1.00),
+        ("Schneider Electric", "ATV320U{code}N4C", "ATV320U{code}M3C", "LXM32MD{watt:03d}", 1.28),
+        ("Siemens", "6SL3210-1PE{code}-0UL0", "6SL3210-5BB{code}-0UV1", "6SL3210-5FB1{watt:02d}", 1.35),
+        ("Mitsubishi Electric", "FR-E840-{code}K-1", "FR-E820-{code}K-1", "MR-J5-{watt:02d}G", 1.22),
+        ("ABB", "ACS380-040S-{code}A-4", "ACS380-040S-{code}A-2", "MFE190-04AN-{watt:02d}A", 1.30),
+        ("Fuji Electric", "FRN{code}E2S-4K", "FRN{code}E2S-2K", "RYH{watt:03d}F5-VV2", 1.08),
+        ("Omron", "3G3MX2-A4{code}-E", "3G3MX2-A2{code}-E", "R88D-1SN{watt:02d}H-ECT", 1.25),
     ]
 
-    for vendor, inv_prefix, srv_prefix, mult in vendor_defs:
+    for vendor, inv_400, inv_200, servo, mult in vendor_defs:
         items: list[DriveSpec] = []
         for kw in inv_kws:
             code = f"{int(round(kw * 10)):04d}"
-            pn = inv_prefix.format(code=code)
             price = int((185000 + kw * 95000) * mult)
-            items.append(DriveSpec(vendor, pn, "inverter", kw, 380, f"3P 380-480V VFD Inverter {kw}kW", price, 5))
+            for pattern, volts in ((inv_400, (380, 480)), (inv_200, (200, 240))):
+                spec = f"VFD Inverter {volts[0]}-{volts[1]}V {kw}kW"
+                items.append(DriveSpec(vendor, pattern.format(code=code), "inverter", kw, volts, spec, price, 5))
         for kw in srv_kws:
             watt = int(round(kw * 100))
-            pn = srv_prefix.format(watt=watt)
             price = int((420000 + kw * 260000) * mult)
-            items.append(DriveSpec(vendor, pn, "servo", kw, 220, f"AC Servo Drive {kw}kW (EtherCAT/Fieldbus)", price, 7))
+            spec = f"AC Servo Drive 200-240V {kw}kW (EtherCAT/Fieldbus)"
+            items.append(DriveSpec(vendor, servo.format(watt=watt), "servo", kw, (200, 240), spec, price, 7))
         data[vendor] = items
     return data
 
@@ -362,7 +382,7 @@ SMPS_LIST: list[SmpsSpec] = [
     SmpsSpec("Omron", "S8VK-G12024", 5.0, 120, "DIN Rail SMPS DC 24V 5A (120W)", 54000, 2),
     SmpsSpec("Omron", "S8VK-G24024", 10.0, 240, "DIN Rail SMPS DC 24V 10A (240W)", 82000, 2),
     SmpsSpec("MeanWell", "NDR-480-24", 20.0, 480, "DIN Rail SMPS DC 24V 20A (480W)", 128000, 3),
-    SmpsSpec("MeanWell", "TDR-960-24", 40.0, 960, "3P DIN Rail SMPS DC 24V 40A (960W)", 285000, 5),
+    SmpsSpec("MeanWell", "TDR-960-24", 40.0, 960, "3P DIN Rail SMPS DC 24V 40A (960W)", 285000, 5, (380, 480)),
 ]
 
 
@@ -429,67 +449,219 @@ SAFETY_RELAY_BY_VENDOR: dict[str, tuple[str, str, int, int]] = {
 }
 
 
-def select_breaker(vendor: str, required_a: float) -> BreakerSpec:
-    options = BREAKERS_3P.get(vendor, BREAKERS_3P["LS Electric"])
-    for b in options:
-        if b.rated_a >= required_a:
-            return b
-    return options[-1]
+@dataclass(frozen=True)
+class PlcBase:
+    part_number: str
+    io_slots: int
+    price_krw: int
+    lead_days: int
 
 
-def select_contactor(vendor: str, required_a: float) -> ContactorSpec:
-    options = CONTACTORS.get(vendor, CONTACTORS["LS Electric"])
-    for c in options:
-        if c.rated_a >= required_a:
-            return c
-    return options[-1]
+# Backplane or rail that carries the modules. NX and EtherCAT terminals snap onto a DIN rail.
+PLC_BASES: dict[str, list[PlcBase]] = {
+    "Mitsubishi Electric": [
+        PlcBase("R35B", 5, 180000, 5),
+        PlcBase("R38B", 8, 230000, 5),
+        PlcBase("R312B", 12, 310000, 7),
+    ],
+    "LS Electric": [
+        PlcBase("XGB-M04A", 4, 90000, 3),
+        PlcBase("XGB-M06A", 6, 110000, 3),
+        PlcBase("XGB-M08A", 8, 135000, 3),
+        PlcBase("XGB-M12A", 12, 175000, 3),
+    ],
+    "Siemens": [PlcBase("6ES7590-1AF30-0AA0", 12, 75000, 7)],
+    "Rockwell Automation": [
+        PlcBase("1756-A7", 6, 520000, 10),
+        PlcBase("1756-A10", 9, 690000, 10),
+        PlcBase("1756-A13", 12, 860000, 10),
+        PlcBase("1756-A17", 16, 1080000, 12),
+    ],
+}
 
 
-def select_drive(vendor: str, kind: str, required_kw: float) -> DriveSpec:
-    options = [d for d in DRIVES.get(vendor, DRIVES["LS Electric"]) if d.drive_kind == kind]
-    for d in options:
-        if d.rated_kw >= required_kw:
-            return d
-    return options[-1]
+@dataclass(frozen=True)
+class EnclosureSpec:
+    part_number: str
+    width: int
+    height: int
+    depth: int
+    label: str
+    price_krw: int
+    bays: int = 1
+    doors: int = 1
+
+    @property
+    def max_cooling_units(self) -> int:
+        """One door-mounted cooler per door."""
+        return self.bays * self.doors
 
 
-def select_smps(required_a: float) -> SmpsSpec:
-    for s in SMPS_LIST:
-        if s.output_a >= required_a:
-            return s
-    return SMPS_LIST[-1]
+ENCLOSURES: list[EnclosureSpec] = [
+    EnclosureSpec("Rittal AX 1280.000", 800, 1200, 400, "wall-mounted", 620000),
+    EnclosureSpec("Rittal VX 8085.000", 1000, 1800, 500, "free-standing, 1 door", 1280000),
+    EnclosureSpec("Rittal VX 8205.000", 1200, 2000, 500, "free-standing, 2 doors", 1620000, doors=2),
+    *(
+        EnclosureSpec(
+            "Rittal VX 8606.000", 1600 * bays, 2000, 600,
+            "free-standing, 2 doors" if bays == 1 else f"{bays} bayed sections, 1600 mm each",
+            2350000, bays, doors=2,
+        )
+        for bays in (1, 2, 3)
+    ),
+]
 
 
-def get_temp_derating(ambient_temp_c: float) -> float:
-    for temp, factor in TEMP_DERATING:
-        if ambient_temp_c <= temp:
-            return factor
-    return 0.61
+def select_breaker(vendor: str, required_a: float) -> Optional[BreakerSpec]:
+    return next((b for b in BREAKERS_3P[vendor] if b.rated_a >= required_a), None)
 
 
-def select_wire_sq(
-    design_current_a: float,
+def select_contactor(vendor: str, required_a: float) -> Optional[ContactorSpec]:
+    return next((c for c in CONTACTORS[vendor] if c.rated_a >= required_a), None)
+
+
+def voltage_matches(supply_v: int, rated: tuple[int, int]) -> bool:
+    """Equipment tolerates the usual ±10 % around its rated supply voltage."""
+    return rated[0] * 0.9 <= supply_v <= rated[1] * 1.1
+
+
+def select_drive(vendor: str, kind: str, required_kw: float, supply_v: int) -> Optional[DriveSpec]:
+    return next(
+        (
+            d
+            for d in DRIVES[vendor]
+            if d.drive_kind == kind and d.rated_kw >= required_kw and voltage_matches(supply_v, d.voltage_v)
+        ),
+        None,
+    )
+
+
+MAX_SMPS_UNITS = 4
+
+
+def select_smps(required_a: float) -> Optional[tuple[SmpsSpec, int]]:
+    """One supply that covers the load, or several of the largest type feeding separate 24 V groups."""
+    single = next((s for s in SMPS_LIST if s.output_a >= required_a), None)
+    if single:
+        return single, 1
+    count = math.ceil(required_a / SMPS_LIST[-1].output_a)
+    return (SMPS_LIST[-1], count) if count <= MAX_SMPS_UNITS else None
+
+
+def select_control_transformer(required_kva: float) -> Optional[TransformerSpec]:
+    return next((t for t in CONTROL_TRANSFORMERS if t.kva >= required_kva), None)
+
+
+def temperature_correction(ambient_temp_c: float) -> float:
+    return next((factor for limit, factor in TEMP_CORRECTION if ambient_temp_c <= limit), TEMP_CORRECTION[-1][1])
+
+
+@dataclass(frozen=True)
+class WireChoice:
+    sq: float
+    parallel: int
+    """Conductors per phase."""
+    ampacity_a: float
+    """Permissible current of the whole set after temperature and grouping correction (Iz)."""
+    voltage_drop_pct: float
+
+
+def wire_label(sq: float, parallel: int = 1) -> str:
+    size = f"{sq:g} SQ"
+    return size if parallel == 1 else f"{parallel}×{size}"
+
+
+def voltage_drop_pct(
+    sq: float, current_a: float, voltage_v: int, phases: int, length_m: float, power_factor: float = 1.0
+) -> float:
+    """IEC 60364-5-52 Annex G. Three-phase drop is line to line; one-phase and DC count both wires."""
+    k = math.sqrt(3) if phases == 3 else 2.0
+    sin_phi = math.sqrt(max(0.0, 1.0 - power_factor**2))
+    drop_v = k * length_m * current_a * (RHO_SERVICE / sq * power_factor + REACTANCE * sin_phi)
+    return round(drop_v / voltage_v * 100.0, 2)
+
+
+def select_wire(
+    required_ampacity_a: float,
+    load_current_a: float,
     voltage_v: int,
     phases: int,
     length_m: float,
     ambient_temp_c: float,
-    max_vdrop_pct: float = 3.0,
-) -> tuple[float, float]:
-    """Select minimum IEC/KS wire cross-section satisfying both ampacity & voltage drop."""
-    derating = get_temp_derating(ambient_temp_c) * 0.85
-    k_factor = 1.73205 if phases == 3 else 2.0
-    rho_op = 0.0178 * 1.18
+    max_drop_pct: float = 3.0,
+    power_factor: float = 1.0,
+    min_sq: float = 0.75,
+) -> Optional[WireChoice]:
+    """Smallest conductor that carries the current and keeps the voltage drop within the limit.
 
-    selected_sq = WIRE_AMPACITY_TABLE[-1][0]
-    selected_vd = 0.0
+    Up to four conductors per phase are used in parallel, from 50 mm2 upwards.
+    """
+    correction = temperature_correction(ambient_temp_c) * GROUPING_FACTOR
+    for parallel in range(1, 5):
+        for sq, base_a in WIRE_AMPACITY_TABLE:
+            if sq < min_sq or (parallel > 1 and sq < 50.0):
+                continue
+            ampacity = base_a * correction * parallel
+            drop = voltage_drop_pct(sq, load_current_a / parallel, voltage_v, phases, length_m, power_factor)
+            if ampacity >= required_ampacity_a and drop <= max_drop_pct:
+                return WireChoice(sq, parallel, round(ampacity, 1), drop)
+    return None
 
-    for sq, base_amp in WIRE_AMPACITY_TABLE:
-        allowable_amp = base_amp * derating
-        vdrop_v = (k_factor * rho_op * length_m * design_current_a) / sq
-        vdrop_pct = (vdrop_v / max(voltage_v, 1)) * 100.0
-        selected_sq = sq
-        selected_vd = vdrop_pct
-        if allowable_amp >= design_current_a and vdrop_pct <= max_vdrop_pct:
-            return sq, round(vdrop_pct, 2)
 
-    return selected_sq, round(selected_vd, 2)
+# Schaffner FN 3258 three-phase filters: rated current -> order number.
+EMI_FILTERS_3P: list[tuple[int, str]] = [
+    (7, "FN3258-7-44"),
+    (16, "FN3258-16-44"),
+    (30, "FN3258-30-33"),
+    (42, "FN3258-42-33"),
+    (55, "FN3258-55-34"),
+    (75, "FN3258-75-34"),
+    (100, "FN3258-100-35"),
+    (130, "FN3258-130-35"),
+    (180, "FN3258-180-40"),
+]
+
+
+# Schaffner FN 2090 one-phase filters. The connection suffix has to be confirmed.
+EMI_FILTERS_1P: list[tuple[int, str]] = [
+    (10, "FN2090-10-06"),
+    (16, "FN2090-16-08"),
+    (20, "FN2090-20-08"),
+    (30, "FN2090-30-08"),
+]
+
+
+# Typical outline dimensions in mm (width, height, depth) by rating. They reserve space in the layout;
+# the vendor drawing decides the drilling plan.
+Size = tuple[float, float, float]
+
+_BREAKER_SIZES: list[tuple[int, Size]] = [(60, (75, 130, 70)), (125, (90, 155, 80)), (250, (105, 165, 95)), (9999, (140, 260, 105))]
+_CONTACTOR_SIZES: list[tuple[int, Size]] = [(18, (45, 85, 90)), (35, (55, 90, 100)), (55, (75, 125, 115)), (90, (90, 130, 130)), (9999, (125, 165, 160))]
+_INVERTER_SIZES: list[tuple[float, Size]] = [(0.75, (75, 130, 135)), (1.5, (90, 160, 150)), (4.0, (130, 190, 165)), (7.5, (150, 250, 185)), (15.0, (190, 325, 205)), (9999, (230, 400, 230))]
+_SERVO_SIZES: list[tuple[float, Size]] = [(0.4, (45, 165, 150)), (1.0, (60, 170, 180)), (2.0, (90, 175, 195)), (9999, (130, 255, 210))]
+_TRANSFORMER_SIZES: list[tuple[float, Size]] = [(1.0, (150, 150, 130)), (3.0, (210, 210, 170)), (5.0, (260, 250, 200)), (9999, (330, 320, 240))]
+_SMPS_SIZES: list[tuple[float, Size]] = [(5.0, (40, 125, 115)), (10.0, (60, 125, 125)), (20.0, (86, 125, 129)), (9999, (110, 125, 150))]
+
+
+def _size(table: list, rating: float) -> Size:
+    return next(size for limit, size in table if rating <= limit)
+
+
+def breaker_size(rated_a: float) -> Size:
+    return _size(_BREAKER_SIZES, rated_a)
+
+
+def contactor_size(rated_a: float) -> Size:
+    return _size(_CONTACTOR_SIZES, rated_a)
+
+
+def drive_size(kind: str, rated_kw: float) -> Size:
+    return _size(_INVERTER_SIZES if kind == "inverter" else _SERVO_SIZES, rated_kw)
+
+
+def transformer_size(kva: float) -> Size:
+    return _size(_TRANSFORMER_SIZES, kva)
+
+
+def smps_size(output_a: float) -> Size:
+    return _size(_SMPS_SIZES, output_a)

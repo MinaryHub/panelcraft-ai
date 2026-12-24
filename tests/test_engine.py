@@ -1,14 +1,18 @@
-"""Comprehensive unit & integration tests for PanelCraft AI v0.2 engineering engine."""
+"""Tests of the calculation engine, the importers and exporters, storage and the MCP server."""
 
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
+from unittest import mock
+
+from openpyxl import Workbook
 
 from backend.engine.copilot import generate_interlock_code, parse_nl_spec
 from backend.engine.io_plc import build_plc_and_io
@@ -28,11 +32,11 @@ from backend.importers import (
     parse_catalog_file,
     parse_loads_file,
 )
-from backend.main import compute_full_design
 from backend.models import CopilotParseRequest, LlmConfig, LoadUnit, Project, ProjectSettings
+from backend.pipeline import compute_full_design
+from backend.revisions import diff_revisions
 from backend.storage import (
     create_revision,
-    diff_revisions,
     get_llm_config,
     init_db,
     list_custom_catalog,
@@ -44,37 +48,34 @@ from backend.storage import (
 )
 
 
-def _build_minimal_xlsx(rows: list[list[str]]) -> bytes:
-    """Build a genuine Office Open XML (.xlsx) workbook in memory for testing."""
+def _build_xlsx(rows: list[list[str]]) -> bytes:
+    book = Workbook()
+    for row in rows:
+        book.active.append(row)
     buf = io.BytesIO()
-    row_xml_parts = []
-    for r_idx, row in enumerate(rows, start=1):
-        cells = []
-        for c_idx, val in enumerate(row):
-            col_let = chr(ord("A") + c_idx)
-            cells.append(f'<c r="{col_let}{r_idx}" t="inlineStr"><is><t>{val}</t></is></c>')
-        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
-    sheet_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<sheetData>{"".join(row_xml_parts)}</sheetData></worksheet>'
-    )
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml.encode("utf-8"))
+    book.save(buf)
     return buf.getvalue()
 
 
-def _build_minimal_pdf(text_ascii: str) -> bytes:
-    """Build a valid FlateDecode-compressed minimal PDF byte stream for testing."""
-    content = f"BT /F1 12 Tf 72 720 Td ({text_ascii}) Tj ET".encode("utf-8")
-    compressed = zlib.compress(content)
-    return (
-        b"%PDF-1.4\n1 0 obj\n<< /Length "
-        + str(len(compressed)).encode("ascii")
-        + b" /Filter /FlateDecode >>\nstream\n"
-        + compressed
-        + b"\nendstream\nendobj\n%%EOF\n"
-    )
+def _build_pdf(text_ascii: str) -> bytes:
+    """One-page PDF with a compressed content stream and a cross-reference table."""
+    content = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({text_ascii}) Tj ET".encode("ascii"))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
 
 
 class TestPanelCraftEngine(unittest.TestCase):
@@ -126,7 +127,7 @@ class TestPanelCraftEngine(unittest.TestCase):
         self.assertIn("AI-KB-101", rule_ids)
         self.assertEqual(sum(1 for r in design.rule_checks if r.severity == "ERROR"), 0)
 
-        prj.loads = [l for l in prj.loads if l.load_type != "safety_circuit"]
+        prj.loads = [u for u in prj.loads if u.load_type != "safety_circuit"]
         design_no_saf = compute_full_design(prj, custom_catalog=[])
         self.assertTrue(any(r.rule_id == "SAF-001" and r.severity == "ERROR" for r in design_no_saf.rule_checks))
 
@@ -173,7 +174,7 @@ class TestPanelCraftEngine(unittest.TestCase):
 
     def test_excel_xlsx_and_csv_importers_with_custom_catalog_override(self) -> None:
         # 1. Load schedule .xlsx import
-        xlsx_bytes = _build_minimal_xlsx([
+        xlsx_bytes = _build_xlsx([
             ["태그", "부하명", "유형", "용량(kW)", "수량", "전압", "케이블길이", "안전등급"],
             ["CONV_X1", "엑셀 컨베이어", "인버터", "2.2", "3", "380", "25", ""],
             ["SAF_X1", "엑셀 비상정지", "안전회로", "0", "2", "24", "10", "PLe"],
@@ -200,12 +201,12 @@ class TestPanelCraftEngine(unittest.TestCase):
         self.assertTrue(any("사내표준" in b.lifecycle_status for b in design_custom.bom))
 
     def test_pdf_rfp_extractor_and_interlock_generator(self) -> None:
-        pdf_bytes = _build_minimal_pdf("3P 380V, Inverter Conveyor 2.2kW 3 units, Servo 750W 2 axes, Heater 4kW 1 unit, E-Stop 2 units PLe")
+        pdf_bytes = _build_pdf("3P 380V, Inverter Conveyor 2.2kW 3 units, Servo 750W 2 axes, Heater 4kW 1 unit, E-Stop 2 units PLe")
         extracted = extract_pdf_text(pdf_bytes)
         self.assertIn("Inverter Conveyor", extracted)
 
         parsed = parse_nl_spec(CopilotParseRequest(prompt=extracted, project_name="PDF RFP 테스트"))
-        ltypes = {l.load_type for l in parsed.suggested_project.loads}
+        ltypes = {u.load_type for u in parsed.suggested_project.loads}
         self.assertTrue({"motor_inv", "servo", "heater", "safety_circuit"}.issubset(ltypes))
 
         # Natural-language IEC 61131-3 ST Interlock & Alarm Generator
@@ -231,8 +232,8 @@ class TestPanelCraftEngine(unittest.TestCase):
 
             # LLM Config persistence
             cfg = LlmConfig(provider="ollama", base_url="http://192.168.0.10:11434", model="qwen2.5:14b")
-            save_llm_config(cfg, db)
-            loaded_cfg = get_llm_config(db)
+            save_llm_config(cfg, "TENANT-KBAT", db)
+            loaded_cfg = get_llm_config("TENANT-KBAT", db)
             self.assertEqual(loaded_cfg.provider, "ollama")
             self.assertEqual(loaded_cfg.model, "qwen2.5:14b")
 
@@ -248,7 +249,7 @@ class TestPanelCraftEngine(unittest.TestCase):
             r1 = create_revision(
                 prj.id, "Rev.A", "Draft", "테스터", "초도",
                 d1.bom_total_krw, len(d1.plc_channels), 0,
-                {"loads": [l.model_dump() for l in prj.loads], "bom": [b.model_dump() for b in d1.bom]},
+                {"loads": [u.model_dump() for u in prj.loads], "bom": [b.model_dump() for b in d1.bom]},
                 db_path=db,
             )
             prj.loads[0].quantity = 6
@@ -256,7 +257,7 @@ class TestPanelCraftEngine(unittest.TestCase):
             r2 = create_revision(
                 prj.id, "Rev.B", "Released", "테스터", "컨베이어 증설",
                 d2.bom_total_krw, len(d2.plc_channels), 0,
-                {"loads": [l.model_dump() for l in prj.loads], "bom": [b.model_dump() for b in d2.bom]},
+                {"loads": [u.model_dump() for u in prj.loads], "bom": [b.model_dump() for b in d2.bom]},
                 db_path=db,
             )
             self.assertEqual(len(list_revisions(prj.id, db)), 2)
@@ -293,7 +294,7 @@ class TestPanelCraftEngine(unittest.TestCase):
             r1 = create_revision(
                 prj.id, "Rev.A", "Draft", "Engineer", "Initial",
                 d1.bom_total_krw, len(d1.plc_channels), 0,
-                {"settings": prj.settings.model_dump(), "loads": [l.model_dump() for l in prj.loads], "bom": [b.model_dump() for b in d1.bom]},
+                {"settings": prj.settings.model_dump(), "loads": [u.model_dump() for u in prj.loads], "bom": [b.model_dump() for b in d1.bom]},
                 db_path=db,
             )
             promoted = update_revision_status(r1.id, "Released", db)
@@ -395,8 +396,10 @@ class TestPanelCraftEngine(unittest.TestCase):
 
     def test_v06_auth_rbac_and_2d_drag_collision_wire_bom(self) -> None:
         from fastapi import HTTPException
-        from backend.auth import create_access_token, decode_access_token, enforce_permission, hash_password, verify_password
+
+        from backend.auth import Principal, hash_password, verify_password
         from backend.db import DatabaseSession
+        from backend.security import decode_token, encode_token
         from backend.storage import create_user, get_user_by_email, list_users
 
         # 1. Password hashing & JWT round-trip
@@ -404,23 +407,23 @@ class TestPanelCraftEngine(unittest.TestCase):
         self.assertTrue(verify_password("s3cr3tPass!", pw_hash))
         self.assertFalse(verify_password("wrong", pw_hash))
 
-        token = create_access_token("USR-1", "eng@oem.com", "Alex", "designer", "TENANT-KBAT")
-        claims = decode_access_token(token)
-        self.assertEqual(claims["role"], "designer")
+        secret = "unit-test-secret-with-enough-characters"
+        self.assertEqual(decode_token(encode_token({"sub": "USR-1"}, secret, 60), secret)["sub"], "USR-1")
 
         # 2. RBAC enforcement matrix
-        self.assertIn("designer", enforce_permission(claims, "edit_project"))
+        designer = Principal(role="designer", name="Alex", home_tenant_id="TENANT-KBAT")
+        self.assertIn("designer", designer.require("edit_project"))
         with self.assertRaises(HTTPException) as ctx_rel:
-            enforce_permission(claims, "release_revision")
+            designer.require("release_revision")
         self.assertEqual(ctx_rel.exception.status_code, 403)
 
-        viewer_claims = {"name": "View", "role": "viewer"}
+        viewer = Principal(role="viewer", name="View", home_tenant_id="TENANT-KBAT")
         with self.assertRaises(HTTPException) as ctx_edit:
-            enforce_permission(viewer_claims, "edit_project")
+            viewer.require("edit_project")
         self.assertEqual(ctx_edit.exception.status_code, 403)
 
-        reviewer_claims = {"name": "Rev", "role": "reviewer"}
-        self.assertIn("reviewer", enforce_permission(reviewer_claims, "release_revision"))
+        reviewer = Principal(role="reviewer", name="Rev", home_tenant_id="TENANT-KBAT")
+        self.assertIn("reviewer", reviewer.require("release_revision"))
 
         # 3. DB adapter + seeded demo users
         with tempfile.TemporaryDirectory() as tmp:
@@ -451,6 +454,7 @@ class TestPanelCraftEngine(unittest.TestCase):
     def test_v07_iec60909_selectivity_iec60890_thermal_and_eplan_ema_library(self) -> None:
         import io
         import zipfile
+
         from backend.engine.macros import generate_eplan_ema_xml
         from backend.exporters import export_full_package_zip
         from backend.models import CustomEplanMacro
@@ -537,7 +541,20 @@ class TestPanelCraftEngine(unittest.TestCase):
         import json
         import subprocess
         import sys
-        from backend.mcp_server import get_mcp_server_metadata, handle_mcp_jsonrpc
+
+        from backend.auth import LOCAL_PRINCIPAL, Principal
+        from backend.mcp_server import get_mcp_server_metadata, handle_mcp_message
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.dict(os.environ, {"PANELCRAFT_DB_PATH": str(Path(folder.name) / "mcp.db")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def handle_mcp_jsonrpc(payload: dict, user: Principal = LOCAL_PRINCIPAL) -> dict | None:
+            return handle_mcp_message(payload, user)
+
+        init_db()
 
         # 1. Protocol initialize, ping, notifications, discovery
         init_res = handle_mcp_jsonrpc(
@@ -587,7 +604,7 @@ class TestPanelCraftEngine(unittest.TestCase):
         self.assertIn("<EplanPxfRoot", exp_res["result"]["structuredContent"]["content"])
 
         # 3. RBAC enforcement on mutating MCP tool (viewer must be denied)
-        viewer_user = {"name": "Client Viewer", "role": "viewer"}
+        viewer_user = Principal(role="viewer", name="Client Viewer", home_tenant_id="TENANT-KBAT")
         denied_res = handle_mcp_jsonrpc(
             {
                 "jsonrpc": "2.0",

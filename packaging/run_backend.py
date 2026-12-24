@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+
 import uvicorn
 
 from backend.main import app

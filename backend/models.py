@@ -2,9 +2,37 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, Optional
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _one_line(value: str) -> str:
+    """Labels end up in CSV, XML, DXF and PLC source, where a control character breaks the file."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+
+
+def _supported_phases(value: int) -> int:
+    if value not in (0, 1, 3):
+        raise ValueError("phases must be 3, 1 or 0 (DC)")
+    return value
+
+
+Label = Annotated[str, Field(max_length=200), AfterValidator(_one_line)]
+RequiredLabel = Annotated[str, Field(min_length=1, max_length=200), AfterValidator(_one_line)]
+Tag = Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_one_line)]
+Identifier = Annotated[str, Field(min_length=1, max_length=80), AfterValidator(_one_line)]
+
+
+class FiniteModel(BaseModel):
+    """Rejects NaN and Infinity, which would otherwise pass through every calculation."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
 
 StandardProfile = Literal["IEC 60204-1", "KS C IEC 60364", "UL 508A"]
@@ -43,38 +71,40 @@ LlmProvider = Literal["builtin", "ollama", "openai_compat"]
 class TenantOrg(BaseModel):
     """Multi-tenant manufacturer organization workspace."""
 
-    id: str
-    name: str
-    industry: str = "Industrial Automation"
-    titleblock_company: str = ""
+    id: Identifier
+    name: RequiredLabel
+    industry: Label = "Industrial Automation"
+    titleblock_company: Label = ""
     default_standard: StandardProfile = "IEC 60204-1"
     default_vendor: VendorProfile = "LS Electric"
     default_plc: PlcVendor = "Mitsubishi Electric"
-    created_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    created_at: str = Field(default_factory=_utc_now)
 
 
-class LoadUnit(BaseModel):
+class LoadUnit(FiniteModel):
     """Functional unit / load entry in the SSOT engineering model."""
 
-    id: str
-    tag: str = Field(..., description="Functional unit tag e.g. CONV_01")
-    name: str = Field(..., description="Descriptive Korean/English name")
+    id: Identifier
+    tag: Tag = Field(description="Functional unit tag e.g. CONV_01")
+    name: RequiredLabel = Field(description="Descriptive Korean/English name")
     load_type: LoadType
-    power_kw: float = Field(default=0.0, ge=0.0, description="Rated power in kW")
-    quantity: int = Field(default=1, ge=1, description="Number of identical channels or sub-loads")
-    voltage: int = Field(default=380, description="Operating voltage (480, 440, 380, 220, 24)")
-    phases: int = Field(default=3, description="3 for 3-phase, 1 for 1-phase, 0 for DC")
-    cable_length_m: float = Field(default=15.0, ge=1.0, description="Cable run length in meters")
+    power_kw: float = Field(default=0.0, ge=0.0, le=5000.0, description="Rated power of one channel in kW")
+    quantity: int = Field(default=1, ge=1, le=500, description="Number of identical channels or sub-loads")
+    voltage: int = Field(default=380, ge=12, le=1000, description="Operating voltage (480, 440, 380, 220, 24)")
+    phases: Annotated[int, AfterValidator(_supported_phases)] = Field(
+        default=3, description="3 for 3-phase, 1 for 1-phase, 0 for DC"
+    )
+    cable_length_m: float = Field(default=15.0, ge=1.0, le=5000.0, description="Cable run length in meters")
     power_factor: float = Field(default=0.85, gt=0.1, le=1.0)
     efficiency: float = Field(default=0.88, gt=0.1, le=1.0)
     demand_factor: float = Field(default=0.85, gt=0.1, le=1.0)
     safety_level: Optional[SafetyLevel] = None
     has_surge_suppressor: bool = True
     has_emi_filter: bool = True
-    notes: str = ""
+    notes: str = Field(default="", max_length=2000)
 
 
-class ProjectSettings(BaseModel):
+class ProjectSettings(FiniteModel):
     standard_profile: StandardProfile = "IEC 60204-1"
     power_system: PowerSystem = "3P_380V_60Hz"
     control_voltage_dc: int = 24
@@ -89,31 +119,31 @@ class ProjectSettings(BaseModel):
     enclosure_install_type: Literal["freestanding_all_open", "wall_mounted", "bayed_side_by_side"] = "freestanding_all_open"
 
 
-class Project(BaseModel):
-    id: str
+class Project(FiniteModel):
+    id: Identifier
     tenant_id: str = "TENANT-KBAT"
-    name: str
-    client: str = "Standard Automation Line"
-    description: str = ""
+    name: RequiredLabel
+    client: Label = "Standard Automation Line"
+    description: str = Field(default="", max_length=5000)
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
-    loads: list[LoadUnit] = Field(default_factory=list)
+    loads: list[LoadUnit] = Field(default_factory=list, max_length=300)
     layout_overrides: dict[str, dict[str, float]] = Field(
         default_factory=dict,
         description="Custom user-dragged 2D mounting plate coordinates {tag: {x_mm, y_mm}}",
     )
-    updated_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    updated_at: str = Field(default_factory=_utc_now)
 
 
-class CustomCatalogItem(BaseModel):
+class CustomCatalogItem(FiniteModel):
     """Company-specific preferred component entry imported via Excel/CSV (tenant-scoped)."""
 
     id: str
     tenant_id: str = "TENANT-KBAT"
     category: Literal["MCCB", "MC", "INVERTER", "SERVO", "SMPS"]
-    manufacturer: str
-    part_number: str
-    rated_value: float = Field(..., description="Rated Amps (MCCB/MC/SMPS) or Rated kW (INVERTER/SERVO)")
-    spec: str
+    manufacturer: RequiredLabel
+    part_number: RequiredLabel
+    rated_value: float = Field(gt=0, description="Rated Amps (MCCB/MC/SMPS) or Rated kW (INVERTER/SERVO)")
+    spec: Label
     unit_price_krw: int = Field(default=0, ge=0)
     lead_time_days: int = Field(default=3, ge=0)
     lifecycle_status: str = "Preferred (사내표준)"
@@ -130,12 +160,19 @@ class LoadCalculationResult(BaseModel):
     rated_current_a: float
     design_current_a: float
     starting_current_a: float
+    voltage_v: int
+    phases: int
+    quantity: int
     wire_sq: float
+    wire_parallel: int = Field(default=1, description="Conductors per phase")
     wire_awg: str = "16 AWG"
+    wire_ampacity_a: float = Field(description="Permissible current Iz after correction factors")
     voltage_drop_pct: float
     breaker_rating_a: int
-    breaker_icu_ka: int = 25
+    breaker_icu_ka: int = Field(default=0, description="0 when the breaking capacity is not known")
     breaker_part: str
+    breaker_tag: str
+    switch_tag: Optional[str] = Field(default=None, description="Contactor or drive")
     contactor_part: Optional[str] = None
     drive_part: Optional[str] = None
     dc24v_current_a: float = 0.0
@@ -153,7 +190,7 @@ class SelectivityBranchItem(BaseModel):
     downstream_part: str
     downstream_rating_a: int
     downstream_icu_ka: int
-    ik3_branch_ka: float
+    ik3_branch_ka: float = Field(description="Prospective fault current at the branch breaker")
     selectivity_ratio: float
     coordination_status: Literal["TOTAL", "PARTIAL", "NON_SELECTIVE"]
     breaking_ok: bool
@@ -175,8 +212,23 @@ class ThermalAnalysis(BaseModel):
     required_airflow_m3h: float
     cooling_mode: Literal["NATURAL", "FILTER_FAN", "PANEL_AC"]
     recommended_cooling_part: str
-    recommended_cooling_capacity_w: int
+    recommended_cooling_capacity_w: int = Field(description="Total of all cooling units")
+    cooling_units: int = 1
+    cooling_sufficient: bool = Field(description="False when no catalog solution keeps the temperature limit")
     thermal_margin_c: float
+
+
+UnresolvedItem = Literal[
+    "breaker", "contactor", "drive", "wire", "emi_filter", "smps", "transformer", "plc_rack"
+]
+
+
+class UnresolvedPart(BaseModel):
+    """A part the catalog cannot supply. The design is incomplete until someone chooses one."""
+
+    item: UnresolvedItem
+    target_tag: str
+    required: str
 
 
 class PowerSummary(BaseModel):
@@ -190,8 +242,10 @@ class PowerSummary(BaseModel):
     main_breaker_icu_ka: int = 25
     main_breaker_part: str
     main_wire_sq: float
+    main_wire_parallel: int = 1
     main_wire_awg: str = "10 AWG"
-    panel_sccr_ka: int = 18
+    main_wire_ampacity_a: float
+    panel_sccr_ka: int = Field(description="Lowest breaking capacity on the incoming voltage; 0 when unknown")
     ik3_main_ka: float = 0.0
     ip_peak_ka: float = 0.0
     ik1_min_ka: float = 0.0
@@ -201,15 +255,19 @@ class PowerSummary(BaseModel):
     thermal_analysis: Optional[ThermalAnalysis] = None
     transformer_part: Optional[str] = None
     transformer_kva: float = 0.0
+    transformer_phases: int = 0
     total_dc24v_current_a: float
     smps_required_a: float
     smps_selected_part: str
-    smps_capacity_a: float
+    smps_capacity_a: float = Field(description="Total of all supplies")
+    smps_count: int = 1
+    smps_on_mains: bool = Field(description="False when the 24 V supply is fed by the step-down transformer")
     total_heat_loss_w: float
     cooling_required_m3h: float
     cooling_solution: str
     enclosure_size_mm: str
     enclosure_part: str
+    unresolved_parts: list[UnresolvedPart] = Field(default_factory=list)
 
 
 class BomItem(BaseModel):
@@ -239,6 +297,18 @@ class PlcModule(BaseModel):
     end_address: str
 
 
+SignalRole = Literal[
+    "POWER_OK", "AUTO_MODE", "START_PB", "STOP_PB", "RESET_PB",
+    "LAMP_GREEN", "LAMP_AMBER", "LAMP_RED", "BUZZER",
+    "RUN_FEEDBACK", "OVERLOAD_TRIP", "RUN_COMMAND",
+    "DRIVE_RUNNING", "DRIVE_FAULT", "DRIVE_FORWARD", "DRIVE_RESET", "SPEED_REFERENCE",
+    "SERVO_READY", "SERVO_ALARM", "SERVO_HOME", "SERVO_ON", "SERVO_RESET",
+    "OVERTEMPERATURE", "HEATER_ENABLE", "TEMPERATURE",
+    "VALVE", "SENSOR",
+    "SAFETY_OK", "ESTOP_STATUS", "SAFETY_RESET",
+]
+
+
 class PlcChannel(BaseModel):
     channel_id: str
     io_type: Literal["DI", "DO", "AI", "AO"]
@@ -249,6 +319,8 @@ class PlcChannel(BaseModel):
     wire_number: str
     unit_tag: str
     signal_name: str
+    role: SignalRole
+    symbol: str = Field(description="PLC variable name, unique in the project")
     voltage: str = "DC 24V"
 
 
@@ -272,6 +344,9 @@ class RuleCheckItem(BaseModel):
     title: str
     detail: str
     recommendation: str
+    title_en: str
+    detail_en: str
+    recommendation_en: str
 
 
 class SchematicSheet(BaseModel):
@@ -293,6 +368,7 @@ class LayoutComponent(BaseModel):
     d_mm: float
     heat_w: float = 0.0
     clearance_mm: float = 0.0
+    unit_tag: str = Field(default="", description="Load this component belongs to")
 
 
 class LayoutIssue(BaseModel):
@@ -300,6 +376,7 @@ class LayoutIssue(BaseModel):
     code: str
     targets: list[str]
     message: str
+    message_ko: str
 
 
 class WireLengthEstimate(BaseModel):
@@ -358,32 +435,46 @@ class RevisionRecord(BaseModel):
     snapshot_json: dict[str, Any]
 
 
-class LlmConfig(BaseModel):
+class LlmConfig(FiniteModel):
     provider: LlmProvider = "builtin"
-    base_url: str = "https://api.openai.com/v1"
-    model: str = "gpt-4o-mini"
-    api_key: str = ""
+    base_url: str = Field(default="https://api.openai.com/v1", max_length=500)
+    model: str = Field(default="gpt-4o-mini", max_length=200)
+    api_key: str = Field(default="", max_length=500, description="Write-only: never returned by the API")
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
     timeout_sec: int = Field(default=25, ge=5, le=120)
+    has_api_key: bool = Field(default=False, description="A key is stored. Send it back unchanged to keep that key")
+    server_default: bool = Field(default=False, description="Comes from the server environment")
+
+    def masked(self, show_address: bool = True) -> LlmConfig:
+        """Copy that is safe to send to a client."""
+        return self.model_copy(
+            update={
+                "api_key": "",
+                "has_api_key": bool(self.api_key),
+                "base_url": self.base_url if show_address else "",
+            }
+        )
 
 
 class CopilotParseRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(min_length=1, max_length=100_000)
     tenant_id: str = "TENANT-KBAT"
     preferred_vendor: Optional[VendorProfile] = None
     plc_vendor: Optional[PlcVendor] = None
-    project_name: Optional[str] = None
+    project_name: Optional[Label] = None
 
 
 class CopilotParseResponse(BaseModel):
     suggested_project: Project
     extracted_notes: list[str]
-    confidence: float
+    confidence: Optional[float] = Field(
+        default=None, description="Share of the load ratings and quantities that were stated, not assumed"
+    )
     engine_used: str = "Offline Deterministic Parser"
 
 
 class InterlockRequest(BaseModel):
-    requirement_text: str
+    requirement_text: str = Field(min_length=1, max_length=20_000)
 
 
 class InterlockRule(BaseModel):
@@ -416,7 +507,7 @@ class ImportCatalogResponse(BaseModel):
 
 
 class UpdateConfig(BaseModel):
-    github_repo: str = "knoxxr/panelcraft-ai"
+    github_repo: str = Field(default="MinaryHub/panelcraft-ai", pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     channel: Literal["stable", "beta"] = "stable"
     auto_check_on_startup: bool = True
 
@@ -469,6 +560,10 @@ class AuditLogEntry(BaseModel):
 UserRole = Literal["admin", "reviewer", "designer", "viewer"]
 
 
+Email = Annotated[str, Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")]
+NewPassword = Annotated[str, Field(min_length=10, max_length=128)]
+
+
 class UserPublic(BaseModel):
     id: str
     email: str
@@ -477,29 +572,71 @@ class UserPublic(BaseModel):
     tenant_id: str
     permissions: list[str] = Field(default_factory=list)
     created_at: str
+    is_active: bool = True
+    is_platform_admin: bool = False
 
 
 class AuthRegisterRequest(BaseModel):
-    email: str
-    password: str = Field(..., min_length=6)
-    full_name: str
+    """Sign-up creates a new organization whose first administrator is the caller."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: Email
+    password: NewPassword
+    full_name: RequiredLabel
+    organization_name: RequiredLabel
+
+
+class CreateUserRequest(BaseModel):
+    """An administrator adds a member to their own organization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: Email
+    password: NewPassword
+    full_name: RequiredLabel
     role: UserRole = "designer"
-    tenant_id: str = "TENANT-KBAT"
+
+
+class UpdateUserAccessRequest(BaseModel):
+    role: UserRole
+    is_active: bool = True
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(max_length=128)
+    new_password: NewPassword
 
 
 class AuthLoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=128)
 
 
 class AuthTokenResponse(BaseModel):
     access_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105
     user: UserPublic
 
 
+class LayoutPosition(FiniteModel):
+    x_mm: float = Field(ge=0, le=10_000)
+    y_mm: float = Field(ge=0, le=10_000)
+
+
 class LayoutPositionsUpdateRequest(BaseModel):
-    positions: dict[str, dict[str, float]]
+    positions: dict[Tag, LayoutPosition] = Field(min_length=1, max_length=2000)
+
+
+class CreateRevisionRequest(BaseModel):
+    version_tag: RequiredLabel
+    status: RevisionStatus = "Draft"
+    author: Label = ""
+    summary: str = Field(default="", max_length=2000)
+
+
+class RevisionStatusRequest(BaseModel):
+    status: RevisionStatus
 
 
 class CustomEplanMacro(BaseModel):
@@ -515,20 +652,20 @@ class CustomEplanMacro(BaseModel):
     name: str
     description: str = ""
     placeholder_vars: dict[str, str] = Field(default_factory=dict)
-    updated_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    updated_at: str = Field(default_factory=_utc_now)
 
 
 class CustomEplanMacroRequest(BaseModel):
-    id: Optional[str] = None
-    tenant_id: str = "TENANT-KBAT"
-    macro_code: str
-    eplan_file: str
-    variant: str = "A"
+    id: Optional[Label] = None
+    tenant_id: Optional[str] = None
+    macro_code: RequiredLabel
+    eplan_file: RequiredLabel
+    variant: str = Field(default="A", pattern=r"^\s*[A-Pa-p]")
     representation_type: Literal["Multi-line", "Single-line", "Panel layout", "Overview"] = "Multi-line"
     target_load_type: LoadType
-    name: str
-    description: str = ""
-    placeholder_vars: dict[str, str] = Field(default_factory=dict)
+    name: RequiredLabel
+    description: str = Field(default="", max_length=2000)
+    placeholder_vars: dict[Label, Label] = Field(default_factory=dict, max_length=100)
 
 
 

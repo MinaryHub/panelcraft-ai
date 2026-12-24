@@ -1,11 +1,15 @@
-"""Standard Reusable EPLAN Circuit Macro & Functional Unit Library."""
+"""Standard circuit modules and the placeholder data for EPLAN macros."""
 
 from __future__ import annotations
 
+import re
 import uuid
+import xml.etree.ElementTree as ET
+from typing import Optional
 
-from backend.models import CircuitMacroTemplate, LoadUnit, Project
-
+from backend.catalog import wire_label
+from backend.engine.calculator import POWER_SYSTEM_SPECS
+from backend.models import CircuitMacroTemplate, CustomEplanMacro, LoadCalculationResult, LoadUnit, Project
 
 STANDARD_MACROS: list[CircuitMacroTemplate] = [
     CircuitMacroTemplate(
@@ -85,124 +89,100 @@ STANDARD_MACROS: list[CircuitMacroTemplate] = [
 
 
 def instantiate_macro_units(macro_id: str, project: Project) -> list[LoadUnit]:
-    """Instantiate unique LoadUnits from a standard macro adapted to the project's primary power system."""
+    """New load units of a standard macro with free tags and the supply voltage of the project."""
     macro = next((m for m in STANDARD_MACROS if m.macro_id == macro_id), None)
     if not macro:
         return []
-
-    sys_v = 480 if "480" in project.settings.power_system else (440 if "440" in project.settings.power_system else (220 if "220" in project.settings.power_system else 380))
-    sys_p = 1 if project.settings.power_system.startswith("1P") else 3
-    existing_tags = {l.tag.upper() for l in project.loads}
-
+    volts, phases = POWER_SYSTEM_SPECS[project.settings.power_system]
+    used = {load.tag.upper() for load in project.loads}
     created: list[LoadUnit] = []
-    for raw in macro.loads:
-        base_tag = raw["tag"]
-        tag = base_tag
-        seq = 2
-        while tag.upper() in existing_tags:
-            tag = f"{base_tag}_{seq:02d}"
-            seq += 1
-        existing_tags.add(tag.upper())
-
-        data = dict(raw)
-        data["id"] = f"mac_{uuid.uuid4().hex[:6]}"
-        data["tag"] = tag
-        if data["load_type"] in ("motor_dol", "motor_inv", "heater"):
-            data.setdefault("voltage", sys_v)
-            data.setdefault("phases", sys_p)
-        created.append(LoadUnit(**data))
+    for template in macro.loads:
+        tag, number = template["tag"], 2
+        while tag.upper() in used:
+            tag, number = f"{template['tag']}_{number:02d}", number + 1
+        used.add(tag.upper())
+        supply = {"voltage": volts, "phases": phases} if template["load_type"] in ("motor_dol", "motor_inv", "heater") else {}
+        created.append(LoadUnit(**{**supply, **template, "id": f"mac_{uuid.uuid4().hex[:12]}", "tag": tag}))
     return created
+
+
+class UnknownMacroError(ValueError):
+    """No circuit of the project uses the requested macro file."""
+
+
+DEFAULT_PLACEHOLDERS = {
+    "<DeviceTag>": "{iec_device_tag}",
+    "<MCCB_Part>": "{breaker_part}",
+    "<MCCB_Rating_A>": "{breaker_rating_a}",
+    "<Drive_or_MC>": "{drive_or_mc}",
+    "<Wire_SQ>": "{wire_sq}",
+    "<Wire_AWG>": "{wire_awg}",
+}
+
+
+def _placeholder_values(calc: LoadCalculationResult) -> dict[str, str]:
+    return {
+        "tag": calc.tag,
+        "name": calc.name,
+        "iec_device_tag": calc.iec_device_tag,
+        "breaker_tag": calc.breaker_tag,
+        "breaker_part": calc.breaker_part,
+        "breaker_rating_a": str(calc.breaker_rating_a),
+        "breaker_icu_ka": str(calc.breaker_icu_ka),
+        "switch_tag": calc.switch_tag or "",
+        "drive_or_mc": calc.drive_part or calc.contactor_part or "-",
+        "wire_sq": wire_label(calc.wire_sq, calc.wire_parallel).removesuffix(" SQ"),
+        "wire_awg": calc.wire_awg,
+        "rated_current_a": str(calc.rated_current_a),
+    }
+
+
+def _resolve(binding: str, values: dict[str, str]) -> str:
+    """Fill in ``{name}`` placeholders. Unknown names stay visible in the text."""
+    return re.sub(r"\{(\w+)\}", lambda match: values.get(match.group(1), match.group(0)), binding)
 
 
 def generate_eplan_ema_xml(
     project: Project,
-    calcs: list,
-    custom_macros: list | None = None,
-    target_macro_file: str | None = None,
+    calcs: list[LoadCalculationResult],
+    custom_macros: Optional[list[CustomEplanMacro]] = None,
+    target_macro_file: Optional[str] = None,
 ) -> tuple[str, str]:
-    """Generate an EPLAN Electric P8 Window Macro XML (.ema) with Placeholder Object ValueSets.
+    """Placeholder values of all circuits that use one macro file. Returns (file name, XML).
 
-    Returns (filename, xml_content).
+    The file is an exchange format of PanelCraft for scripts that fill EPLAN placeholder objects.
+    It is not a macro drawing: the drawing itself stays in the EPLAN macro library.
     """
-    import xml.etree.ElementTree as ET
-    from xml.dom import minidom
+    macro_file = target_macro_file or (calcs[0].eplan_macro if calcs else "")
+    selected = [c for c in calcs if c.eplan_macro == macro_file]
+    if not selected:
+        raise UnknownMacroError(f"No circuit of this project uses the macro file '{macro_file}'.")
+    custom = next((m for m in custom_macros or [] if m.eplan_file == macro_file), None)
+    variant = custom.variant if custom else selected[0].eplan_macro_variant
+    representation = custom.representation_type if custom else "Multi-line"
+    bindings = (custom.placeholder_vars if custom else None) or DEFAULT_PLACEHOLDERS
 
-    custom_by_file = {m.eplan_file: m for m in (custom_macros or [])}
-    selected_calcs = [c for c in calcs if not target_macro_file or c.eplan_macro == target_macro_file]
-    if not selected_calcs:
-        selected_calcs = calcs[:1]
-
-    macro_name = target_macro_file or (selected_calcs[0].eplan_macro if selected_calcs else "EPLAN_M_PANEL.ema")
-    cm = custom_by_file.get(macro_name)
-    variant = cm.variant if cm else (selected_calcs[0].eplan_macro_variant if selected_calcs else "A")
-    rep_type = cm.representation_type if cm else "Multi-line"
-
-    root = ET.Element(
-        "EplanPxfRoot",
-        {
-            "Name": project.name,
-            "Type": "WindowMacro",
-            "Version": "2024.0",
-            "Generator": "PanelCraft AI SSOT",
-        },
-    )
+    root = ET.Element("EplanPxfRoot", {"Name": project.name, "Type": "WindowMacro", "Version": "2024.0", "Generator": "PanelCraft AI"})
+    root.append(ET.Comment(" Placeholder values for an EPLAN macro. This is not a native EPLAN macro drawing. "))
     meta = ET.SubElement(root, "MacroMetadata")
-    ET.SubElement(meta, "MacroFile").text = macro_name
-    ET.SubElement(meta, "Variant").text = variant
-    ET.SubElement(meta, "RepresentationType").text = rep_type
-    ET.SubElement(meta, "Standard").text = project.settings.standard_profile
-    ET.SubElement(meta, "PowerSystem").text = project.settings.power_system
-
-    # EPLAN Placeholder Object (O117) with resolved ValueSets for each matching circuit
-    placeholder_obj = ET.SubElement(
-        root,
-        "O117",
-        {
-            "MacroName": macro_name,
-            "Variant": variant,
-            "RepresentationType": rep_type,
-        },
+    for key, value in (
+        ("MacroFile", macro_file), ("Variant", variant), ("RepresentationType", representation),
+        ("Standard", project.settings.standard_profile), ("PowerSystem", project.settings.power_system),
+    ):
+        ET.SubElement(meta, key).text = value
+    placeholder = ET.SubElement(
+        root, "O117", {"MacroName": macro_file, "Variant": variant, "RepresentationType": representation}
     )
-    vars_el = ET.SubElement(placeholder_obj, "PlaceholderVariables")
-    default_vars = (
-        cm.placeholder_vars
-        if (cm and cm.placeholder_vars)
-        else {
-            "<DeviceTag>": "{iec_device_tag}",
-            "<MCCB_Part>": "{breaker_part}",
-            "<MCCB_Rating_A>": "{breaker_rating_a}",
-            "<Drive_or_MC>": "{drive_or_mc}",
-            "<Wire_SQ>": "{wire_sq}",
-            "<Wire_AWG>": "{wire_awg}",
-        }
-    )
-    for k, v in default_vars.items():
-        ET.SubElement(vars_el, "Variable", {"Name": k, "Binding": v})
-
-    value_sets = ET.SubElement(placeholder_obj, "ValueSets")
-    for idx, c in enumerate(selected_calcs, start=1):
-        vs = ET.SubElement(value_sets, "ValueSet", {"Name": f"{c.tag}_SET{idx}", "UnitTag": c.tag})
-        ctx = {
-            "tag": c.tag,
-            "name": c.name,
-            "iec_device_tag": c.iec_device_tag,
-            "breaker_part": c.breaker_part,
-            "breaker_rating_a": str(c.breaker_rating_a),
-            "breaker_icu_ka": str(c.breaker_icu_ka),
-            "drive_or_mc": c.drive_part or c.contactor_part or "-",
-            "wire_sq": str(c.wire_sq),
-            "wire_awg": c.wire_awg,
-            "rated_current_a": str(c.rated_current_a),
-        }
-        for var_name, tmpl in default_vars.items():
-            resolved = tmpl
-            for ck, cv in ctx.items():
-                resolved = resolved.replace("{" + ck + "}", cv)
-            ET.SubElement(vs, "Value", {"Variable": var_name}).text = resolved
-
-    pretty = minidom.parseString(ET.tostring(root, encoding="utf-8")).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
-    safe_fname = macro_name.replace("\\", "/").split("/")[-1]
-    if not safe_fname.lower().endswith(".ema"):
-        safe_fname += ".ema"
-    return safe_fname, pretty
-
+    variables = ET.SubElement(placeholder, "PlaceholderVariables")
+    for name, binding in bindings.items():
+        ET.SubElement(variables, "Variable", {"Name": name, "Binding": binding})
+    value_sets = ET.SubElement(placeholder, "ValueSets")
+    for number, calc in enumerate(selected, start=1):
+        values = _placeholder_values(calc)
+        value_set = ET.SubElement(value_sets, "ValueSet", {"Name": f"{calc.tag}_SET{number}", "UnitTag": calc.tag})
+        for name, binding in bindings.items():
+            ET.SubElement(value_set, "Value", {"Variable": name}).text = _resolve(binding, values)
+    ET.indent(root)
+    content = ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8") + "\n"
+    file_name = macro_file.replace("\\", "/").rsplit("/", 1)[-1]
+    return file_name if file_name.lower().endswith(".ema") else f"{file_name}.ema", content

@@ -1,427 +1,397 @@
-"""Zero-dependency importers for Excel (.xlsx), CSV, and RFP PDF/TXT files."""
+"""Read load schedules and company part lists (.xlsx, .csv) and the text of RFP documents (.pdf, .txt)."""
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import re
 import uuid
 import zipfile
-import zlib
-import xml.etree.ElementTree as ET
-from typing import Any
+from collections.abc import Iterable
+from datetime import date
+from typing import Any, Optional
 
-from backend.models import CustomCatalogItem, LoadUnit
+from openpyxl import load_workbook
+from pydantic import ValidationError
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
+from backend.config import MIB
+from backend.engine.calculator import POWER_SYSTEM_SPECS
+from backend.models import CustomCatalogItem, LoadUnit, ProjectSettings
+
+MAX_ROWS = 5000
+MAX_COLUMNS = 60
+MAX_UNPACKED_BYTES = 100 * MIB
+MAX_PDF_PAGES = 300
+MAX_TEXT_CHARS = 400_000
 
 
-# ---------------------------------------------------------------------------
-# Generic Excel (.xlsx) & CSV Tabular Reader
-# ---------------------------------------------------------------------------
-
-def _col_letters_to_index(col_ref: str) -> int:
-    letters = "".join(ch for ch in col_ref if ch.isalpha()).upper()
-    idx = 0
-    for ch in letters:
-        idx = idx * 26 + (ord(ch) - ord("A") + 1)
-    return max(0, idx - 1)
+class ImportFileError(ValueError):
+    """The file cannot be read. The message is safe to show to the user."""
 
 
-def read_xlsx_rows(data: bytes) -> list[list[str]]:
-    """Parse first worksheet of an .xlsx file using Python standard library only."""
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
-            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-            for si in root.findall("m:si", ns):
-                texts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
-                shared_strings.append("".join(texts))
+# -- tables ------------------------------------------------------------------------
 
-        sheet_candidates = sorted(
-            n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
-        )
-        if not sheet_candidates:
-            return []
 
-        sheet_root = ET.fromstring(zf.read(sheet_candidates[0]))
-        rows: list[list[str]] = []
-        for row_el in sheet_root.iter():
-            if not row_el.tag.endswith("}row"):
+def _cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _read_xlsx(data: bytes) -> list[list[str]]:
+    """Rows of the first visible worksheet that has any."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if sum(entry.file_size for entry in archive.infolist()) > MAX_UNPACKED_BYTES:
+                raise ImportFileError("The workbook is too large when unpacked.")
+        book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        for sheet in book.worksheets:
+            if sheet.sheet_state != "visible":
                 continue
-            row_map: dict[int, str] = {}
-            max_col = -1
-            for c_el in row_el:
-                if not c_el.tag.endswith("}c"):
-                    continue
-                ref = c_el.attrib.get("r", "")
-                col_idx = _col_letters_to_index(ref) if ref else (max_col + 1)
-                max_col = max(max_col, col_idx)
-                cell_type = c_el.attrib.get("t", "")
+            rows = [
+                [_cell_text(value) for value in row]
+                for row in sheet.iter_rows(max_row=MAX_ROWS + 1, max_col=MAX_COLUMNS, values_only=True)
+            ]
+            rows = [row for row in rows if any(row)]
+            if rows:
+                return rows
+        return []
+    except ImportFileError:
+        raise
+    except Exception as exc:  # openpyxl raises many different types for damaged files
+        raise ImportFileError("This is not a readable Excel workbook (.xlsx).") from exc
 
-                val = ""
-                if cell_type == "inlineStr":
-                    val = "".join(t.text or "" for t in c_el.iter() if t.tag.endswith("}t"))
-                else:
-                    v_el = next((ch for ch in c_el if ch.tag.endswith("}v")), None)
-                    if v_el is not None and v_el.text is not None:
-                        if cell_type == "s":
-                            s_idx = int(v_el.text)
-                            val = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
-                        else:
-                            val = v_el.text
-                row_map[col_idx] = val.strip()
 
-            if max_col >= 0:
-                row_vals = [row_map.get(i, "") for i in range(max_col + 1)]
-                if any(cell != "" for cell in row_vals):
-                    rows.append(row_vals)
+def _decode_text(data: bytes) -> str:
+    for encoding in ("utf-8-sig", "cp949"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ImportFileError("The text encoding is not supported. Save the file as UTF-8.")
+
+
+def _read_csv(data: bytes) -> list[list[str]]:
+    text = _decode_text(data)
+    first_line = text.lstrip().split("\n", 1)[0]
+    delimiter = max(",;\t", key=first_line.count)
+    try:
+        rows = []
+        for row in csv.reader(io.StringIO(text), delimiter=delimiter):
+            if any(cell.strip() for cell in row):
+                rows.append([cell.strip() for cell in row[:MAX_COLUMNS]])
+            if len(rows) > MAX_ROWS + 1:
+                break
         return rows
+    except csv.Error as exc:
+        raise ImportFileError("This is not a readable CSV file.") from exc
 
 
 def read_tabular_rows(filename: str, data: bytes) -> list[list[str]]:
-    """Read rows from .xlsx or .csv (UTF-8 / UTF-8-BOM / CP949)."""
-    lower = filename.lower()
-    if lower.endswith(".xlsx") or data[:2] == b"PK":
-        return read_xlsx_rows(data)
-
-    text: str | None = None
-    for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-        try:
-            text = data.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        text = data.decode("utf-8", errors="replace")
-
-    reader = csv.reader(io.StringIO(text))
-    return [[cell.strip() for cell in row] for row in reader if any(c.strip() for c in row)]
+    if data[:4] == b"\xd0\xcf\x11\xe0" or filename.lower().endswith(".xls"):
+        raise ImportFileError("The old .xls format is not supported. Save the file as .xlsx or .csv.")
+    rows = _read_xlsx(data) if data[:2] == b"PK" or filename.lower().endswith(".xlsx") else _read_csv(data)
+    if len(rows) > MAX_ROWS:
+        raise ImportFileError(f"The table has more than {MAX_ROWS} rows.")
+    return rows
 
 
-# ---------------------------------------------------------------------------
-# Load Schedule Importer (Excel / CSV -> list[LoadUnit])
-# ---------------------------------------------------------------------------
+def _normalize(text: str) -> str:
+    return re.sub(r"[\s_\-/·.()\[\]]+", "", text.lower())
+
+
+class _Table:
+    """Data rows addressed by column names instead of positions."""
+
+    def __init__(self, filename: str, data: bytes, columns: dict[str, tuple[str, ...]]) -> None:
+        rows = read_tabular_rows(filename, data)
+        if len(rows) < 2:
+            raise ImportFileError("The table needs a header row and at least one data row.")
+        self.header = [_normalize(cell) for cell in rows[0]]
+        self.rows = rows[1:]
+        self.index: dict[str, int] = {}
+        # An exact header wins over one that only contains the name, and no column is used twice.
+        for exact in (True, False):
+            for key, names in columns.items():
+                if key not in self.index:
+                    self._assign(key, names, exact)
+
+    def _assign(self, key: str, names: tuple[str, ...], exact: bool) -> None:
+        for name in names:
+            for i, header in enumerate(self.header):
+                if i not in self.index.values() and (header == name if exact else name in header):
+                    self.index[key] = i
+                    return
+
+    def cell(self, row: list[str], key: str) -> str:
+        i = self.index.get(key, -1)
+        return row[i].strip() if 0 <= i < len(row) else ""
+
+
+_NUMBER = re.compile(r"-?\d+(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
+
+
+def _number(text: str) -> Optional[float]:
+    match = _NUMBER.search(text)
+    return float(match.group().replace(",", "")) if match else None
+
+
+def _power_kw(text: str) -> Optional[float]:
+    """``1.5``, ``1.5kW``, ``750 W`` or ``2 HP``."""
+    value = _number(text)
+    if value is None:
+        return None
+    unit = text.lower()
+    if re.search(r"\d\s*(hp|마력)", unit):
+        return round(value * 0.7457, 3)
+    return round(value / 1000, 4) if re.search(r"\d\s*w\b", unit) else value
+
+
+def _voltage(text: str) -> Optional[int]:
+    """The number next to V, or a single plain number: ``3상 380V`` -> 380."""
+    match = re.search(r"(\d+)\s*v", text.lower())
+    value = float(match.group(1)) if match else _number(text)
+    return int(value) if value else None
+
+
+def _match_alias(text: str, aliases: dict[str, str]) -> Optional[str]:
+    """Exact match, else the longest alias that is contained in the text."""
+    normalized = _normalize(text)
+    if not normalized:
+        return None
+    keys = {_normalize(key): value for key, value in aliases.items()}
+    if normalized in keys:
+        return keys[normalized]
+    contained = [key for key in keys if len(key) >= 2 and key in normalized]
+    # "AC servo motor" is a servo: the general word only decides when nothing else matches.
+    return keys[max(contained, key=lambda key: (key not in ("motor", "모터"), len(key)))] if contained else None
+
+
+def _reason(exc: ValidationError) -> str:
+    first = exc.errors()[0]
+    return f"{'.'.join(str(part) for part in first['loc'])}: {first['msg']}"
+
+
+# -- load schedule -----------------------------------------------------------------
 
 LOAD_TYPE_ALIASES: dict[str, str] = {
-    "motor_inv": "motor_inv",
-    "inv": "motor_inv",
-    "vfd": "motor_inv",
-    "인버터": "motor_inv",
+    "motor_inv": "motor_inv", "inv": "motor_inv", "inverter": "motor_inv", "vfd": "motor_inv", "인버터": "motor_inv",
     "인버터모터": "motor_inv",
-    "motor_dol": "motor_dol",
-    "dol": "motor_dol",
-    "motor": "motor_dol",
-    "직입": "motor_dol",
-    "직입모터": "motor_dol",
-    "모터": "motor_dol",
-    "servo": "servo",
-    "서보": "servo",
-    "서보축": "servo",
-    "heater": "heater",
-    "히터": "heater",
-    "solenoid_group": "solenoid_group",
-    "solenoid": "solenoid_group",
-    "솔레노이드": "solenoid_group",
-    "밸브": "solenoid_group",
-    "sensor_group": "sensor_group",
-    "sensor": "sensor_group",
-    "센서": "sensor_group",
-    "safety_circuit": "safety_circuit",
-    "safety": "safety_circuit",
-    "안전": "safety_circuit",
-    "안전회로": "safety_circuit",
-    "비상정지": "safety_circuit",
+    "motor_dol": "motor_dol", "dol": "motor_dol", "motor": "motor_dol", "pump": "motor_dol", "직입": "motor_dol",
+    "직입모터": "motor_dol", "모터": "motor_dol", "펌프": "motor_dol", "블로워": "motor_dol",
+    "servo": "servo", "서보": "servo", "서보모터": "servo", "서보축": "servo",
+    "heater": "heater", "히터": "heater",
+    "solenoid_group": "solenoid_group", "solenoid": "solenoid_group", "valve": "solenoid_group",
+    "솔레노이드": "solenoid_group", "밸브": "solenoid_group",
+    "sensor_group": "sensor_group", "sensor": "sensor_group", "센서": "sensor_group",
+    "safety_circuit": "safety_circuit", "safety": "safety_circuit", "estop": "safety_circuit", "안전": "safety_circuit",
+    "안전회로": "safety_circuit", "비상정지": "safety_circuit",
+}
+DC_LOADS = ("solenoid_group", "sensor_group", "safety_circuit")
+
+_LOAD_COLUMNS: dict[str, tuple[str, ...]] = {
+    "tag": ("tag", "태그", "기기태그", "기호"),
+    "type": ("type", "loadtype", "유형", "구분", "종류"),
+    "name": ("name", "부하명", "유닛명", "품명", "명칭", "설명"),
+    "power": ("kw", "power", "용량", "출력"),
+    "quantity": ("qty", "quantity", "수량", "대수", "점수"),
+    "voltage": ("volt", "voltage", "전압", "전원"),
+    "phases": ("phase", "phases", "상수"),
+    "cable": ("cable", "length", "케이블", "거리"),
+    "safety": ("안전등급", "safety", "pl"),
 }
 
 
-def _find_col(headers: list[str], candidates: list[str]) -> int:
-    norm = [h.lower().replace(" ", "").replace("_", "") for h in headers]
-    for cand in candidates:
-        c = cand.lower().replace(" ", "").replace("_", "")
-        for i, h in enumerate(norm):
-            if c in h:
-                return i
-    return -1
+def _supply_of(load_type: str, power_kw: float, voltage_text: str, phases_text: str, settings: ProjectSettings) -> tuple[int, int]:
+    """Voltage and phases of a row; empty cells follow the supply of the project."""
+    if load_type in DC_LOADS:
+        return 24, 0
+    supply_v, supply_phases = POWER_SYSTEM_SPECS[settings.power_system]
+    volts = _voltage(voltage_text) or (220 if load_type == "servo" else supply_v)
+    stated = _number(phases_text)
+    if stated is None:
+        match = re.search(r"([13])\s*(?:상|p\b|ph)", voltage_text.lower())
+        stated = float(match.group(1)) if match else (1.0 if "단상" in voltage_text else None)
+    if stated in (1, 3):
+        return volts, int(stated)
+    if supply_phases == 1:
+        return volts, 1
+    return volts, 1 if volts <= 240 < supply_v and power_kw < 1.5 else 3
 
 
-def _to_float(val: str, default: float) -> float:
-    cleaned = re.sub(r"[^0-9.\-]", "", val or "")
-    try:
-        return float(cleaned) if cleaned else default
-    except ValueError:
-        return default
-
-
-def _to_int(val: str, default: int) -> int:
-    return int(round(_to_float(val, float(default))))
-
-
-def parse_loads_file(filename: str, data: bytes) -> tuple[list[LoadUnit], int, list[str]]:
-    """Parse an Excel/CSV load schedule into SSOT LoadUnit records."""
-    rows = read_tabular_rows(filename, data)
-    if len(rows) < 2:
-        return [], 0, ["헤더와 데이터 행이 최소 2줄 이상 필요합니다."]
-
-    headers = rows[0]
-    i_tag = _find_col(headers, ["tag", "태그", "기기태그", "unit"])
-    i_name = _find_col(headers, ["name", "부하명", "유닛명", "명칭", "설명"])
-    i_type = _find_col(headers, ["type", "loadtype", "유형", "구분", "종류"])
-    i_kw = _find_col(headers, ["kw", "power", "용량"])
-    i_qty = _find_col(headers, ["qty", "quantity", "수량", "대수", "점수"])
-    i_volt = _find_col(headers, ["volt", "전압"])
-    i_cable = _find_col(headers, ["cable", "length", "케이블", "거리"])
-    i_saf = _find_col(headers, ["safety", "pl", "안전등급"])
-
+def parse_loads_file(
+    filename: str, data: bytes, settings: Optional[ProjectSettings] = None
+) -> tuple[list[LoadUnit], int, list[str]]:
+    """Returns the load units, the number of skipped rows and a message for each of them."""
+    settings = settings or ProjectSettings()
+    table = _Table(filename, data, _LOAD_COLUMNS)
+    if "type" not in table.index and "name" not in table.index:
+        raise ImportFileError("No column for the load type or name was found. Use the template as a starting point.")
     units: list[LoadUnit] = []
-    skipped = 0
     warnings: list[str] = []
-
-    for r_idx, row in enumerate(rows[1:], start=2):
-        def cell(idx: int) -> str:
-            return row[idx].strip() if 0 <= idx < len(row) else ""
-
-        raw_type = cell(i_type).lower().replace(" ", "")
-        mapped_type = LOAD_TYPE_ALIASES.get(raw_type)
-        if not mapped_type:
-            # Fuzzy fallback on Korean keywords
-            for k, v in LOAD_TYPE_ALIASES.items():
-                if k in raw_type or k in cell(i_name).lower():
-                    mapped_type = v
-                    break
-        if not mapped_type:
+    skipped = 0
+    for number, row in enumerate(table.rows, start=2):
+        type_text, name = table.cell(row, "type"), table.cell(row, "name")
+        load_type = _match_alias(type_text, LOAD_TYPE_ALIASES) or _match_alias(name, LOAD_TYPE_ALIASES)
+        if load_type is None:
             skipped += 1
-            warnings.append(f"{r_idx}행 건너뜀: 인식할 수 없는 부하 유형 '{cell(i_type)}'")
+            warnings.append(f"{number}행 건너뜀: 인식할 수 없는 부하 유형 '{type_text}'")
             continue
-
-        tag = cell(i_tag) or f"UNIT_{r_idx - 1:02d}"
-        name = cell(i_name) or tag
-        qty = max(1, _to_int(cell(i_qty), 1))
-        kw = max(0.0, _to_float(cell(i_kw), 0.0 if mapped_type in ("solenoid_group", "sensor_group", "safety_circuit") else 1.5))
-        cable = max(1.0, _to_float(cell(i_cable), 15.0))
-
-        if mapped_type in ("solenoid_group", "sensor_group", "safety_circuit"):
-            volt, phases = 24, 0
-        elif mapped_type == "servo":
-            volt = _to_int(cell(i_volt), 220)
-            phases = 3 if kw >= 1.5 else 1
-        else:
-            volt = _to_int(cell(i_volt), 380)
-            phases = 1 if volt == 220 and kw < 1.5 else 3
-
-        saf_raw = cell(i_saf).upper()
-        safety_level = None
-        if mapped_type == "safety_circuit":
-            safety_level = "PLe" if "PLE" in saf_raw else ("PLc" if "PLC" in saf_raw else "PLd")
-
-        units.append(
-            LoadUnit(
-                id=f"imp_{uuid.uuid4().hex[:6]}",
-                tag=tag,
-                name=name,
-                load_type=mapped_type,  # type: ignore[arg-type]
-                power_kw=kw,
-                quantity=qty,
-                voltage=volt,
-                phases=phases,
-                cable_length_m=cable,
-                power_factor=1.0 if mapped_type == "heater" else 0.85,
-                efficiency=1.0 if mapped_type == "heater" else 0.88,
-                safety_level=safety_level,  # type: ignore[arg-type]
+        power = _power_kw(table.cell(row, "power"))
+        if power is None:
+            power = 0.0 if load_type in DC_LOADS else 1.5
+            if load_type not in DC_LOADS:
+                warnings.append(f"{number}행: 용량이 없어 1.5 kW로 가정했습니다. 확인이 필요합니다.")
+        quantity = _number(table.cell(row, "quantity"))
+        volts, phases = _supply_of(load_type, power, table.cell(row, "voltage"), table.cell(row, "phases"), settings)
+        tag = table.cell(row, "tag") or f"UNIT_{number - 1:02d}"
+        level = re.search(r"PL\s*([CDE])", table.cell(row, "safety").upper())
+        try:
+            units.append(
+                LoadUnit(
+                    id=f"imp_{uuid.uuid4().hex[:12]}", tag=tag, name=name or tag, load_type=load_type,  # type: ignore[arg-type]
+                    power_kw=0.0 if load_type in DC_LOADS else power,
+                    quantity=1 if quantity is None else round(quantity), voltage=volts, phases=phases,
+                    cable_length_m=_number(table.cell(row, "cable")) or 15.0,
+                    power_factor=1.0 if load_type == "heater" else 0.85,
+                    efficiency=1.0 if load_type == "heater" else 0.88,
+                    safety_level=(f"PL{level.group(1).lower()}" if level else "PLd") if load_type == "safety_circuit" else None,  # type: ignore[arg-type]
+                )
             )
-        )
-
+        except ValidationError as exc:
+            skipped += 1
+            warnings.append(f"{number}행 건너뜀: {_reason(exc)}")
     return units, skipped, warnings
 
 
-# ---------------------------------------------------------------------------
-# Company Custom Component Catalog Importer (Excel / CSV)
-# ---------------------------------------------------------------------------
+# -- company parts -----------------------------------------------------------------
 
-CAT_ALIASES: dict[str, str] = {
-    "mccb": "MCCB",
-    "차단기": "MCCB",
-    "breaker": "MCCB",
-    "mc": "MC",
-    "접촉기": "MC",
-    "전자접촉기": "MC",
-    "contactor": "MC",
-    "inverter": "INVERTER",
-    "vfd": "INVERTER",
-    "인버터": "INVERTER",
-    "servo": "SERVO",
-    "서보": "SERVO",
-    "smps": "SMPS",
-    "전원공급기": "SMPS",
+CATEGORY_ALIASES: dict[str, str] = {
+    "mccb": "MCCB", "mcb": "MCCB", "breaker": "MCCB", "차단기": "MCCB",
+    "mc": "MC", "contactor": "MC", "접촉기": "MC", "전자접촉기": "MC", "전자개폐기": "MC",
+    "inverter": "INVERTER", "vfd": "INVERTER", "인버터": "INVERTER",
+    "servo": "SERVO", "서보": "SERVO",
+    "smps": "SMPS", "powersupply": "SMPS", "전원공급기": "SMPS", "파워서플라이": "SMPS",
+}
+
+_CATALOG_COLUMNS: dict[str, tuple[str, ...]] = {
+    "category": ("category", "분류", "카테고리", "품목"),
+    "part": ("partnumber", "partno", "pn", "파트넘버", "형명", "모델명", "품번"),
+    "manufacturer": ("manufacturer", "vendor", "maker", "제조사", "메이커"),
+    "price": ("price", "단가", "가격", "krw"),
+    "lead": ("leadtime", "lead", "납기"),
+    "rated": ("rated", "rating", "정격", "용량", "전류", "kw", "amp"),
+    "spec": ("spec", "규격", "사양", "설명"),
 }
 
 
 def parse_catalog_file(filename: str, data: bytes) -> tuple[list[CustomCatalogItem], list[str]]:
-    """Parse an Excel/CSV company parts database into CustomCatalogItem list."""
-    rows = read_tabular_rows(filename, data)
-    if len(rows) < 2:
-        return [], ["헤더와 부품 데이터 행이 최소 2줄 이상 필요합니다."]
-
-    headers = rows[0]
-    i_cat = _find_col(headers, ["category", "분류", "카테고리", "품목"])
-    i_mfr = _find_col(headers, ["manufacturer", "vendor", "제조사", "메이커"])
-    i_pn = _find_col(headers, ["partnumber", "partno", "pn", "파트넘버", "형명", "모델명"])
-    i_rate = _find_col(headers, ["rated", "정격", "용량", "전류", "kw", "amp"])
-    i_spec = _find_col(headers, ["spec", "규격", "사양", "설명"])
-    i_price = _find_col(headers, ["price", "단가", "가격", "krw"])
-    i_lead = _find_col(headers, ["lead", "납기"])
-
-    items: list[CustomCatalogItem] = []
+    """Returns the parts and a message for each row that needs attention."""
+    table = _Table(filename, data, _CATALOG_COLUMNS)
+    missing = [key for key in ("category", "part", "rated") if key not in table.index]
+    if missing:
+        raise ImportFileError(f"Missing columns: {', '.join(missing)}. Use the template as a starting point.")
+    items: dict[str, CustomCatalogItem] = {}
     warnings: list[str] = []
-
-    for r_idx, row in enumerate(rows[1:], start=2):
-        def cell(idx: int) -> str:
-            return row[idx].strip() if 0 <= idx < len(row) else ""
-
-        raw_cat = cell(i_cat).lower().replace(" ", "")
-        cat = CAT_ALIASES.get(raw_cat)
-        if not cat:
-            for k, v in CAT_ALIASES.items():
-                if k in raw_cat:
-                    cat = v
-                    break
-        pn = cell(i_pn)
-        if not cat or not pn:
-            warnings.append(f"{r_idx}행 건너뜀: 분류({cell(i_cat)}) 또는 파트넘버({pn}) 누락")
+    for number, row in enumerate(table.rows, start=2):
+        category_text, part = table.cell(row, "category"), table.cell(row, "part")
+        category = _match_alias(category_text, CATEGORY_ALIASES)
+        if category is None or not part:
+            warnings.append(f"{number}행 건너뜀: 분류({category_text}) 또는 파트넘버({part}) 누락")
             continue
-
-        rated = _to_float(cell(i_rate), 0.0)
-        if rated <= 0:
-            warnings.append(f"{r_idx}행 건너뜀: 정격값(A 또는 kW)이 0 이하입니다 ({pn})")
+        rated_text = table.cell(row, "rated")
+        rated = _power_kw(rated_text) if category in ("INVERTER", "SERVO") else _number(rated_text)
+        if not rated or rated <= 0:
+            warnings.append(f"{number}행 건너뜀: 정격값(A 또는 kW)이 없거나 0 이하입니다 ({part})")
             continue
-
-        mfr = cell(i_mfr) or "사내표준"
-        spec = cell(i_spec) or f"{mfr} {cat} {rated}"
-        price = max(0, _to_int(cell(i_price), 50000))
-        lead = max(0, _to_int(cell(i_lead), 3))
-
-        items.append(
-            CustomCatalogItem(
-                id=f"CUST-{cat}-{re.sub(r'[^A-Za-z0-9]', '', pn)[:16]}",
-                category=cat,  # type: ignore[arg-type]
-                manufacturer=mfr,
-                part_number=pn,
-                rated_value=rated,
-                spec=spec,
-                unit_price_krw=price,
-                lead_time_days=lead,
+        maker = table.cell(row, "manufacturer") or "사내표준"
+        # The same part always gets the same id, and two different parts never share one.
+        digest = hashlib.sha256(f"{category}|{maker}|{part}".casefold().encode()).hexdigest()[:16]
+        lead = _number(table.cell(row, "lead"))
+        try:
+            item = CustomCatalogItem(
+                id=f"CUST-{category}-{digest}", category=category,  # type: ignore[arg-type]
+                manufacturer=maker, part_number=part, rated_value=rated,
+                spec=table.cell(row, "spec") or f"{maker} {category} {rated:g}",
+                unit_price_krw=round(_number(table.cell(row, "price")) or 0),
+                lead_time_days=3 if lead is None else round(lead),
             )
-        )
-
-    return items, warnings
-
-
-# ---------------------------------------------------------------------------
-# Pure-Python RFP PDF & Text Extractor
-# ---------------------------------------------------------------------------
-
-def _decode_pdf_literal(raw: bytes) -> str:
-    """Decode PDF string literal bytes handling basic escapes and UTF-16BE BOM."""
-    out = bytearray()
-    i = 0
-    n = len(raw)
-    while i < n:
-        b = raw[i]
-        if b == 92 and i + 1 < n:  # backslash
-            nxt = raw[i + 1]
-            if nxt in (ord("n"), ord("r"), ord("t")):
-                out.append(ord(" "))
-                i += 2
-                continue
-            if nxt in (ord("("), ord(")"), 92):
-                out.append(nxt)
-                i += 2
-                continue
-            i += 2
+        except ValidationError as exc:
+            warnings.append(f"{number}행 건너뜀: {_reason(exc)}")
             continue
-        out.append(b)
-        i += 1
-    if out.startswith(b"\xfe\xff"):
-        return out[2:].decode("utf-16-be", errors="ignore")
-    try:
-        return out.decode("utf-8")
-    except UnicodeDecodeError:
-        return out.decode("cp949", errors="ignore")
+        if item.id in items:
+            warnings.append(f"{number}행: 같은 부품이 두 번 있어 마지막 값을 사용합니다 ({part})")
+        if not item.unit_price_krw:
+            warnings.append(f"{number}행: 단가가 없어 0원으로 등록했습니다 ({part})")
+        items[item.id] = item
+    return list(items.values()), warnings
+
+
+# -- RFP documents -----------------------------------------------------------------
 
 
 def extract_pdf_text(data: bytes) -> str:
-    """Extract readable text from PDF streams (uncompressed & FlateDecode) without external libraries."""
-    if not data.lstrip().startswith(b"%PDF"):
-        # Plain text / markdown RFP file
-        for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-            try:
-                return data.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return data.decode("utf-8", errors="ignore")
-
-    chunks: list[str] = []
-
-    # 1. Inspect every stream ... endstream block
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
-        stream_bytes = m.group(1)
-        candidates = [stream_bytes]
-        try:
-            candidates.insert(0, zlib.decompress(stream_bytes))
-        except zlib.error:
-            pass
-
-        for content in candidates:
-            if b"Tj" not in content and b"TJ" not in content:
-                continue
-            # Extract parenthesized text tokens inside Tj / TJ operators
-            for lit in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", content):
-                txt = _decode_pdf_literal(lit.group(1)).strip()
-                if txt:
-                    chunks.append(txt)
-            # Extract UTF-16BE hex strings <FEFF...>
-            for hx in re.finditer(rb"<([0-9A-Fa-f]{4,})>", content):
-                try:
-                    raw_hex = bytes.fromhex(hx.group(1).decode("ascii"))
-                    if raw_hex.startswith(b"\xfe\xff"):
-                        txt = raw_hex[2:].decode("utf-16-be", errors="ignore").strip()
-                    else:
-                        txt = raw_hex.decode("utf-8", errors="ignore").strip()
-                    if txt and any(ch.isalnum() for ch in txt):
-                        chunks.append(txt)
-                except Exception:
-                    continue
-            break
-
-    extracted = " ".join(chunks)
-    extracted = re.sub(r"\s+", " ", extracted).strip()
-    return extracted
+    """Text of a PDF, or of a plain text file. Scanned pages contain no text."""
+    if not data.lstrip()[:5].startswith(b"%PDF"):
+        text = _decode_text(data)
+        if re.search(r"[\x00-\x08\x0e-\x1f]", text):
+            raise ImportFileError("This is not a PDF or text file.")
+        return text[:MAX_TEXT_CHARS]
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise ImportFileError("The PDF is protected with a password.")
+        parts: list[str] = []
+        length = 0
+        for page in reader.pages[:MAX_PDF_PAGES]:
+            text = page.extract_text()
+            parts.append(text)
+            length += len(text)
+            if length > MAX_TEXT_CHARS:
+                break
+    except ImportFileError:
+        raise
+    except (PyPdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError) as exc:
+        raise ImportFileError("The PDF is damaged or uses an unsupported feature.") from exc
+    lines = (re.sub(r"[^\S\n]+", " ", line).strip() for line in "\n".join(parts).splitlines())
+    return "\n".join(line for line in lines if line)[:MAX_TEXT_CHARS]
 
 
-# ---------------------------------------------------------------------------
-# Downloadable CSV Templates
-# ---------------------------------------------------------------------------
+# -- templates ---------------------------------------------------------------------
+
+
+def _template(rows: Iterable[Iterable[str]]) -> str:
+    buffer = io.StringIO()
+    csv.writer(buffer).writerows(rows)
+    return "\ufeff" + buffer.getvalue()
+
 
 def export_load_template_csv() -> str:
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["태그(Tag)", "부하명(Name)", "유형(Type)", "용량(kW)", "수량(Qty)", "전압(V)", "케이블길이(m)", "안전등급(PL)"])
-    w.writerow(["CONV_01", "메인 컨베이어 인버터", "인버터", "1.5", "4", "380", "20", ""])
-    w.writerow(["LIFT_01", "리프트 서보 축", "서보", "0.75", "2", "220", "15", ""])
-    w.writerow(["PUMP_01", "순환 펌프 모터", "직입모터", "2.2", "1", "380", "18", ""])
-    w.writerow(["HTR_01", "예열 히터 존", "히터", "3.0", "1", "380", "12", ""])
-    w.writerow(["SOL_01", "공압 솔레노이드 그룹", "솔레노이드", "0", "12", "24", "10", ""])
-    w.writerow(["SEN_01", "근접/광전 센서 그룹", "센서", "0", "16", "24", "12", ""])
-    w.writerow(["SAFETY_01", "라인 비상정지 회로", "안전회로", "0", "2", "24", "10", "PLd"])
-    return "\ufeff" + buf.getvalue()
+    return _template([
+        ["태그(Tag)", "부하명(Name)", "유형(Type)", "용량(kW)", "수량(Qty)", "전압(V)", "케이블길이(m)", "안전등급(PL)"],
+        ["CONV_01", "메인 컨베이어 인버터", "인버터", "1.5", "4", "380", "20", ""],
+        ["LIFT_01", "리프트 서보 축", "서보", "0.75", "2", "220", "15", ""],
+        ["PUMP_01", "순환 펌프 모터", "직입모터", "2.2", "1", "380", "18", ""],
+        ["HTR_01", "예열 히터 존", "히터", "3.0", "1", "380", "12", ""],
+        ["SOL_01", "공압 솔레노이드 그룹", "솔레노이드", "0", "12", "24", "10", ""],
+        ["SEN_01", "근접/광전 센서 그룹", "센서", "0", "16", "24", "12", ""],
+        ["SAFETY_01", "라인 비상정지 회로", "안전회로", "0", "2", "24", "10", "PLd"],
+    ])
 
 
 def export_catalog_template_csv() -> str:
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["분류(Category)", "제조사(Manufacturer)", "파트넘버(PartNumber)", "정격값(A 또는 kW)", "규격(Spec)", "단가(KRW)", "납기(Days)"])
-    w.writerow(["MCCB", "LS Electric", "ABS50c-CUST-30A", "30", "사내표준 MCCB 3P 50AF/30AT", "49000", "2"])
-    w.writerow(["MC", "LS Electric", "MC-18b-STD-24V", "18", "사내표준 전자접촉기 18A DC24V", "26500", "1"])
-    w.writerow(["INVERTER", "LS Electric", "LSLV0015G100-STD", "1.5", "사내표준 인버터 3P 380V 1.5kW", "295000", "3"])
-    w.writerow(["SERVO", "Mitsubishi Electric", "MR-J5-70G-STD", "0.75", "사내표준 서보 드라이브 750W", "590000", "5"])
-    w.writerow(["SMPS", "MeanWell", "NDR-240-24-STD", "10", "사내표준 SMPS DC24V 10A", "61000", "2"])
-    return "\ufeff" + buf.getvalue()
+    return _template([
+        ["분류(Category)", "제조사(Manufacturer)", "파트넘버(PartNumber)", "정격값(A 또는 kW)", "규격(Spec)", "단가(KRW)", "납기(Days)"],
+        ["MCCB", "LS Electric", "ABS50c-CUST-30A", "30", "사내표준 MCCB 3P 50AF/30AT", "49000", "2"],
+        ["MC", "LS Electric", "MC-18b-STD-24V", "18", "사내표준 전자접촉기 18A DC24V", "26500", "1"],
+        ["INVERTER", "LS Electric", "LSLV0015G100-STD", "1.5", "사내표준 인버터 3P 380V 1.5kW", "295000", "3"],
+        ["SERVO", "Mitsubishi Electric", "MR-J5-70G-STD", "0.75", "사내표준 서보 드라이브 750W", "590000", "5"],
+        ["SMPS", "MeanWell", "NDR-240-24-STD", "10", "사내표준 SMPS DC24V 10A", "61000", "2"],
+    ])

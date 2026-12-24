@@ -1,275 +1,306 @@
-"""Deterministic ERC/DRC validation engine + Knowledge-Base AI Design Reviewer."""
+"""Rule checks (ERC, DRC, safety, thermal) and general design advice, in Korean and English.
+
+Every check is deterministic. Passing them does not replace the review by a qualified engineer.
+"""
 
 from __future__ import annotations
 
 from collections import Counter
+from typing import Literal, NamedTuple
 
+from backend.catalog import voltage_matches, wire_label
+from backend.engine.calculator import NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V
 from backend.models import (
+    LayoutIssue,
     LoadCalculationResult,
     PlcChannel,
     PlcModule,
     PowerSummary,
     Project,
     RuleCheckItem,
+    UnresolvedItem,
 )
 
 
-def run_design_verification(
-    project: Project,
-    summary: PowerSummary,
-    calcs: list[LoadCalculationResult],
-    plc_modules: list[PlcModule],
-    plc_channels: list[PlcChannel],
-) -> list[RuleCheckItem]:
-    """Execute 100% deterministic ERC/DRC checks followed by knowledge-base AI reviews."""
-    checks: list[RuleCheckItem] = []
+class Text(NamedTuple):
+    title: str
+    detail: str
+    recommendation: str
 
-    # 1. Duplicate Functional Unit Tags (DRC-001)
-    tag_counts = Counter(l.tag.strip().upper() for l in project.loads)
-    for tag, count in tag_counts.items():
+
+_ITEM_NAMES: dict[UnresolvedItem, tuple[str, str]] = {
+    "breaker": ("차단기", "circuit breaker"),
+    "contactor": ("전자접촉기", "contactor"),
+    "drive": ("드라이브", "drive"),
+    "wire": ("전선", "cable"),
+    "emi_filter": ("EMI 필터", "EMI filter"),
+    "smps": ("DC 24V 전원장치", "DC 24 V power supply"),
+    "transformer": ("변압기", "transformer"),
+    "plc_rack": ("PLC 베이스", "PLC rack"),
+}
+
+_ITEM_ADVICE: dict[UnresolvedItem, tuple[str, str]] = {
+    "wire": (
+        "부하를 분산하거나 케이블 길이를 줄이고, 필요하면 버스바 또는 병렬 케이블을 별도로 설계하세요.",
+        "Split the load or shorten the cable; design a busbar or a separate parallel run if needed.",
+    ),
+    "plc_rack": ("원격 I/O 또는 증설 베이스를 설계에 추가하세요.", "Add remote I/O or an extension rack to the design."),
+}
+_DEFAULT_ADVICE = (
+    "사내 카탈로그에 해당 정격 부품을 등록하거나 부하를 나누세요.",
+    "Add a part with this rating to the company catalog, or split the load.",
+)
+
+
+class _Checks:
+    def __init__(self) -> None:
+        self.items: list[RuleCheckItem] = []
+
+    def add(
+        self,
+        rule_id: str,
+        severity: Literal["ERROR", "WARNING", "INFO"],
+        category: Literal["ERC", "DRC", "SAFETY", "THERMAL", "AI_REVIEW"],
+        standard: str,
+        target: str,
+        ko: Text,
+        en: Text,
+    ) -> None:
+        self.items.append(
+            RuleCheckItem(
+                rule_id=rule_id, severity=severity, category=category, standard_ref=standard, target_tag=target,
+                title=ko.title, detail=ko.detail, recommendation=ko.recommendation,
+                title_en=en.title, detail_en=en.detail, recommendation_en=en.recommendation,
+            )
+        )
+
+
+def _check_tags(checks: _Checks, project: Project) -> None:
+    for tag, count in Counter(load.tag.strip().upper() for load in project.loads).items():
         if count > 1:
-            checks.append(
-                RuleCheckItem(
-                    rule_id="DRC-001",
-                    severity="ERROR",
-                    category="DRC",
-                    standard_ref="IEC 81346-1",
-                    target_tag=tag,
-                    title="기기 기능 태그(Tag) 중복",
-                    detail=f"태그 '{tag}'가 {count}회 중복 정의되었습니다. 도면·BOM·PLC 주소 충돌을 유발합니다.",
-                    recommendation="각 기능 유닛에 고유한 태그(예: CONV_01, CONV_02)를 부여하세요.",
-                )
+            checks.add(
+                "DRC-001", "ERROR", "DRC", "IEC 81346-1", tag,
+                Text("기능 태그 중복", f"태그 '{tag}'가 {count}번 사용되었습니다. 도면, BOM, PLC 변수가 서로 충돌합니다.", "기능 유닛마다 고유한 태그(예: CONV_01, CONV_02)를 사용하세요."),
+                Text("Duplicate unit tag", f"Tag '{tag}' is used {count} times. Drawings, BOM and PLC variables would collide.", "Give every unit its own tag, for example CONV_01 and CONV_02."),
             )
 
-    # 2. Safety Circuit Presence & PL Adequacy (SAF-001)
-    safety_loads = [l for l in project.loads if l.load_type == "safety_circuit"]
-    motion_loads = [l for l in project.loads if l.load_type in ("motor_dol", "motor_inv", "servo")]
-    if motion_loads and not safety_loads:
-        checks.append(
-            RuleCheckItem(
-                rule_id="SAF-001",
-                severity="ERROR",
-                category="SAFETY",
-                standard_ref="IEC 60204-1 §9.2.5.4 / ISO 13849-1",
-                target_tag="PROJECT",
-                title="비상정지 및 안전 회로 누락",
-                detail=f"동력/모션 부하가 {len(motion_loads)}건 있으나 비상정지(E-Stop) 및 안전 릴레이 회로가 정의되지 않았습니다.",
-                recommendation="최소 PLd 등급 이상의 이중화 안전 회로(safety_circuit) 유닛을 추가하세요.",
-            )
+
+def _check_safety(checks: _Checks, project: Project) -> None:
+    safety = [load for load in project.loads if load.load_type == "safety_circuit"]
+    motion = [load for load in project.loads if load.load_type in ("motor_dol", "motor_inv", "servo")]
+    if motion and not safety:
+        checks.add(
+            "SAF-001", "ERROR", "SAFETY", "IEC 60204-1 §9.2 / ISO 13850", "PROJECT",
+            Text("비상정지 회로 없음", f"모터·서보 부하가 {len(motion)}건 있지만 비상정지 및 안전 회로가 없습니다.", "위험성 평가로 요구 성능 등급(PLr)을 정하고 안전 회로 유닛을 추가하세요."),
+            Text("No emergency stop circuit", f"The design has {len(motion)} motor or servo loads but no emergency stop or safety circuit.", "Determine the required performance level (PLr) in the risk assessment and add a safety circuit unit."),
         )
-    elif safety_loads and any((l.safety_level or "PLc") == "PLc" for l in safety_loads) and any(l.load_type == "servo" for l in motion_loads):
-        checks.append(
-            RuleCheckItem(
-                rule_id="SAF-002",
-                severity="WARNING",
-                category="SAFETY",
-                standard_ref="ISO 13849-1 / IEC 61800-5-2",
-                target_tag=safety_loads[0].tag,
-                title="서보 모션 축 대비 안전 등급(PLc) 검토 필요",
-                detail="서보 모션 축이 포함된 설비에 PLc 등급이 설정되었습니다. 고속/협동 위험 구간은 PLd 이상 이중화(STO)가 권장됩니다.",
-                recommendation="안전 등급을 PLd 또는 PLe로 상향하고 서보 STO 이중화 입력을 연결하세요.",
-            )
+    low = [load for load in safety if load.safety_level in (None, "PLc")]
+    if low and any(load.load_type == "servo" for load in motion):
+        checks.add(
+            "SAF-002", "WARNING", "SAFETY", "ISO 13849-1 / IEC 61800-5-2", low[0].tag,
+            Text("서보 축의 안전 등급 확인 필요", "서보 축이 있는 설비에 PLc 이하의 안전 회로가 지정되었습니다.", "위험성 평가에서 PLd 이상이 요구되면 등급을 올리고 이중화 STO를 연결하세요."),
+            Text("Check the safety level for the servo axes", "The machine has servo axes but its safety circuit is rated PLc or lower.", "If the risk assessment asks for PLd or higher, raise the level and wire the dual-channel STO inputs."),
         )
 
-    # 3. Voltage Drop Check (ERC-001)
-    for c in calcs:
-        limit = 3.0 if c.load_type in ("motor_dol", "motor_inv", "servo", "heater") else 5.0
-        if c.voltage_drop_pct > limit:
-            checks.append(
-                RuleCheckItem(
-                    rule_id="ERC-001",
-                    severity="ERROR",
-                    category="ERC",
-                    standard_ref="IEC 60364-5-52 / KEC 232",
-                    target_tag=c.tag,
-                    title="허용 전압강하 기준 초과",
-                    detail=f"{c.name}({c.tag}) 회로의 전압강하가 {c.voltage_drop_pct}%로 허용 기준({limit}%)을 초과합니다.",
-                    recommendation=f"현재 전선({c.wire_sq} SQ)을 한 단계 이상 상향하거나 케이블 길이를 단축하세요.",
-                )
-            )
 
-    # 4. Main Breaker Margin Check (ERC-002)
+def _check_supply(checks: _Checks, project: Project, summary: PowerSummary) -> None:
+    supply_v, supply_phases = POWER_SYSTEM_SPECS[project.settings.power_system]
+    available = [supply_v] + ([SECONDARY_V] if supply_v >= 380 else [])
+    for load in project.loads:
+        if load.load_type not in POWER_LOADS:
+            continue
+        if not any(voltage_matches(volts, (load.voltage, load.voltage)) for volts in available):
+            listed = ", ".join(f"{volts} V" for volts in available)
+            checks.add(
+                "ERC-008", "ERROR", "ERC", "IEC 60204-1 §4.3", load.tag,
+                Text("부하 전압과 공급 전압 불일치", f"{load.name}의 전압은 {load.voltage} V이지만 이 제어반에서 쓸 수 있는 전압은 {listed}입니다.", "부하 전압 또는 주전원 방식을 고치거나 해당 전압의 변압기를 추가하세요."),
+                Text("Load voltage is not available", f"{load.name} needs {load.voltage} V, but this panel provides {listed}.", "Correct the load voltage or the supply system, or add a transformer for this voltage."),
+            )
+        elif supply_phases == 1 and load.phases == 3:
+            checks.add(
+                "ERC-008", "ERROR", "ERC", "IEC 60204-1 §4.3", load.tag,
+                Text("단상 전원에 3상 부하", f"{load.name}은(는) 3상 부하이지만 주전원은 단상입니다.", "3상 전원으로 바꾸거나 부하의 입력을 단상으로 지정하세요."),
+                Text("Three-phase load on a one-phase supply", f"{load.name} is a three-phase load but the supply has one phase.", "Use a three-phase supply or set the load input to one phase."),
+            )
     if summary.main_breaker_rating_a < summary.total_demand_current_a * 1.15:
-        checks.append(
-            RuleCheckItem(
-                rule_id="ERC-002",
-                severity="ERROR",
-                category="ERC",
-                standard_ref="IEC 60204-1 §7.2",
-                target_tag="-Q0",
-                title="주 차단기 정격 여유율 부족",
-                detail=f"수용 전류({summary.total_demand_current_a}A) 대비 주 차단기({summary.main_breaker_rating_a}AT) 여유가 15% 미만입니다.",
-                recommendation="차단기 프레임을 상위 정격으로 변경하거나 분기 부하를 2개 제어반으로 분산하세요.",
-            )
+        checks.add(
+            "ERC-002", "ERROR", "ERC", "IEC 60204-1 §7.2", "-Q0",
+            Text("주 차단기 여유 부족", f"수용 전류 {summary.total_demand_current_a} A에 비해 주 차단기 {summary.main_breaker_rating_a} A의 여유가 15% 미만입니다.", "더 큰 정격을 선택하거나 부하를 나누세요."),
+            Text("Main breaker margin too small", f"The main breaker ({summary.main_breaker_rating_a} A) is less than 15% above the demand current of {summary.total_demand_current_a} A.", "Choose a higher rating or split the loads."),
+        )
+    if summary.smps_capacity_a and summary.total_dc24v_current_a > summary.smps_capacity_a * 0.85:
+        used = summary.total_dc24v_current_a / summary.smps_capacity_a * 100.0
+        checks.add(
+            "ERC-003", "WARNING", "ERC", "IEC 60204-1 §7.2", "-G1",
+            Text("DC 24V 전원 부하율 85% 초과", f"DC 24V 전원장치({summary.smps_selected_part})의 부하율이 {used:.0f}%입니다.", "용량을 늘리거나 DC 24V 회로를 나누세요."),
+            Text("DC 24 V supply loaded above 85%", f"The DC 24 V supply ({summary.smps_selected_part}) is loaded to {used:.0f}%.", "Use a larger supply or split the DC 24 V circuits."),
         )
 
-    # 5. SMPS Load Utilization Check (ERC-003)
-    smps_util = (summary.total_dc24v_current_a / max(summary.smps_capacity_a, 0.1)) * 100.0
-    if smps_util > 85.0:
-        checks.append(
-            RuleCheckItem(
-                rule_id="ERC-003",
-                severity="WARNING",
-                category="ERC",
-                standard_ref="IEC 60204-1 §9.1",
-                target_tag="-G1",
-                title="DC 24V SMPS 부하율 85% 초과",
-                detail=f"선정된 SMPS({summary.smps_selected_part}, {summary.smps_capacity_a}A)의 부하율이 {smps_util:.1f}%입니다.",
-                recommendation="장기 신뢰성 및 돌입전류 여유 확보를 위해 상위 용량 SMPS 또는 2대 병렬/분리 구성을 권장합니다.",
-            )
-        )
 
-    # 6. PLC Address Uniqueness & Spare Ratio Check (ERC-004)
-    addr_counts = Counter(ch.plc_address for ch in plc_channels)
-    dup_addrs = [a for a, cnt in addr_counts.items() if cnt > 1]
-    if dup_addrs:
-        checks.append(
-            RuleCheckItem(
-                rule_id="ERC-004",
-                severity="ERROR",
-                category="ERC",
-                standard_ref="IEC 61131-3",
-                target_tag="PLC",
-                title="PLC I/O 주소 중복 감지",
-                detail=f"중복 할당된 PLC 주소가 감지되었습니다: {', '.join(dup_addrs[:5])}",
-                recommendation="I/O 모듈 자동 재할당을 실행하세요.",
-            )
+def _check_circuits(checks: _Checks, project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult]) -> None:
+    for part in summary.unresolved_parts:
+        name_ko, name_en = _ITEM_NAMES[part.item]
+        advice_ko, advice_en = _ITEM_ADVICE.get(part.item, _DEFAULT_ADVICE)
+        checks.add(
+            "ERC-007", "ERROR", "ERC", "PanelCraft catalog", part.target_tag,
+            Text(f"{name_ko} 미선정", f"조건을 만족하는 {name_ko}이(가) 카탈로그에 없습니다: {part.required}.", advice_ko),
+            Text(f"No {name_en} selected", f"The catalog has no {name_en} for this requirement: {part.required}.", advice_en),
         )
-
-    for mod in plc_modules:
-        if mod.channels > 0:
-            spare_pct = ((mod.channels - mod.used_channels) / mod.channels) * 100.0
-            if spare_pct < project.settings.io_spare_ratio * 100.0 * 0.5:
-                checks.append(
-                    RuleCheckItem(
-                        rule_id="DRC-002",
-                        severity="WARNING",
-                        category="DRC",
-                        standard_ref="사내 표준 I/O 예비율 기준",
-                        target_tag=f"PLC Slot {mod.slot}",
-                        title=f"{mod.module_type} 모듈 예비 포인트 부족",
-                        detail=f"Slot {mod.slot} ({mod.part_number}) 사용률 {mod.used_channels}/{mod.channels}점 (예비 {spare_pct:.0f}%).",
-                        recommendation="현장 증설 대비 I/O 예비율(20% 이상) 확보를 위해 모듈 추가를 검토하세요.",
-                    )
-                )
-
-    # 7. IEC 60909 Short-Circuit Breaking Capacity Check (ERC-005)
-    if summary.ik3_main_ka > 0 and summary.main_breaker_icu_ka < summary.ik3_main_ka:
-        checks.append(
-            RuleCheckItem(
-                rule_id="ERC-005",
-                severity="ERROR",
-                category="ERC",
-                standard_ref="IEC 60909-0 / IEC 60947-2",
-                target_tag="-Q0",
-                title="주 차단기 정격차단용량(Icu) 부족 (IEC 60909)",
-                detail=f"예상 3상 단락전류 I''k3={summary.ik3_main_ka}kA(피크 {summary.ip_peak_ka}kA)가 주 차단기({summary.main_breaker_part}) Icu={summary.main_breaker_icu_ka}kA를 초과합니다.",
-                recommendation="고차단용량(H/L 타입, Icu ≥ 36~50kA) MCCB로 상향하거나 한류형 퓨즈/백업 보호를 적용하세요.",
+    for calc in calcs:
+        limit = 3.0 if calc.load_type in POWER_LOADS else 5.0
+        size = wire_label(calc.wire_sq, calc.wire_parallel)
+        if calc.voltage_drop_pct > limit:
+            checks.add(
+                "ERC-001", "ERROR", "ERC", "IEC 60364-5-52 / KEC 232", calc.tag,
+                Text("허용 전압강하 초과", f"{calc.name}({size})의 전압강하가 {calc.voltage_drop_pct}%로 기준 {limit:g}%를 넘습니다.", "전선을 굵게 하거나 케이블 길이를 줄이세요."),
+                Text("Voltage drop too high", f"The drop to {calc.name} ({size}) is {calc.voltage_drop_pct}%, above the limit of {limit:g}%.", "Use a larger conductor or a shorter cable."),
             )
-        )
-    for sc in summary.selectivity_checks:
-        if not sc.breaking_ok:
-            checks.append(
-                RuleCheckItem(
-                    rule_id="ERC-005",
-                    severity="ERROR",
-                    category="ERC",
-                    standard_ref="IEC 60909-0 / IEC 60947-2",
-                    target_tag=sc.tag,
-                    title=f"분기 차단기 차단용량 부족 ({sc.downstream_part})",
-                    detail=f"{sc.name} 분기점 단락전류 I''k3={sc.ik3_branch_ka}kA > 분기 차단기 Icu={sc.downstream_icu_ka}kA.",
-                    recommendation="분기 차단기를 상위 차단용량 모델로 교체하거나 상위 차단기와 캐스케이딩 인증 조합을 적용하세요.",
-                )
-            )
-        elif sc.coordination_status == "NON_SELECTIVE":
-            checks.append(
-                RuleCheckItem(
-                    rule_id="ERC-006",
-                    severity="WARNING",
-                    category="ERC",
-                    standard_ref="IEC 60364-5-53 / 보호협조(Selectivity)",
-                    target_tag=sc.tag,
-                    title="주-분기 차단기 선택적 보호협조(Selectivity) 미흡",
-                    detail=f"주 차단기({sc.upstream_rating_a}AT) 대비 분기({sc.downstream_rating_a}AT) 정격비={sc.selectivity_ratio}x (<1.6x). 분기 사고 시 주 차단기 동시 트립 위험이 있습니다.",
-                    recommendation="주 차단기 정격 프레임 상향, 전자식 트립(LSIG) 지연 설정, 또는 부하 분산을 검토하세요.",
-                )
+        # Direct-on-line motors have an overload relay, so only the other circuits rely on In <= Iz.
+        if calc.wire_ampacity_a and calc.load_type != "motor_dol" and calc.breaker_rating_a > calc.wire_ampacity_a:
+            checks.add(
+                "ERC-009", "ERROR", "ERC", "IEC 60364-4-43 §433", calc.tag,
+                Text("전선 과부하 보호 불충분", f"차단기 {calc.breaker_rating_a} A가 전선 허용전류 {calc.wire_ampacity_a} A보다 큽니다.", "전선을 굵게 하거나 차단기 정격을 낮추세요."),
+                Text("Cable not protected against overload", f"The breaker ({calc.breaker_rating_a} A) exceeds the cable's permissible current of {calc.wire_ampacity_a} A.", "Use a larger conductor or a lower breaker rating."),
             )
 
-    # 8. IEC 60890 Thermal Headroom Check (THM-001)
-    thm = summary.thermal_analysis
-    if thm and thm.predicted_uncooled_temp_c > project.settings.max_internal_temp_c:
-        checks.append(
-            RuleCheckItem(
-                rule_id="THM-001",
-                severity="WARNING" if thm.cooling_mode == "PANEL_AC" else "INFO",
-                category="THERMAL",
-                standard_ref="IEC 60890 / IEC 61439-1",
-                target_tag="=A1+P1",
-                title=f"IEC 60890 열해석: 강제 냉각 필수 ({thm.cooling_mode})",
-                detail=(
-                    f"유효 방열면적 Ae={thm.effective_surface_m2}m², 자연방열 {thm.natural_dissipation_w}W 대비 총 발열 {summary.total_heat_loss_w}W. "
-                    f"미냉각 시 내부온도 {thm.predicted_uncooled_temp_c}°C 예상 → {thm.recommended_cooling_part}({thm.recommended_cooling_capacity_w}W) 적용 시 {thm.predicted_cooled_temp_c}°C 유지."
-                ),
-                recommendation="선정된 냉각장치(필터팬 또는 Blue e+ 판넬 에어컨)의 흡·배기 동선과 드라이브 상·하 100mm 이격거리를 유지하세요.",
+
+def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary) -> None:
+    standard = "IEC 60909-0 / IEC 60947-2"
+
+    def breaking(tag: str, part: str, icu_ka: int, fault_ka: float) -> None:
+        if icu_ka >= fault_ka or part.startswith(NOT_SELECTED):
+            return
+        if icu_ka == 0:
+            checks.add(
+                "ERC-005", "WARNING", "ERC", standard, tag,
+                Text("차단용량 확인 필요", f"{part}의 차단용량(Icu)을 알 수 없습니다. 이 지점의 예상 단락전류는 {fault_ka} kA입니다.", "데이터시트를 확인하고 사내 카탈로그의 사양에 'Icu 36kA'처럼 적으세요."),
+                Text("Breaking capacity unknown", f"The breaking capacity (Icu) of {part} is not known. The prospective fault current here is {fault_ka} kA.", "Check the data sheet and state it in the company catalog, for example 'Icu 36kA'."),
             )
-        )
-    elif summary.total_heat_loss_w > 500 and project.settings.ambient_temp_c >= 40:
-        checks.append(
-            RuleCheckItem(
-                rule_id="THM-001",
-                severity="WARNING",
-                category="THERMAL",
-                standard_ref="IEC 60890 / IEC 61439-1",
-                target_tag="=A1+P1",
-                title="고온 환경(40°C+) 및 고발열 제어반 냉각 주의",
-                detail=f"주위온도 {project.settings.ambient_temp_c}°C, 내부 발열 {summary.total_heat_loss_w}W 조건에서는 필터팬만으로 45°C 유지가 어렵습니다.",
-                recommendation="밀폐형 제어반 에어컨(판넬 쿨러) 적용 및 인버터 상·하부 100mm 이상 방열 이격거리를 확보하세요.",
-            )
+            return
+        checks.add(
+            "ERC-005", "ERROR", "ERC", standard, tag,
+            Text("차단용량 부족", f"예상 단락전류 {fault_ka} kA가 {part}의 Icu {icu_ka} kA를 넘습니다.", "차단용량이 더 큰 차단기를 쓰거나 제조사가 인증한 백업 보호 조합을 적용하세요."),
+            Text("Breaking capacity too low", f"The prospective fault current of {fault_ka} kA exceeds the Icu of {part} ({icu_ka} kA).", "Use a breaker with a higher breaking capacity or a back-up combination certified by the vendor."),
         )
 
-    # 8. AI Knowledge-Base Design Reviews (Past Field Troubleshooting Patterns)
+    breaking("-Q0", summary.main_breaker_part, summary.main_breaker_icu_ka, summary.ik3_main_ka)
+    for branch in summary.selectivity_checks:
+        breaking(branch.tag, branch.downstream_part, branch.downstream_icu_ka, branch.ik3_branch_ka)
+        if branch.coordination_status == "NON_SELECTIVE":
+            checks.add(
+                "ERC-006", "WARNING", "ERC", "IEC 60364-5-53 §536", branch.tag,
+                Text("주·분기 차단기 선택성 부족", f"주 차단기 {branch.upstream_rating_a} A와 분기 {branch.downstream_rating_a} A의 정격비가 {branch.selectivity_ratio}입니다. 분기 사고에 주 차단기도 함께 트립할 수 있습니다.", "주 차단기 정격이나 지연 트립을 조정하고 제조사 선택성 표를 확인하세요."),
+                Text("Poor selectivity", f"The rating ratio between the main breaker ({branch.upstream_rating_a} A) and this branch ({branch.downstream_rating_a} A) is {branch.selectivity_ratio}. A branch fault may trip the main breaker as well.", "Adjust the main rating or its trip delay, and check the vendor's selectivity table."),
+            )
+    if project.settings.standard_profile == "UL 508A":
+        checks.add(
+            "UL-001", "WARNING", "ERC", "UL 508A Supplement SB", "=A1+P1",
+            Text("SCCR 별도 평가 필요", f"표시된 {summary.panel_sccr_ka} kA는 차단기 정격 중 최솟값입니다. 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 SB4.2 표의 기본값을 적용합니다."),
+            Text("SCCR needs a separate evaluation", f"The {summary.panel_sccr_ka} kA shown is the lowest breaker rating. Contactors, drives and other power components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure. Unmarked components take the default values of Table SB4.1."),
+        )
+
+
+def _check_plc(checks: _Checks, project: Project, modules: list[PlcModule], channels: list[PlcChannel]) -> None:
+    duplicates = [address for address, count in Counter(ch.plc_address for ch in channels).items() if count > 1]
+    if duplicates:
+        listed = ", ".join(duplicates[:5])
+        checks.add(
+            "ERC-004", "ERROR", "ERC", "IEC 61131-3", "PLC",
+            Text("PLC 주소 중복", f"같은 주소가 두 번 이상 할당되었습니다: {listed}", "I/O 구성을 다시 확인하세요."),
+            Text("Duplicate PLC addresses", f"Addresses assigned more than once: {listed}", "Check the I/O configuration."),
+        )
+    # The spare ratio applies to all points of one type, not to every single module.
+    for io_type in ("DI", "DO", "AI", "AO"):
+        size = sum(m.channels for m in modules if m.module_type == io_type)
+        used = sum(m.used_channels for m in modules if m.module_type == io_type)
+        if used and size < used * (1.0 + project.settings.io_spare_ratio):
+            checks.add(
+                "DRC-002", "WARNING", "DRC", "Project spare ratio", f"PLC {io_type}",
+                Text(f"{io_type} 예비점 부족", f"{io_type} {size}점 중 {used}점을 사용합니다.", "모듈을 추가하세요."),
+                Text(f"Not enough spare {io_type} points", f"{used} of {size} {io_type} points are used.", "Add a module."),
+            )
+
+
+def _check_thermal(checks: _Checks, project: Project, summary: PowerSummary) -> None:
+    thermal = summary.thermal_analysis
+    if thermal is None or thermal.cooling_mode == "NATURAL":
+        return
+    limit = project.settings.max_internal_temp_c
+    capacity = f"{thermal.recommended_cooling_part} × {thermal.cooling_units}, {thermal.recommended_cooling_capacity_w} W"
+    if not thermal.cooling_sufficient:
+        checks.add(
+            "THM-002", "ERROR", "THERMAL", "IEC 60890 / IEC 61439-1", "=A1+P1",
+            Text("냉각 용량 부족", f"발열 {summary.total_heat_loss_w} W를 제거할 수 없습니다. {capacity}를 적용해도 내부 온도는 {thermal.predicted_cooled_temp_c} °C로 한계 {limit:g} °C를 넘습니다.", "드라이브를 별도 외함으로 옮기거나 외부 방열형 드라이브, 수냉식 냉각을 검토하세요."),
+            Text("Not enough cooling", f"The heat loss of {summary.total_heat_loss_w} W cannot be removed. With {capacity} the panel still reaches {thermal.predicted_cooled_temp_c} °C, above the limit of {limit:g} °C.", "Move drives to another enclosure, or use drives with external heat sinks or water cooling."),
+        )
+        return
+    checks.add(
+        "THM-001", "WARNING" if thermal.cooling_mode == "PANEL_AC" else "INFO", "THERMAL", "IEC 60890 / IEC 61439-1", "=A1+P1",
+        Text("강제 냉각 필요", f"냉각이 없으면 내부 온도가 {thermal.predicted_uncooled_temp_c} °C까지 올라 한계 {limit:g} °C를 넘습니다. {capacity} 적용 시 예상 온도는 {thermal.predicted_cooled_temp_c} °C입니다.", "공기 흐름을 막지 말고 드라이브 위아래 100 mm를 비워 두세요."),
+        Text("Active cooling required", f"Without cooling the panel reaches {thermal.predicted_uncooled_temp_c} °C, above the limit of {limit:g} °C. With {capacity} it is expected to stay at {thermal.predicted_cooled_temp_c} °C.", "Keep the air path clear and leave 100 mm above and below the drives."),
+    )
+
+
+def _advise(checks: _Checks, project: Project) -> None:
     for load in project.loads:
         if load.load_type == "solenoid_group" and not load.has_surge_suppressor:
-            checks.append(
-                RuleCheckItem(
-                    rule_id="AI-KB-101",
-                    severity="WARNING",
-                    category="AI_REVIEW",
-                    standard_ref="사내 트러블슈팅 DB #TR-2024-018",
-                    target_tag=load.tag,
-                    title="[AI 리뷰] 유도성 솔레노이드 서지 억제기(Flyback Diode) 누락",
-                    detail=f"{load.name}({load.quantity}개)에 서지 억제기가 비활성화되어 있습니다. 과거 유사 설비에서 PLC DO 트랜지스터 소손 및 오동작 사례가 다수 발생했습니다.",
-                    recommendation="각 솔레노이드 코일 또는 릴레이 소켓에 플라이백 다이오드/바리스터 서지 억제기를 활성화하세요.",
-                )
+            checks.add(
+                "AI-KB-101", "WARNING", "AI_REVIEW", "IEC 60204-1 §4.4.2 (EMC)", load.tag,
+                Text("솔레노이드 서지 억제기 없음", f"{load.name}({load.quantity}개)에 서지 억제기가 없습니다. 코일을 끌 때 생기는 과전압이 PLC 출력 트랜지스터를 손상시킬 수 있습니다.", "코일마다 플라이백 다이오드나 바리스터를 적용하세요."),
+                Text("Solenoids without surge suppression", f"{load.name} ({load.quantity} valves) has no surge suppressors. The voltage spike at switch-off can damage PLC transistor outputs.", "Fit a flyback diode or varistor to every coil."),
             )
         if load.load_type == "motor_inv" and not load.has_emi_filter:
-            checks.append(
-                RuleCheckItem(
-                    rule_id="AI-KB-102",
-                    severity="WARNING",
-                    category="AI_REVIEW",
-                    standard_ref="IEC 61800-3 / 트러블슈팅 DB #TR-2025-004",
-                    target_tag=load.tag,
-                    title="[AI 리뷰] 인버터 입력 EMI 노이즈 필터 미적용",
-                    detail=f"{load.name} 인버터 입력측에 EMI 필터가 제외되었습니다. 아날로그(4-20mA) 센서 및 서보 엔코더 통신 노이즈 유입 위험이 있습니다.",
-                    recommendation="인버터 전단 EMI 필터 추가 및 동력선/신호선 덕트 물리적 분리(100mm 이상)를 적용하세요.",
-                )
+            checks.add(
+                "AI-KB-102", "WARNING", "AI_REVIEW", "IEC 61800-3", load.tag,
+                Text("인버터 입력 EMI 필터 없음", f"{load.name}에 EMI 필터가 없습니다. 아날로그 센서와 엔코더 신호에 노이즈가 들어갈 수 있습니다.", "입력 EMI 필터를 추가하고 동력선과 신호선을 분리하세요."),
+                Text("Inverter without EMI filter", f"{load.name} has no EMI filter. Interference may reach analog sensors and encoder signals.", "Add an input EMI filter and keep power and signal cables apart."),
+            )
+        if load.load_type == "motor_dol" and load.power_kw > 11.0:
+            checks.add(
+                "AI-KB-103", "WARNING", "AI_REVIEW", "IEC 60364-5-52 §525", load.tag,
+                Text("대용량 모터 직입 기동", f"{load.name}({load.power_kw:g} kW)을 직입 기동하면 정격의 약 6배 전류가 흐릅니다.", "소프트 스타터, 인버터 또는 Y-Δ 기동을 검토하세요."),
+                Text("Large motor started direct on line", f"{load.name} ({load.power_kw:g} kW) draws about six times its rated current when started direct on line.", "Consider a soft starter, an inverter or star-delta starting."),
             )
 
-    # Always include positive confirmation summary if zero ERRORs
-    error_cnt = sum(1 for ch in checks if ch.severity == "ERROR")
-    if error_cnt == 0:
-        checks.append(
-            RuleCheckItem(
-                rule_id="ERC-PASS",
-                severity="INFO",
-                category="ERC",
-                standard_ref=project.settings.standard_profile,
-                target_tag="SYSTEM",
-                title="결정론적 전기·안전 필수 규격(ERC/DRC) 통과",
-                detail=f"총 {len(calcs)}개 기능 유닛, {len(plc_channels)}개 PLC I/O, 주 차단기 {summary.main_breaker_rating_a}AT 및 SMPS {summary.smps_capacity_a}A 정합성이 검증되었습니다.",
-                recommendation="출도 전 리비전 스냅샷(Rev)을 저장하고 FAT 체크시트를 발행하세요.",
-            )
+
+def _check_layout(checks: _Checks, issues: list[LayoutIssue]) -> None:
+    titles = {
+        "LAY-001": ("중판 부품 겹침", "Components overlap"),
+        "LAY-002": ("중판 범위 초과", "Component beyond the plate"),
+        "LAY-003": ("방열 간격 부족", "Cooling clearance too small"),
+        "LAY-004": ("중판 공간 부족", "Not enough space on the plate"),
+    }
+    for issue in issues:
+        title_ko, title_en = titles[issue.code]
+        overflow = issue.code == "LAY-004"
+        checks.add(
+            issue.code, issue.severity, "DRC", "Mounting plate layout", ", ".join(issue.targets[:6]),
+            Text(title_ko, issue.message_ko, "부하를 두 개 이상의 제어반으로 나누세요." if overflow else "2D 배치도에서 위치를 옮기거나 자동 배치로 되돌리세요."),
+            Text(title_en, issue.message, "Divide the loads between two or more panels." if overflow else "Move the component in the 2D layout or restore the automatic layout."),
         )
 
-    return checks
+
+def run_design_verification(
+    project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult],
+    plc_modules: list[PlcModule], plc_channels: list[PlcChannel], layout_issues: list[LayoutIssue],
+) -> list[RuleCheckItem]:
+    checks = _Checks()
+    _check_layout(checks, layout_issues)
+    _check_tags(checks, project)
+    _check_safety(checks, project)
+    _check_supply(checks, project, summary)
+    _check_circuits(checks, project, summary, calcs)
+    _check_fault_level(checks, project, summary)
+    _check_plc(checks, project, plc_modules, plc_channels)
+    _check_thermal(checks, project, summary)
+    _advise(checks, project)
+    severity_order = {"ERROR": 0, "WARNING": 1, "INFO": 2}
+    checks.items.sort(key=lambda item: severity_order[item.severity])
+    if not any(item.severity == "ERROR" for item in checks.items):
+        counts = f"{len(calcs)} / {len(plc_channels)}"
+        checks.add(
+            "ERC-PASS", "INFO", "ERC", project.settings.standard_profile, "SYSTEM",
+            Text("자동 점검 오류 없음", f"기능 유닛 / PLC I/O {counts}건을 점검했고 오류가 없습니다.", "제작 전에 자격을 갖춘 기술자가 계산값과 부품 번호를 확인해야 합니다."),
+            Text("No errors in the automatic checks", f"Units / PLC I/O checked: {counts}. No errors were found.", "A qualified engineer must confirm the calculations and part numbers before the panel is built."),
+        )
+    return checks.items

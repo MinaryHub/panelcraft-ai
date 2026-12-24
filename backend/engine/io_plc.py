@@ -1,296 +1,367 @@
-"""PLC I/O automatic allocation, rack/slot configuration, and IEC 61131-3 ST code generator."""
+"""PLC I/O list, rack configuration, vendor addressing and the Structured Text program frame."""
 
 from __future__ import annotations
 
 import math
-from typing import Literal
+import re
+from dataclasses import dataclass, field
+from typing import Literal, get_args
 
 from backend.catalog import PLC_CATALOG
-from backend.models import PlcChannel, PlcModule, Project
+from backend.models import PlcChannel, PlcModule, Project, SignalRole
+
+IoType = Literal["DI", "DO", "AI", "AO"]
+IO_TYPES: tuple[IoType, ...] = get_args(IoType)
+
+FAULT_ROLES = ("OVERLOAD_TRIP", "DRIVE_FAULT", "SERVO_ALARM", "OVERTEMPERATURE")
+RUN_ROLES = ("RUN_COMMAND", "DRIVE_FORWARD", "SERVO_ON", "HEATER_ENABLE")
+RESET_ROLES = ("DRIVE_RESET", "SERVO_RESET")
+SYSTEM_TAG = "SYS"
 
 
-def _format_address(plc_vendor: str, io_type: str, module_index: int, point_idx: int) -> str:
-    """Format vendor-authentic PLC I/O addresses across 6 major global FA PLC platforms."""
-    if plc_vendor == "Mitsubishi Electric":
-        base_hex = module_index * 32 + point_idx
-        if io_type == "DI":
-            return f"X{base_hex:03X}"
-        if io_type == "DO":
-            return f"Y{base_hex:03X}"
-        if io_type == "AI":
-            return f"D{1000 + module_index * 10 + point_idx}"
-        return f"D{2000 + module_index * 10 + point_idx}"
+@dataclass(frozen=True)
+class _Signal:
+    io_type: IoType
+    unit_tag: str
+    role: SignalRole
+    name: str
+    voltage: str = "DC 24V"
 
-    if plc_vendor == "Siemens":
-        byte_no = module_index * 4 + (point_idx // 8)
-        bit_no = point_idx % 8
-        if io_type == "DI":
-            return f"%I{byte_no}.{bit_no}"
-        if io_type == "DO":
-            return f"%Q{byte_no}.{bit_no}"
-        if io_type == "AI":
-            return f"%IW{64 + (module_index * 8 + point_idx) * 2}"
-        return f"%QW{64 + (module_index * 4 + point_idx) * 2}"
 
-    if plc_vendor == "Rockwell Automation":
-        slot_num = 2 + module_index
-        if io_type == "DI":
-            return f"Local:{slot_num}:I.Data.{point_idx}"
-        if io_type == "DO":
-            return f"Local:{slot_num}:O.Data.{point_idx}"
-        if io_type == "AI":
-            return f"Local:{slot_num}:I.Ch{point_idx}Data"
-        return f"Local:{slot_num}:O.Ch{point_idx}Data"
+# -- signals -------------------------------------------------------------------
 
-    if plc_vendor == "Omron":
-        if io_type == "DI":
-            return f"NX_DI{module_index}_Bit{point_idx:02d}"
-        if io_type == "DO":
-            return f"NX_DO{module_index}_Bit{point_idx:02d}"
-        if io_type == "AI":
-            return f"NX_AI{module_index}_Ch{point_idx:02d}"
-        return f"NX_AO{module_index}_Ch{point_idx:02d}"
+_SYSTEM_SIGNALS: list[tuple[IoType, SignalRole, str]] = [
+    ("DI", "POWER_OK", "MAIN_POWER_OK (주전원 정상)"),
+    ("DI", "AUTO_MODE", "AUTO_MODE_SW (자동 운전 선택)"),
+    ("DI", "START_PB", "CYCLE_START_PB (운전 시작 버튼)"),
+    ("DI", "STOP_PB", "CYCLE_STOP_PB (운전 정지 버튼, NC)"),
+    ("DI", "RESET_PB", "FAULT_RESET_PB (알람 리셋 버튼)"),
+    ("DO", "LAMP_GREEN", "TOWER_LAMP_GREEN (운전 표시등)"),
+    ("DO", "LAMP_AMBER", "TOWER_LAMP_AMBER (대기 표시등)"),
+    ("DO", "LAMP_RED", "TOWER_LAMP_RED (이상 표시등)"),
+    ("DO", "BUZZER", "ALARM_BUZZER (경보 부저)"),
+]
 
-    if plc_vendor == "Beckhoff":
-        if io_type == "DI":
-            return f"%IX{module_index}.{point_idx}"
-        if io_type == "DO":
-            return f"%QX{module_index}.{point_idx}"
-        if io_type == "AI":
-            return f"%IW{module_index * 8 + point_idx * 2}"
-        return f"%QW{module_index * 8 + point_idx * 2}"
+# Signals of one unit of each load type
+_UNIT_SIGNALS: dict[str, list[tuple[IoType, SignalRole, str]]] = {
+    "motor_dol": [
+        ("DI", "RUN_FEEDBACK", "운전 응답 (MC Aux)"),
+        ("DI", "OVERLOAD_TRIP", "과부하 이상 (THR Trip)"),
+        ("DO", "RUN_COMMAND", "기동 지령 (MC Coil)"),
+    ],
+    "motor_inv": [
+        ("DI", "DRIVE_RUNNING", "인버터 운전중 (RUN)"),
+        ("DI", "DRIVE_FAULT", "인버터 이상 (FAULT)"),
+        ("DO", "DRIVE_FORWARD", "정회전 지령 (FWD)"),
+        ("DO", "DRIVE_RESET", "이상 리셋 (RST)"),
+        ("AO", "SPEED_REFERENCE", "속도 지령 (0-10V)"),
+    ],
+    "servo": [
+        ("DI", "SERVO_READY", "서보 레디 (RDY)"),
+        ("DI", "SERVO_ALARM", "서보 알람 (ALM)"),
+        ("DI", "SERVO_HOME", "원점 센서 (HOME)"),
+        ("DO", "SERVO_ON", "서보 온 (SON)"),
+        ("DO", "SERVO_RESET", "알람 클리어 (CLR)"),
+    ],
+    "heater": [
+        ("DI", "OVERTEMPERATURE", "과승온 알람 (OTP)"),
+        ("DO", "HEATER_ENABLE", "히터 출력 허가 (EN)"),
+        ("AI", "TEMPERATURE", "온도 센서 (4-20mA)"),
+    ],
+}
 
-    # LS Electric (XGI IEC notation)
-    if io_type == "DI":
-        return f"%IX0.{module_index}.{point_idx}"
-    if io_type == "DO":
-        return f"%QX0.{module_index}.{point_idx}"
-    if io_type == "AI":
-        return f"%IW0.{module_index}.{point_idx}"
-    return f"%QW0.{module_index}.{point_idx}"
+
+def _collect_signals(project: Project) -> list[_Signal]:
+    signals = [_Signal(io_type, SYSTEM_TAG, role, name) for io_type, role, name in _SYSTEM_SIGNALS]
+    analog = {"AI": "4-20mA", "AO": "0-10V"}
+    for load in project.loads:
+        numbers = range(1, load.quantity + 1)
+        if load.load_type == "solenoid_group":
+            signals += [_Signal("DO", f"{load.tag}_{i:02d}", "VALVE", f"{load.name} 밸브 #{i:02d} 구동") for i in numbers]
+        elif load.load_type == "sensor_group":
+            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "SENSOR", f"{load.name} 감지 센서 #{i:02d}") for i in numbers]
+        elif load.load_type == "safety_circuit":
+            signals.append(_Signal("DI", load.tag, "SAFETY_OK", "안전 릴레이 정상 (SAFETY_OK)"))
+            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "ESTOP_STATUS", f"비상정지 #{i:02d} 상태 모니터링") for i in numbers]
+            signals.append(_Signal("DO", load.tag, "SAFETY_RESET", "안전 릴레이 리셋 펄스 (SAF_RST)"))
+        else:
+            for i in numbers:
+                suffix = f"_{i:02d}" if load.quantity > 1 else ""
+                signals += [
+                    _Signal(io_type, f"{load.tag}{suffix}", role, f"{load.name}{suffix} {name}", analog.get(io_type, "DC 24V"))
+                    for io_type, role, name in _UNIT_SIGNALS[load.load_type]
+                ]
+    return signals
+
+
+# -- addresses -------------------------------------------------------------------
+
+
+@dataclass
+class _AddressSpace:
+    """Hands out addresses module by module, so modules never overlap."""
+
+    vendor: str
+    next_xy: int = 0  # Mitsubishi: X and Y share one numbering
+    next_byte: dict[str, int] = field(default_factory=lambda: {"I": 0, "Q": 0})
+    analog_channels: dict[str, int] = field(default_factory=lambda: {"AI": 0, "AO": 0})
+    unit_numbers: dict[str, int] = field(default_factory=dict)
+
+    def module(self, io_type: IoType, channels: int, io_slot: int) -> list[str]:
+        """Addresses of all channels of the module in the ``io_slot``-th I/O slot (from 0)."""
+        digital = io_type in ("DI", "DO")
+        area = "I" if io_type in ("DI", "AI") else "Q"
+        points = range(channels)
+
+        if self.vendor == "Mitsubishi Electric":
+            first_xy = self.next_xy
+            self.next_xy += max(16, math.ceil(channels / 16) * 16)  # analog modules occupy 16 points
+            if digital:
+                return [f"{'X' if io_type == 'DI' else 'Y'}{first_xy + p:03X}" for p in points]
+            # Data registers that the analog modules refresh; set the same devices in GX Works3.
+            first = self._take_analog(io_type, channels)
+            return [f"D{(1000 if io_type == 'AI' else 2000) + first + p}" for p in points]
+
+        if self.vendor == "Rockwell Automation":
+            slot = io_slot + 1  # slot 0 holds the controller
+            suffix = "Data.{}" if digital else "Ch{}Data"
+            return [f"Local:{slot}:{'I' if area == 'I' else 'O'}.{suffix.format(p)}" for p in points]
+
+        if self.vendor == "Omron":
+            unit = self.unit_numbers.get(io_type, 0)
+            self.unit_numbers[io_type] = unit + 1
+            return [f"NX_{io_type}{unit}_{'Bit' if digital else 'Ch'}{p:02d}" for p in points]
+
+        if self.vendor == "LS Electric":  # %IX<base>.<slot>.<point>
+            return [f"%{area}{'X' if digital else 'W'}0.{io_slot}.{p}" for p in points]
+
+        # Siemens and Beckhoff: byte addresses, digital modules first
+        if digital:
+            first_byte = self.next_byte[area]
+            self.next_byte[area] += math.ceil(channels / 8)
+            prefix = f"%{area}" if self.vendor == "Siemens" else f"%{area}X"
+            return [f"{prefix}{first_byte + p // 8}.{p % 8}" for p in points]
+        first = self._take_analog(io_type, channels)
+        base = max(256, self.next_byte[area] + self.next_byte[area] % 2)
+        return [f"%{area}W{base + (first + p) * 2}" for p in points]
+
+    def _take_analog(self, io_type: str, channels: int) -> int:
+        first = self.analog_channels[io_type]
+        self.analog_channels[io_type] += channels
+        return first
+
+
+# -- symbols -------------------------------------------------------------------
+
+
+def st_identifier(text: str, fallback: str = "UNIT") -> str:
+    """IEC 61131-3 identifier: ASCII letters, digits and single underscores, not starting with a digit."""
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", text.upper()).strip("_")
+    if not cleaned:
+        return fallback
+    return cleaned if cleaned[0].isalpha() else f"{fallback}_{cleaned}"
+
+
+def st_comment(text: str) -> str:
+    """Text that cannot close the surrounding (* *) comment."""
+    return text.replace("(*", "( *").replace("*)", "* )")
+
+
+def _symbols(signals: list[_Signal]) -> list[str]:
+    used: set[str] = set()
+    names = []
+    for signal in signals:
+        base = f"{signal.io_type}_{st_identifier(signal.unit_tag)}_{signal.role}"
+        name, number = base, 2
+        while name in used:
+            name, number = f"{base}_{number}", number + 1
+        used.add(name)
+        names.append(name)
+    return names
+
+
+# -- rack ------------------------------------------------------------------------
 
 
 def build_plc_and_io(project: Project) -> tuple[list[PlcModule], list[PlcChannel], str]:
-    """Generate I/O signals from SSOT loads, size PLC rack with spare ratio, and emit ST code."""
-
-    raw_signals: dict[Literal["DI", "DO", "AI", "AO"], list[tuple[str, str, str]]] = {
-        "DI": [
-            ("SYS", "MAIN_POWER_OK (주전원 정상)", "DC 24V"),
-            ("SYS", "AUTO_MODE_SW (자동 운전 선택)", "DC 24V"),
-            ("SYS", "CYCLE_START_PB (운전 시작 버튼)", "DC 24V"),
-            ("SYS", "FAULT_RESET_PB (알람 리셋 버튼)", "DC 24V"),
-        ],
-        "DO": [
-            ("SYS", "TOWER_LAMP_GREEN (운전 표시등)", "DC 24V"),
-            ("SYS", "TOWER_LAMP_AMBER (대기 표시등)", "DC 24V"),
-            ("SYS", "TOWER_LAMP_RED (이상 표시등)", "DC 24V"),
-            ("SYS", "ALARM_BUZZER (경보 부저)", "DC 24V"),
-        ],
-        "AI": [],
-        "AO": [],
-    }
-
-    for load in project.loads:
-        qty = max(load.quantity, 1)
-        if load.load_type == "motor_dol":
-            for i in range(1, qty + 1):
-                suffix = f"_{i:02d}" if qty > 1 else ""
-                tag = f"{load.tag}{suffix}"
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 운전 응답 (MC Aux)", "DC 24V"))
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 과부하 이상 (THR Trip)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 기동 지령 (MC Coil)", "DC 24V"))
-
-        elif load.load_type == "motor_inv":
-            for i in range(1, qty + 1):
-                suffix = f"_{i:02d}" if qty > 1 else ""
-                tag = f"{load.tag}{suffix}"
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 인버터 운전중 (RUN)", "DC 24V"))
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 인버터 이상 (FAULT)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 정회전 지령 (FWD)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 이상 리셋 (RST)", "DC 24V"))
-                raw_signals["AO"].append((tag, f"{load.name}{suffix} 속도 지령 (0-10V)", "0-10V"))
-
-        elif load.load_type == "servo":
-            for i in range(1, qty + 1):
-                suffix = f"_{i:02d}" if qty > 1 else ""
-                tag = f"{load.tag}{suffix}"
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 서보 레디 (RDY)", "DC 24V"))
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 서보 알람 (ALM)", "DC 24V"))
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 원점 센서 (HOME)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 서보 온 (SON)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 알람 클리어 (CLR)", "DC 24V"))
-
-        elif load.load_type == "heater":
-            for i in range(1, qty + 1):
-                suffix = f"_{i:02d}" if qty > 1 else ""
-                tag = f"{load.tag}{suffix}"
-                raw_signals["DI"].append((tag, f"{load.name}{suffix} 과승온 알람 (OTP)", "DC 24V"))
-                raw_signals["DO"].append((tag, f"{load.name}{suffix} 히터 출력 허가 (EN)", "DC 24V"))
-                raw_signals["AI"].append((tag, f"{load.name}{suffix} 온도 센서 (4-20mA)", "4-20mA"))
-
-        elif load.load_type == "solenoid_group":
-            for i in range(1, qty + 1):
-                tag = f"{load.tag}_{i:02d}"
-                raw_signals["DO"].append((tag, f"{load.name} 밸브 #{i:02d} 구동", "DC 24V"))
-
-        elif load.load_type == "sensor_group":
-            for i in range(1, qty + 1):
-                tag = f"{load.tag}_{i:02d}"
-                raw_signals["DI"].append((tag, f"{load.name} 감지 센서 #{i:02d}", "DC 24V"))
-
-        elif load.load_type == "safety_circuit":
-            raw_signals["DI"].append((load.tag, "안전 릴레이 정상 (SAFETY_OK)", "DC 24V"))
-            for i in range(1, qty + 1):
-                raw_signals["DI"].append((f"{load.tag}_{i:02d}", f"비상정지 #{i:02d} 상태 모니터링", "DC 24V"))
-            raw_signals["DO"].append((load.tag, "안전 릴레이 리셋 펄스 (SAF_RST)", "DC 24V"))
-
-    plc_vendor = project.settings.plc_vendor
-    plc_cat = PLC_CATALOG.get(plc_vendor, PLC_CATALOG["Mitsubishi Electric"])
-    spare = project.settings.io_spare_ratio
-
+    """Derive the I/O list from the loads, size the rack with the spare ratio and write the ST frame."""
+    vendor = project.settings.plc_vendor
+    catalog = PLC_CATALOG[vendor]
+    signals = _collect_signals(project)
+    addresses = _AddressSpace(vendor)
     modules: list[PlcModule] = []
     channels: list[PlcChannel] = []
-    slot = 0
 
-    # Slot 0: PSU, Slot 1: CPU
-    for base_type in ("PSU", "CPU"):
-        item = plc_cat[base_type]
+    def add_module(module_type: str, size: int, used: int, first: str, last: str) -> int:
+        item = catalog[module_type]
         modules.append(
             PlcModule(
-                slot=slot,
-                module_type=base_type,
-                part_number=item.part_number,
-                manufacturer=item.vendor,
-                description=item.spec,
-                channels=0,
-                used_channels=0,
-                start_address="-",
-                end_address="-",
+                slot=len(modules), module_type=module_type, part_number=item.part_number, manufacturer=item.vendor,
+                description=item.spec, channels=size, used_channels=used, start_address=first, end_address=last,
             )
         )
-        slot += 1
+        return len(modules) - 1
 
-    tb_idx = 1
-    for io_type in ("DI", "DO", "AI", "AO"):
-        sigs = raw_signals[io_type]
-        if not sigs:
+    add_module("PSU", 0, 0, "-", "-")
+    add_module("CPU", 0, 0, "-", "-")
+
+    io_slot = 0
+    for io_type in IO_TYPES:
+        wanted = [s for s in signals if s.io_type == io_type]
+        if not wanted:
             continue
-        item = plc_cat[io_type]
-        ch_per_mod = item.channels
-        required_with_spare = int(math.ceil(len(sigs) * (1.0 + spare)))
-        num_mods = max(1, int(math.ceil(required_with_spare / ch_per_mod)))
-
-        for m_idx in range(num_mods):
-            chunk = sigs[m_idx * ch_per_mod : (m_idx + 1) * ch_per_mod]
-            start_addr = _format_address(plc_vendor, io_type, m_idx, 0)
-            end_addr = _format_address(plc_vendor, io_type, m_idx, ch_per_mod - 1)
-            modules.append(
-                PlcModule(
-                    slot=slot,
-                    module_type=io_type,
-                    part_number=item.part_number,
-                    manufacturer=item.vendor,
-                    description=item.spec,
-                    channels=ch_per_mod,
-                    used_channels=len(chunk),
-                    start_address=start_addr,
-                    end_address=end_addr,
-                )
-            )
-            for pt_idx, (u_tag, sig_name, volt) in enumerate(chunk):
-                addr = _format_address(plc_vendor, io_type, m_idx, pt_idx)
+        names = _symbols(wanted)
+        size = catalog[io_type].channels
+        count = math.ceil(math.ceil(len(wanted) * (1.0 + project.settings.io_spare_ratio)) / size)
+        for index in range(count):
+            chunk = range(index * size, min((index + 1) * size, len(wanted)))
+            module_addresses = addresses.module(io_type, size, io_slot)
+            slot = add_module(io_type, size, len(chunk), module_addresses[0], module_addresses[-1])
+            io_slot += 1
+            for point, position in enumerate(chunk):
+                signal = wanted[position]
                 channels.append(
                     PlcChannel(
-                        channel_id=f"{io_type}_{slot}_{pt_idx:02d}",
+                        channel_id=f"{io_type}_{slot}_{point:02d}",
                         io_type=io_type,
-                        plc_address=addr,
+                        plc_address=module_addresses[point],
                         slot=slot,
-                        point_index=pt_idx,
-                        terminal_tag=f"-X2:{tb_idx:03d}",
-                        wire_number=f"{io_type}{slot}{pt_idx:02d}",
-                        unit_tag=u_tag,
-                        signal_name=sig_name,
-                        voltage=volt,
+                        point_index=point,
+                        terminal_tag=f"-X2:{len(channels) + 1:03d}",
+                        wire_number=f"{io_type}{slot:02d}{point:02d}",
+                        unit_tag=signal.unit_tag,
+                        signal_name=signal.name,
+                        role=signal.role,
+                        symbol=names[position],
+                        voltage=signal.voltage,
                     )
                 )
-                tb_idx += 1
-            slot += 1
-
-    st_code = _generate_st_scaffold(project, channels)
-    return modules, channels, st_code
+    return modules, channels, render_st_program(project, channels)
 
 
-def _safe_ident(text: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in text.upper())
-    while "__" in cleaned:
-        cleaned = cleaned.replace("__", "_")
-    return cleaned.strip("_") or "SIG"
+# -- structured text ---------------------------------------------------------------
 
 
-def _generate_st_scaffold(project: Project, channels: list[PlcChannel]) -> str:
-    """Generate IEC 61131-3 Structured Text scaffolding synchronized with SSOT I/O."""
+def declared_address(vendor: str, address: str) -> str | None:
+    """Address for an ``AT`` declaration, or None where the vendor maps I/O outside the program."""
+    return address if vendor in ("LS Electric", "Beckhoff") else None
+
+
+def _mapping_note(vendor: str) -> str:
+    notes = {
+        "Siemens": "Create the variables as PLC tags in TIA Portal; the address is in the comment.",
+        "Mitsubishi Electric": "Assign the device in the comment to each global label in GX Works3.",
+        "Rockwell Automation": "Create the variables as alias tags in Studio 5000; the alias is in the comment.",
+        "Omron": "Assign the device variable in the comment in the Sysmac Studio I/O map.",
+    }
+    return notes.get(vendor, "I/O addresses are declared with AT.")
+
+
+def _declaration(vendor: str, ch: PlcChannel, width: int) -> str:
+    iec_type = "BOOL" if ch.io_type in ("DI", "DO") else "INT"
+    address = declared_address(vendor, ch.plc_address)
+    at = f" AT {address}" if address else ""
+    return f"    {ch.symbol:<{width}}{at} : {iec_type};  (* {ch.plc_address} | {ch.terminal_tag} | {st_comment(ch.signal_name)} *)"
+
+
+def program_body(channels: list[PlcChannel]) -> list[str]:
+    """Statements of PRG_MainControl. Shared by the .st file and the PLCopen export."""
+    def symbols(*roles: str) -> list[str]:
+        return [ch.symbol for ch in channels if ch.role in roles]
+
+    def first(role: str) -> str:
+        return symbols(role)[0]
+
+    safety = symbols("SAFETY_OK")
+    faults = symbols(*FAULT_ROLES)
     lines = [
-        "(* ========================================================================= *)",
-        f"(* Project : {project.name}                                                 *)",
-        f"(* PLC     : {project.settings.plc_vendor} | Standard: {project.settings.standard_profile} *)",
-        "(* Auto-generated by PanelCraft AI SSOT Engine (IEC 61131-3 Structured Text) *)",
-        "(* ========================================================================= *)",
+        "(* 1. Edges: a button that is held down or stuck must not start or reset anything twice *)",
+        f"fbStart(CLK := {first('START_PB')});",
+        f"fbReset(CLK := {first('RESET_PB')});",
         "",
-        "VAR_GLOBAL",
+        "(* 2. Safety relay state. The safety function itself is hard-wired; the PLC only follows it. *)",
+        f"bSafetyOK := {' AND '.join(safety) if safety else 'FALSE'};"
+        + ("" if safety else "  (* no safety circuit in the design: outputs stay off *)"),
+        "",
+        "(* 3. Fault collection, latched until the cause is gone and the reset button is pressed *)",
+        "bFaultActive := FALSE;",
     ]
-
-    used_names: set[str] = set()
-    di_safety = None
-    motor_runs: list[tuple[str, str]] = []
-
-    for ch in channels[:40]:
-        raw_name = f"{ch.io_type}_{_safe_ident(ch.unit_tag)}_{ch.point_index:02d}"
-        if raw_name in used_names:
-            raw_name = f"{raw_name}_S{ch.slot}"
-        used_names.add(raw_name)
-        iec_type = "BOOL" if ch.io_type in ("DI", "DO") else "INT"
-        lines.append(f"    {raw_name:<28} AT {ch.plc_address:<10} : {iec_type};  (* {ch.signal_name} *)")
-        if "SAFETY_OK" in ch.signal_name:
-            di_safety = raw_name
-        if ch.io_type == "DO" and ("기동 지령" in ch.signal_name or "정회전 지령" in ch.signal_name):
-            motor_runs.append((raw_name, ch.unit_tag))
-
-    if len(channels) > 40:
-        lines.append(f"    (* ... 외 {len(channels) - 40}개 I/O 포인트는 전체 .st 파일 다운로드 시 포함 ... *)")
-
-    lines.extend([
-        "    bSystemReady                 : BOOL := FALSE;",
-        "    bAnyFault                    : BOOL := FALSE;",
-        "    bAutoRunning                 : BOOL := FALSE;",
-        "END_VAR",
+    lines += [f"bFaultActive := bFaultActive OR {name};" for name in faults]
+    lines += [
+        "IF bFaultActive THEN",
+        "    bAnyFault := TRUE;",
+        "ELSIF fbReset.Q THEN",
+        "    bAnyFault := FALSE;",
+        "END_IF;",
         "",
-        "PROGRAM PRG_MainControl",
-        "(* 1. Safety & Power Interlock Check (ISO 13849-1) *)",
-        f"bSystemReady := DI_SYS_00 AND {di_safety or 'TRUE'} AND NOT bAnyFault;",
-        "",
-        "(* 2. Auto Cycle Start / Stop Interlock *)",
-        "IF NOT bSystemReady THEN",
+        "(* 4. Automatic operation. After a stop, a fault or a safety trip it needs a new start command. *)",
+        f"bSystemReady := {first('POWER_OK')} AND bSafetyOK AND NOT bAnyFault;",
+        f"IF NOT bSystemReady OR NOT {first('AUTO_MODE')} OR NOT {first('STOP_PB')} THEN",
         "    bAutoRunning := FALSE;",
-        "ELSIF DI_SYS_01 AND DI_SYS_02 THEN",
+        "ELSIF fbStart.Q THEN",
         "    bAutoRunning := TRUE;",
         "END_IF;",
         "",
-        "(* 3. Actuator & Drive Output Interlock *)",
-    ])
-
-    if motor_runs:
-        for var_name, unit_tag in motor_runs[:8]:
-            lines.append(f"{var_name} := bAutoRunning AND bSystemReady;  (* {unit_tag} 구동 인터록 *)")
-    else:
-        lines.append("(* No motor/inverter outputs mapped yet *)")
-
-    lines.extend([
+        "(* 5. Motor, drive and heater enables *)",
+    ]
+    lines += [f"{name} := bAutoRunning;" for name in symbols(*RUN_ROLES)]
+    speeds = symbols("SPEED_REFERENCE")
+    if speeds:
+        lines += ["IF NOT bAutoRunning THEN", *(f"    {name} := 0;" for name in speeds), "END_IF;"]
+    lines += ["", "(* 6. Reset outputs follow the button *)"]
+    lines += [f"{name} := {first('RESET_PB')};" for name in symbols(*RESET_ROLES, "SAFETY_RESET")]
+    lines += [
         "",
-        "(* 4. Tower Lamp & Alarm Indication *)",
-        "DO_SYS_00 := bAutoRunning;                   (* GREEN  : Auto Running *)",
-        "DO_SYS_01 := bSystemReady AND NOT bAutoRunning; (* AMBER : Standby *)",
-        "DO_SYS_02 := bAnyFault;                      (* RED    : Fault *)",
-        "DO_SYS_03 := bAnyFault AND NOT DI_SYS_03;    (* BUZZER : Fault & Not Silenced *)",
+        "(* 7. Tower lamp and buzzer *)",
+        f"{first('LAMP_GREEN')} := bAutoRunning;",
+        f"{first('LAMP_AMBER')} := bSystemReady AND NOT bAutoRunning;",
+        f"{first('LAMP_RED')} := bAnyFault OR NOT bSafetyOK;",
+        f"{first('BUZZER')} := bAnyFault;",
+        "",
+        "(* 8. Add the machine sequence here. *)",
+    ]
+    valves = symbols("VALVE")
+    if valves:
+        lines.append(f"(*    {len(valves)} valve outputs are declared but not driven: {valves[0]} .. {valves[-1]} *)")
+    if speeds:
+        lines.append(f"(*    {len(speeds)} speed references need a set point: {speeds[0]} .. {speeds[-1]} *)")
+    return lines
+
+
+# (name, type, comment)
+INTERNAL_VARIABLES = [
+    ("bSafetyOK", "BOOL", "All safety relays report OK"),
+    ("bFaultActive", "BOOL", "A fault input is active in this scan"),
+    ("bAnyFault", "BOOL", "Latched fault"),
+    ("bSystemReady", "BOOL", "Power, safety and faults are OK"),
+    ("bAutoRunning", "BOOL", "Automatic operation is running"),
+]
+PROGRAM_VARIABLES = [("fbStart", "R_TRIG"), ("fbReset", "R_TRIG")]
+
+
+def render_st_program(project: Project, channels: list[PlcChannel]) -> str:
+    vendor = project.settings.plc_vendor
+    width = max([len(ch.symbol) for ch in channels] + [len(name) for name, _, _ in INTERNAL_VARIABLES])
+    lines = [
+        "(* ========================================================================= *)",
+        f"(* Project : {st_comment(project.name)} *)",
+        f"(* PLC     : {vendor} | Standard: {project.settings.standard_profile} *)",
+        "(* Program frame generated by PanelCraft AI from the I/O list (IEC 61131-3 ST). *)",
+        "(* Fault inputs are TRUE when the fault is present. Review and test before use. *)",
+        f"(* {_mapping_note(vendor)} *)",
+        "(* ========================================================================= *)",
+        "",
+        "VAR_GLOBAL",
+        *(_declaration(vendor, ch, width) for ch in channels),
+        *(f"    {name:<{width}} : {kind} := FALSE;  (* {comment} *)" for name, kind, comment in INTERNAL_VARIABLES),
+        "END_VAR",
+        "",
+        "PROGRAM PRG_MainControl",
+        "VAR",
+        *(f"    {name} : {kind};" for name, kind in PROGRAM_VARIABLES),
+        "END_VAR",
+        "",
+        *program_body(channels),
         "END_PROGRAM",
-    ])
-    return "\n".join(lines)
+    ]
+    return "\n".join(lines) + "\n"

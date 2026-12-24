@@ -6,15 +6,17 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.models import UpdateCheckResponse, UpdateConfig
 from backend.version import get_app_version, get_runtime_info, is_newer_version
 
+DEFAULT_REPO = UpdateConfig().github_repo
+
 
 def build_github_links(repo: str, version: str | None = None) -> dict[str, str]:
-    clean_repo = repo.strip().strip("/") or "knoxxr/panelcraft-ai"
+    clean_repo = repo.strip().strip("/") or DEFAULT_REPO
     ver = version or get_app_version()
     rt = get_runtime_info()
     base = f"https://github.com/{clean_repo}"
@@ -51,8 +53,8 @@ def _classify_asset_platform(name: str) -> str:
 def check_github_updates(cfg: UpdateConfig) -> UpdateCheckResponse:
     """Query GitHub Releases API to compare latest release against current VERSION."""
     current = get_app_version()
-    clean_repo = cfg.github_repo.strip().strip("/") or "knoxxr/panelcraft-ai"
-    checked_at = datetime.now().isoformat(timespec="seconds")
+    clean_repo = cfg.github_repo.strip().strip("/") or DEFAULT_REPO
+    checked_at = datetime.now(UTC).isoformat(timespec="seconds")
     links = build_github_links(clean_repo, current)
 
     api_url = (
@@ -66,10 +68,11 @@ def check_github_updates(cfg: UpdateConfig) -> UpdateCheckResponse:
     }
 
     try:
-        req = urllib.request.Request(api_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        req = urllib.request.Request(api_url, headers=headers, method="GET")  # noqa: S310
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
             payload = json.loads(resp.read().decode("utf-8"))
-        release: dict[str, Any] = payload[0] if isinstance(payload, list) and payload else (payload if isinstance(payload, dict) else {})
+        candidates = payload if isinstance(payload, list) else [payload]
+        release: dict[str, Any] = next((r for r in candidates if not r.get("draft")), {})
         latest_tag = str(release.get("tag_name") or current).lstrip("vV")
         update_avail = is_newer_version(latest_tag, current)
 

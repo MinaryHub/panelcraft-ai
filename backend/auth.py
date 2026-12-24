@@ -1,21 +1,41 @@
-"""Zero-dependency PBKDF2 password hashing, HS256 JWT tokens, and Multi-Tenant RBAC."""
+"""Who is calling, which organization they belong to and what they may do.
+
+Every request resolves to a :class:`Principal`. Role and organization are read from the database on
+each request, never from the token, so a role change or a disabled account takes effect at once.
+"""
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
-import json
-import os
-import secrets
-import time
+import ipaddress
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
+from backend import config
+from backend.security import (
+    TokenError,
+    decode_token,
+    encode_token,
+    hash_password,
+    is_weak_secret,
+    needs_rehash,
+    verify_password,
+)
 
-JWT_SECRET = os.getenv("PANELCRAFT_JWT_SECRET", "panelcraft-dev-jwt-secret-change-in-prod")
-JWT_EXPIRY_SEC = int(os.getenv("PANELCRAFT_JWT_EXPIRY_SEC", str(60 * 60 * 24 * 7)))
+__all__ = [
+    "LOCAL_PRINCIPAL",
+    "Principal",
+    "ROLE_PERMISSIONS",
+    "create_access_token",
+    "get_principal",
+    "hash_password",
+    "needs_rehash",
+    "principal_from_token",
+    "verify_password",
+]
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     "admin": {"read", "edit_project", "manage_catalog", "create_revision", "release_revision", "rollback_revision", "manage_org", "manage_settings"},
@@ -25,96 +45,155 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
 }
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-    return f"pbkdf2_sha256${salt}${dk.hex()}"
+@dataclass(frozen=True)
+class Principal:
+    role: str
+    name: str
+    home_tenant_id: str
+    email: str = ""
+    user_id: Optional[str] = None
+    all_tenants: bool = False
+    """True for the local workspace owner and configured platform administrators."""
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.role})"
+
+    @property
+    def tenant_filter(self) -> Optional[str]:
+        """Organization to restrict a listing to; ``None`` means no restriction."""
+        return None if self.all_tenants else self.home_tenant_id
+
+    def can(self, permission: str) -> bool:
+        return permission in ROLE_PERMISSIONS.get(self.role, set())
+
+    def require(self, permission: str) -> str:
+        """Raise 403 unless the permission is held. Returns the label used in the audit log."""
+        if not self.can(permission):
+            raise HTTPException(403, f"Permission denied: role '{self.role}' lacks '{permission}'.")
+        return self.label
+
+    def require_platform_admin(self) -> str:
+        if not self.all_tenants:
+            raise HTTPException(403, "Only a platform administrator can change this.")
+        return self.require("manage_settings")
+
+    def resolve_tenant(self, requested: Optional[str]) -> str:
+        """Organization to act on: the requested one if allowed, otherwise the caller's own."""
+        if not requested or requested == self.home_tenant_id:
+            return self.home_tenant_id
+        if not self.all_tenants:
+            raise HTTPException(403, "You do not have access to this organization.")
+        return requested
+
+    def can_access(self, tenant_id: str) -> bool:
+        return self.all_tenants or tenant_id == self.home_tenant_id
 
 
-def verify_password(password: str, stored_hash: str) -> bool:
+LOCAL_PRINCIPAL = Principal(
+    role="admin",
+    name="Local workspace",
+    home_tenant_id=config.DEFAULT_TENANT_ID,
+    all_tenants=True,
+)
+
+
+# --- Tokens ---
+
+@lru_cache(maxsize=1)
+def jwt_secret() -> str:
+    """The configured secret, or a random one generated once and kept in the database."""
+    configured = config.env_str("PANELCRAFT_JWT_SECRET")
+    if configured:
+        if is_weak_secret(configured):
+            raise config.ConfigError(
+                "PANELCRAFT_JWT_SECRET is a published example value or shorter than 32 characters. "
+                "Generate one with: python3 -c \"import secrets; print(secrets.token_urlsafe(48))\" "
+                "or leave it unset to have one generated and stored in the database."
+            )
+        return configured
+    from backend.storage import get_or_create_secret
+
+    return get_or_create_secret("jwt_secret")
+
+
+def create_access_token(user: dict[str, Any]) -> str:
+    claims = {"sub": user["id"], "ver": int(user.get("token_version") or 0)}
+    return encode_token(claims, jwt_secret(), config.jwt_expiry_sec())
+
+
+def principal_from_user(user: dict[str, Any]) -> Principal:
+    return Principal(
+        role=user["role"],
+        name=user["full_name"],
+        home_tenant_id=user["tenant_id"],
+        email=user["email"],
+        user_id=user["id"],
+        all_tenants=user["role"] == "admin" and user["email"].lower() in config.platform_admin_emails(),
+    )
+
+
+def principal_from_token(token: str) -> Principal:
+    from backend.storage import get_user
+
     try:
-        scheme, salt, hex_dk = stored_hash.split("$", 2)
-        if scheme != "pbkdf2_sha256":
-            return False
-        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-        return hmac.compare_digest(dk.hex(), hex_dk)
-    except Exception:
+        claims = decode_token(token, jwt_secret())
+        user = get_user(str(claims.get("sub", "")))
+        if not user or not user["is_active"] or int(claims.get("ver", -1)) != user["token_version"]:
+            raise TokenError("The account or session is no longer valid")
+    except TokenError as exc:
+        raise HTTPException(401, f"Please sign in again: {exc}.", {"WWW-Authenticate": "Bearer"}) from exc
+    return principal_from_user(user)
+
+
+# --- Local workspace detection ---
+
+def _is_loopback_name(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
         return False
 
 
-def _b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+def is_local_request(request: Request) -> bool:
+    """True only when the request was made on this computer, by a page this server delivered.
+
+    The peer address alone is not enough: a reverse proxy, a DNS-rebinding page or another website
+    open in the user's browser would also connect from the loopback address.
+    """
+    headers = request.headers
+    if any(name in headers for name in ("x-forwarded-for", "forwarded", "x-real-ip")):
+        return False
+    if not request.client or not _is_loopback_name(request.client.host):
+        return False
+    host = headers.get("host", "")
+    if not _is_loopback_name(urlsplit(f"//{host}").hostname):
+        return False
+    origin = headers.get("origin")
+    if origin is not None and urlsplit(origin).netloc != host:
+        return False
+    return headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none")
 
 
-def _b64url_decode(segment: str) -> bytes:
-    padding = "=" * ((4 - len(segment) % 4) % 4)
-    return base64.urlsafe_b64decode(segment + padding)
+def local_workspace_allowed(request: Request) -> bool:
+    return not config.auth_required() and is_local_request(request)
 
 
-def create_access_token(user_id: str, email: str, full_name: str, role: str, tenant_id: str) -> str:
-    header = {"alg": "HS256", "typ": "JWT"}
-    now = int(time.time())
-    payload = {
-        "sub": user_id,
-        "email": email,
-        "name": full_name,
-        "role": role,
-        "tenant_id": tenant_id,
-        "iat": now,
-        "exp": now + JWT_EXPIRY_SEC,
-    }
-    h_seg = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
-    p_seg = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(JWT_SECRET.encode("utf-8"), f"{h_seg}.{p_seg}".encode("ascii"), hashlib.sha256).digest()
-    return f"{h_seg}.{p_seg}.{_b64url_encode(sig)}"
+def get_optional_principal(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> Optional[Principal]:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() == "bearer" and token.strip():
+        return principal_from_token(token)
+    return LOCAL_PRINCIPAL if local_workspace_allowed(request) else None
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
-    try:
-        parts = token.strip().split(".")
-        if len(parts) != 3:
-            raise ValueError("Malformed token")
-        h_seg, p_seg, s_seg = parts
-        expected_sig = hmac.new(
-            JWT_SECRET.encode("utf-8"),
-            f"{h_seg}.{p_seg}".encode("ascii"),
-            hashlib.sha256,
-        ).digest()
-        actual_sig = _b64url_decode(s_seg)
-        if not hmac.compare_digest(expected_sig, actual_sig):
-            raise ValueError("Invalid signature")
-        payload = json.loads(_b64url_decode(p_seg).decode("utf-8"))
-        if int(payload.get("exp", 0)) < int(time.time()):
-            raise ValueError("Token expired")
-        return payload
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail=f"Invalid or expired auth token: {exc}") from exc
-
-
-def has_permission(role: str, permission: str) -> bool:
-    return permission in ROLE_PERMISSIONS.get(role, set())
-
-
-def get_optional_user(authorization: Optional[str] = Header(default=None)) -> Optional[dict[str, Any]]:
-    if not authorization:
-        return None
-    if authorization.lower().startswith("bearer "):
-        return decode_access_token(authorization[7:].strip())
-    return None
-
-
-def enforce_permission(user: Optional[dict[str, Any]], permission: str) -> str:
-    """Enforce RBAC if authenticated (or if PANELCRAFT_AUTH_REQUIRED=true). Returns actor label."""
-    auth_required = os.getenv("PANELCRAFT_AUTH_REQUIRED", "false").lower() == "true"
-    if user is None:
-        if auth_required:
-            raise HTTPException(status_code=401, detail="Authentication required.")
-        return "Guest Admin (demo)"
-
-    role = str(user.get("role", "viewer"))
-    if not has_permission(role, permission):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Permission denied: role '{role}' lacks '{permission}'.",
-        )
-    return f"{user.get('name', user.get('email', 'User'))} ({role})"
+def get_principal(principal: Optional[Principal] = Depends(get_optional_principal)) -> Principal:
+    if principal is None:
+        raise HTTPException(401, "Please sign in to continue.", {"WWW-Authenticate": "Bearer"})
+    return principal
