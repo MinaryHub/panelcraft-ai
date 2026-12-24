@@ -1,204 +1,161 @@
-/** REST API client for PanelCraft AI backend (with JWT Auth & RBAC support) */
+/** REST client. */
+
+import { serverMessage } from "./messages.js";
 
 const TOKEN_KEY = "panelcraft_jwt";
+const SERVER_KEY = "panelcraft_server";
 
-export function getAuthToken() {
+function read(key) {
   try {
-    return localStorage.getItem(TOKEN_KEY) || "";
+    return localStorage.getItem(key) || "";
   } catch {
     return "";
   }
 }
 
-export function setAuthToken(token) {
+function write(key, value) {
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
   } catch {
-    // ignore
+    // Without storage the session ends when the page is closed.
   }
 }
 
-async function request(url, options = {}) {
-  const isFormData = options.body instanceof FormData;
-  const token = getAuthToken();
-  const headers = {
-    ...(isFormData ? {} : { "Content-Type": "application/json" }),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(options.headers || {}),
-  };
+let token = read(TOKEN_KEY);
 
-  const res = await fetch(url, { ...options, headers });
-  if (!res.ok) {
-    let msg = await res.text();
-    try {
-      const parsed = JSON.parse(msg);
-      if (parsed.detail) msg = parsed.detail;
-    } catch {
-      // keep raw
-    }
-    throw new Error(`(${res.status}) ${msg}`);
-  }
-  return res.json();
+export const hasToken = () => Boolean(token);
+
+export function setToken(value) {
+  token = value;
+  write(TOKEN_KEY, value);
 }
+
+/** The mobile app ships only this interface and has to be told where the server is. */
+export const isMobileApp = Boolean(window.Capacitor?.isNativePlatform?.());
+export const getServer = () => (isMobileApp ? read(SERVER_KEY) : "");
+export const setServer = (url) => write(SERVER_KEY, url.replace(/\/+$/, ""));
+
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(serverMessage(message));
+    this.status = status;
+  }
+}
+
+/** FastAPI reports invalid fields as a list. */
+function detailText(detail, fallback) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d) => `${(d.loc || []).filter((part) => part !== "body").join(" › ")}: ${d.msg}`).join("\n");
+  }
+  return fallback;
+}
+
+async function send(path, { method = "GET", json, form, headers = {} } = {}) {
+  const sentToken = token;
+  const init = { method, headers: { ...headers } };
+  if (sentToken) init.headers.Authorization = `Bearer ${sentToken}`;
+  if (json !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(json);
+  } else if (form) {
+    init.body = new FormData();
+    for (const [name, value] of Object.entries(form)) if (value) init.body.append(name, value);
+  }
+  let res;
+  try {
+    res = await fetch(getServer() + path, init);
+  } catch {
+    throw new ApiError(0, "The server cannot be reached. Check the connection and try again.");
+  }
+  if (res.ok) return res;
+
+  const text = await res.text();
+  let detail = text;
+  try {
+    detail = JSON.parse(text).detail;
+  } catch {
+    // Not JSON, for example the error page of a proxy.
+  }
+  if (res.status === 401 && sentToken && sentToken === token) {
+    setToken("");
+    window.dispatchEvent(new CustomEvent("session-ended"));
+  }
+  throw new ApiError(res.status, detailText(detail, `Request failed (${res.status}).`));
+}
+
+const request = async (path, options) => (await send(path, options)).json();
+
+function url(path, params = {}) {
+  const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ""));
+  return query.size ? `${path}?${query}` : path;
+}
+
+/** Fetch a file. A plain link could not send the session token. */
+async function download(path) {
+  const res = await send(path);
+  const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get("Content-Disposition") || "")?.[1];
+  return { blob: await res.blob(), filename: name ? decodeURIComponent(name) : path.split("/").pop() };
+}
+
+const project = (id, rest = "") => `/api/projects/${encodeURIComponent(id)}${rest}`;
+const post = (json) => ({ method: "POST", json });
 
 export const api = {
-  // Authentication & RBAC
-  login: (email, password) =>
-    request("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
-  register: (payload) =>
-    request("/api/auth/register", { method: "POST", body: JSON.stringify(payload) }),
-  authMe: () => request("/api/auth/me"),
-  listUsers: (tenantId = null) =>
-    request(tenantId ? `/api/auth/users?tenant_id=${encodeURIComponent(tenantId)}` : "/api/auth/users"),
+  me: () => request("/api/auth/me"),
+  login: (email, password) => request("/api/auth/login", post({ email, password })),
+  register: (account) => request("/api/auth/register", post(account)),
+  changePassword: (current_password, new_password) => request("/api/auth/password", post({ current_password, new_password })),
+  members: (tenant_id) => request(url("/api/auth/users", { tenant_id })),
+  addMember: (tenant_id, member) => request(url("/api/auth/users", { tenant_id }), post(member)),
+  changeMember: (tenant_id, id, access) =>
+    request(url(`/api/auth/users/${encodeURIComponent(id)}`, { tenant_id }), { method: "PATCH", json: access }),
 
-  // Interactive 2D Mounting Plate Layout Drag & Reset
-  saveLayoutPositions: (projectId, positions) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/layout/positions`, {
-      method: "POST",
-      body: JSON.stringify({ positions }),
-    }),
-  resetLayoutPositions: (projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/layout/reset`, { method: "POST" }),
+  tenants: () => request("/api/tenants"),
+  saveTenant: (tenant) => request("/api/tenants", post(tenant)),
+  audit: (tenant_id) => request(url("/api/audit", { tenant_id, limit: 100 })),
 
-  // Model Context Protocol (MCP) Streamable HTTP Client
-  getMcpInfo: () => request("/mcp"),
-  callMcpRpc: (rpcPayload) =>
-    request("/mcp", { method: "POST", body: JSON.stringify(rpcPayload) }),
+  projects: (tenant_id) => request(url("/api/projects", { tenant_id })),
+  design: (id) => request(project(id, "/design")),
+  /** ``version`` is the updated_at the change is based on. The server answers 409 if there is a newer one. */
+  saveProject: (data, version = null) =>
+    request("/api/projects", { ...post(data), headers: version ? { "If-Match": `"${version}"` } : {} }),
+  deleteProject: (id) => request(project(id), { method: "DELETE" }),
+  applyMacro: (id, macroId) => request(project(id, `/macros/${encodeURIComponent(macroId)}`), { method: "POST" }),
+  moveComponents: (id, positions) => request(project(id, "/layout/positions"), post({ positions })),
+  resetLayout: (id) => request(project(id, "/layout/reset"), { method: "POST" }),
+  importLoads: (id, file, mode) => request(project(id, "/import/loads"), { method: "POST", form: { file, mode } }),
+  exportFile: (id, format, params) => download(url(project(id, `/export/${format}`), params)),
 
-  // Version, Auto-Update & GitHub Community
-  getVersionInfo: () => request("/api/version"),
-  getUpdateConfig: () => request("/api/update/config"),
-  saveUpdateConfig: (cfg) =>
-    request("/api/update/config", { method: "POST", body: JSON.stringify(cfg) }),
-  checkUpdates: (cfg = null) =>
-    request("/api/update/check", {
-      method: "POST",
-      body: cfg ? JSON.stringify(cfg) : undefined,
-    }),
+  revisions: (id) => request(project(id, "/revisions")),
+  createRevision: (id, revision) => request(project(id, "/revisions"), post(revision)),
+  setRevisionStatus: (id, revision, status) =>
+    request(project(id, `/revisions/${encodeURIComponent(revision)}/status`), { method: "PATCH", json: { status } }),
+  restoreRevision: (id, revision) => request(project(id, `/revisions/${encodeURIComponent(revision)}/restore`), { method: "POST" }),
+  compareRevisions: (id, base_id, target_id) => request(url(project(id, "/revisions/diff"), { base_id, target_id })),
 
-  // Multi-Tenant Organizations
-  listTenants: () => request("/api/tenants"),
-  createTenant: (tenant) =>
-    request("/api/tenants", { method: "POST", body: JSON.stringify(tenant) }),
+  catalog: (tenant_id) => request(url("/api/catalog/custom", { tenant_id })),
+  importCatalog: (tenant_id, file) => request("/api/import/catalog", { method: "POST", form: { file, tenant_id } }),
+  deleteCatalogItem: (tenant_id, id) => request(url(`/api/catalog/custom/${encodeURIComponent(id)}`, { tenant_id }), { method: "DELETE" }),
+  template: (kind) => download(`/api/templates/${kind}`),
+  macros: () => request("/api/macros"),
+  companyMacros: (tenant_id) => request(url("/api/macros/custom", { tenant_id })),
+  saveCompanyMacro: (macro) => request("/api/macros/custom", post(macro)),
+  deleteCompanyMacro: (id) => request(`/api/macros/custom/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  // Standard & Company EPLAN .ema Circuit Macro Library & Audit Logs
-  listMacros: () => request("/api/macros"),
-  listCustomMacros: (tenantId = null) =>
-    request(tenantId ? `/api/macros/custom?tenant_id=${encodeURIComponent(tenantId)}` : "/api/macros/custom"),
-  saveCustomMacro: (payload) =>
-    request("/api/macros/custom", { method: "POST", body: JSON.stringify(payload) }),
-  deleteCustomMacro: (macroId) =>
-    request(`/api/macros/custom/${encodeURIComponent(macroId)}`, { method: "DELETE" }),
-  exportEmaUrl: (projectId, macroFile = null) =>
-    macroFile
-      ? `/api/projects/${encodeURIComponent(projectId)}/export/eplan_ema?macro_file=${encodeURIComponent(macroFile)}`
-      : `/api/projects/${encodeURIComponent(projectId)}/export/eplan_ema`,
-  applyMacro: (projectId, macroId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/macros/${encodeURIComponent(macroId)}`, {
-      method: "POST",
-    }),
-  listAuditLogs: (tenantId = null) =>
-    request(tenantId ? `/api/audit?tenant_id=${encodeURIComponent(tenantId)}` : "/api/audit"),
+  parseSpec: (spec) => request("/api/copilot/parse", post(spec)),
+  parseSpecFile: (tenant_id, file, project_name) =>
+    request("/api/copilot/parse-pdf", { method: "POST", form: { file, tenant_id, project_name } }),
+  interlock: (id, requirement_text) => request(project(id, "/copilot/interlock"), post({ requirement_text })),
+  llmConfig: (tenant_id) => request(url("/api/llm/config", { tenant_id })),
+  saveLlmConfig: (tenant_id, config) => request(url("/api/llm/config", { tenant_id }), post(config)),
+  testLlmConfig: (tenant_id, config) => request(url("/api/llm/test", { tenant_id }), post(config)),
 
-  // Projects (Tenant-Scoped)
-  listProjects: (tenantId = null) =>
-    request(tenantId ? `/api/projects?tenant_id=${encodeURIComponent(tenantId)}` : "/api/projects"),
-  getDesign: (projectId) => request(`/api/projects/${encodeURIComponent(projectId)}/design`),
-  saveProject: (project) =>
-    request("/api/projects", {
-      method: "POST",
-      body: JSON.stringify(project),
-    }),
-  deleteProject: (projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }),
-
-  // Excel / CSV Importers & Custom Company Catalog (Tenant-Scoped)
-  importLoadsFile: (projectId, file, mode = "replace") => {
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("mode", mode);
-    return request(`/api/projects/${encodeURIComponent(projectId)}/import/loads`, {
-      method: "POST",
-      body: fd,
-    });
-  },
-  listCustomCatalog: (tenantId = null) =>
-    request(tenantId ? `/api/catalog/custom?tenant_id=${encodeURIComponent(tenantId)}` : "/api/catalog/custom"),
-  importCatalogFile: (file, tenantId = "TENANT-KBAT") => {
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("tenant_id", tenantId);
-    return request("/api/import/catalog", {
-      method: "POST",
-      body: fd,
-    });
-  },
-  deleteCustomCatalogItem: (itemId, tenantId = null) =>
-    request(
-      tenantId
-        ? `/api/catalog/custom/${encodeURIComponent(itemId)}?tenant_id=${encodeURIComponent(tenantId)}`
-        : `/api/catalog/custom/${encodeURIComponent(itemId)}`,
-      { method: "DELETE" }
-    ),
-  templateUrl: (kind) => `/api/templates/${encodeURIComponent(kind)}`,
-
-  // External / Local LLM Gateway & Copilot
-  getLlmConfig: () => request("/api/llm/config"),
-  saveLlmConfig: (cfg) =>
-    request("/api/llm/config", { method: "POST", body: JSON.stringify(cfg) }),
-  testLlmConfig: (cfg) =>
-    request("/api/llm/test", { method: "POST", body: JSON.stringify(cfg) }),
-
-  parseCopilot: (payload) =>
-    request("/api/copilot/parse", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  parsePdfCopilot: (file, projectName = "", tenantId = "TENANT-KBAT") => {
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("tenant_id", tenantId);
-    if (projectName) fd.append("project_name", projectName);
-    return request("/api/copilot/parse-pdf", {
-      method: "POST",
-      body: fd,
-    });
-  },
-  generateInterlock: (projectId, requirementText) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/copilot/interlock`, {
-      method: "POST",
-      body: JSON.stringify({ requirement_text: requirementText }),
-    }),
-
-  // Revisions, Status Promotion, Rollback & ECN Diff
-  listRevisions: (projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/revisions`),
-  createRevision: (projectId, payload) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/revisions`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  updateRevisionStatus: (projectId, revId, status) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revId)}/status`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    }),
-  restoreRevision: (projectId, revId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revId)}/restore`, {
-      method: "POST",
-    }),
-  diffRevisions: (projectId, baseId, targetId) =>
-    request(
-      `/api/projects/${encodeURIComponent(projectId)}/revisions/diff?base_id=${encodeURIComponent(baseId)}&target_id=${encodeURIComponent(targetId)}`
-    ),
-
-  // Artifact Exporters
-  exportUrl: (projectId, fmt, params = {}) => {
-    const base = `/api/projects/${encodeURIComponent(projectId)}/export/${fmt}`;
-    const qs = new URLSearchParams(
-      Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== false)
-    ).toString();
-    return qs ? `${base}?${qs}` : base;
-  },
+  version: () => request("/api/version"),
+  saveUpdateConfig: (config) => request("/api/update/config", post(config)),
+  checkUpdates: (config) => request("/api/update/check", config ? post(config) : { method: "POST" }),
+  mcpInfo: () => request("/mcp"),
+  mcpCall: (name, args) =>
+    request("/mcp", post({ jsonrpc: "2.0", id: Date.now(), method: "tools/call", params: { name, arguments: args } })),
 };

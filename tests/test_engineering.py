@@ -14,7 +14,15 @@ from openpyxl import load_workbook
 
 from backend.engine.copilot import SpecNotUnderstoodError, generate_interlock_code, parse_nl_spec
 from backend.engine.fault import cable_impedance, fault_current_ka, transformer_impedance
-from backend.exporters import export_bom_csv, export_plcopen_xml, export_schedules_xlsx
+from backend.exporters import (
+    export_bom_csv,
+    export_engineering_dossier_html,
+    export_eplan_aml,
+    export_fat_checklist_md,
+    export_plcopen_xml,
+    export_schedules_xlsx,
+    export_terminals_csv,
+)
 from backend.models import ComputedDesign, CopilotParseRequest, PlcVendor, PowerSystem, VendorProfile
 from backend.pipeline import compute_full_design
 from backend.seeds import demo_projects
@@ -224,6 +232,39 @@ class SpecificationTest(unittest.TestCase):
         self.assertTrue(any("not stated" in note for note in answer.extracted_notes))
         with self.assertRaises(SpecNotUnderstoodError):
             self.parse("good morning")
+
+
+class DocumentLanguageTest(unittest.TestCase):
+    def test_english_documents_contain_no_korean(self) -> None:
+        for vendor in get_args(VendorProfile):
+            design = compute(*STANDARD_LOADS, document_language="en", preferred_vendor=vendor, power_system="3P_440V_60Hz")
+            texts = {
+                "BOM": export_bom_csv(design), "ST": design.plc_st_code, "layout": design.panel_layout.svg,
+                "checklist": export_fat_checklist_md(design), "report": export_engineering_dossier_html(design),
+                "AML": export_eplan_aml(design), "terminals": export_terminals_csv(design),
+                **{sheet.code: sheet.svg for sheet in design.schematic_sheets},
+            }
+            for name, text in texts.items():
+                with self.subTest(vendor=vendor, document=name):
+                    self.assertEqual(re.findall(r"[^\n<>]{0,30}[가-힣]+[^\n<>]{0,30}", text), [])
+
+    def test_cooling_parts_are_translated(self) -> None:
+        for ambient in (15, 30, 45):
+            design = compute(*STANDARD_LOADS, document_language="en", ambient_temp_c=ambient)
+            self.assertFalse(re.search("[가-힣]", export_bom_csv(design)), ambient)
+
+    def test_korean_documents(self) -> None:
+        for ambient in (15, 30, 45):  # natural convection, filter fan and panel cooler
+            for kva in (50, 5000):
+                design = compute(*STANDARD_LOADS, ambient_temp_c=ambient, supply_transformer_kva=kva)
+                s = design.power_summary
+                remarks = [s.cooling_solution, s.enclosure_size_mm, *(c.note for c in s.selectivity_checks)]
+                remarks += [w.purpose for w in design.panel_layout.wire_length_summary]
+                for remark in remarks:
+                    self.assertRegex(remark, "[가-힣]")
+                    self.assertNotRegex(remark, "[a-z]{5,} [a-z]{2,}")
+        self.assertIn("제어반 설계 계산서", export_engineering_dossier_html(design))
+        self.assertIn("시운전 체크시트", export_fat_checklist_md(design))
 
 
 class ExportTest(unittest.TestCase):

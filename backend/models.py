@@ -65,6 +65,7 @@ LoadType = Literal[
 ]
 SafetyLevel = Literal["PLc", "PLd", "PLe"]
 RevisionStatus = Literal["Draft", "In Review", "Released"]
+DocumentLanguage = Literal["ko", "en"]
 LlmProvider = Literal["builtin", "ollama", "openai_compat"]
 
 
@@ -117,6 +118,7 @@ class ProjectSettings(FiniteModel):
     supply_impedance_pct: float = Field(default=4.5, ge=2.0, le=12.0)
     feeder_length_m: float = Field(default=25.0, ge=1.0, le=500.0)
     enclosure_install_type: Literal["freestanding_all_open", "wall_mounted", "bayed_side_by_side"] = "freestanding_all_open"
+    document_language: DocumentLanguage = Field(default="ko", description="Language of drawings, BOM and PLC comments")
 
 
 class Project(FiniteModel):
@@ -462,6 +464,7 @@ class CopilotParseRequest(BaseModel):
     preferred_vendor: Optional[VendorProfile] = None
     plc_vendor: Optional[PlcVendor] = None
     project_name: Optional[Label] = None
+    document_language: Optional[DocumentLanguage] = Field(default=None, description="Follows the language of the text when empty")
 
 
 class CopilotParseResponse(BaseModel):

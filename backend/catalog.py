@@ -566,6 +566,11 @@ class WireChoice:
     voltage_drop_pct: float
 
 
+def icu_label(icu_ka: float) -> str:
+    """Company parts can lack a breaking capacity."""
+    return f"{icu_ka} kA" if icu_ka else "unknown"
+
+
 def wire_label(sq: float, parallel: int = 1) -> str:
     size = f"{sq:g} SQ"
     return size if parallel == 1 else f"{parallel}×{size}"

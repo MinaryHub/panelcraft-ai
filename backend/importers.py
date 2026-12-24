@@ -242,13 +242,13 @@ def parse_loads_file(
         load_type = _match_alias(type_text, LOAD_TYPE_ALIASES) or _match_alias(name, LOAD_TYPE_ALIASES)
         if load_type is None:
             skipped += 1
-            warnings.append(f"{number}행 건너뜀: 인식할 수 없는 부하 유형 '{type_text}'")
+            warnings.append(f"Row {number} skipped: unknown load type '{type_text}'")
             continue
         power = _power_kw(table.cell(row, "power"))
         if power is None:
             power = 0.0 if load_type in DC_LOADS else 1.5
             if load_type not in DC_LOADS:
-                warnings.append(f"{number}행: 용량이 없어 1.5 kW로 가정했습니다. 확인이 필요합니다.")
+                warnings.append(f"Row {number}: no power given, 1.5 kW assumed. Please check it.")
         quantity = _number(table.cell(row, "quantity"))
         volts, phases = _supply_of(load_type, power, table.cell(row, "voltage"), table.cell(row, "phases"), settings)
         tag = table.cell(row, "tag") or f"UNIT_{number - 1:02d}"
@@ -267,7 +267,7 @@ def parse_loads_file(
             )
         except ValidationError as exc:
             skipped += 1
-            warnings.append(f"{number}행 건너뜀: {_reason(exc)}")
+            warnings.append(f"Row {number} skipped: {_reason(exc)}")
     return units, skipped, warnings
 
 
@@ -304,12 +304,12 @@ def parse_catalog_file(filename: str, data: bytes) -> tuple[list[CustomCatalogIt
         category_text, part = table.cell(row, "category"), table.cell(row, "part")
         category = _match_alias(category_text, CATEGORY_ALIASES)
         if category is None or not part:
-            warnings.append(f"{number}행 건너뜀: 분류({category_text}) 또는 파트넘버({part}) 누락")
+            warnings.append(f"Row {number} skipped: category ({category_text}) or part number ({part}) is missing")
             continue
         rated_text = table.cell(row, "rated")
         rated = _power_kw(rated_text) if category in ("INVERTER", "SERVO") else _number(rated_text)
         if not rated or rated <= 0:
-            warnings.append(f"{number}행 건너뜀: 정격값(A 또는 kW)이 없거나 0 이하입니다 ({part})")
+            warnings.append(f"Row {number} skipped: no rated value (A or kW) above 0 ({part})")
             continue
         maker = table.cell(row, "manufacturer") or "사내표준"
         # The same part always gets the same id, and two different parts never share one.
@@ -324,12 +324,12 @@ def parse_catalog_file(filename: str, data: bytes) -> tuple[list[CustomCatalogIt
                 lead_time_days=3 if lead is None else round(lead),
             )
         except ValidationError as exc:
-            warnings.append(f"{number}행 건너뜀: {_reason(exc)}")
+            warnings.append(f"Row {number} skipped: {_reason(exc)}")
             continue
         if item.id in items:
-            warnings.append(f"{number}행: 같은 부품이 두 번 있어 마지막 값을 사용합니다 ({part})")
+            warnings.append(f"Row {number}: the part appears twice, the last row is used ({part})")
         if not item.unit_price_krw:
-            warnings.append(f"{number}행: 단가가 없어 0원으로 등록했습니다 ({part})")
+            warnings.append(f"Row {number}: no price given, 0 is used ({part})")
         items[item.id] = item
     return list(items.values()), warnings
 

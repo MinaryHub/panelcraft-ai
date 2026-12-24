@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Literal, get_args
 
 from backend.catalog import PLC_CATALOG
+from backend.engine import texts
 from backend.models import PlcChannel, PlcModule, Project, SignalRole
 
 IoType = Literal["DI", "DO", "AI", "AO"]
@@ -72,23 +73,26 @@ _UNIT_SIGNALS: dict[str, list[tuple[IoType, SignalRole, str]]] = {
 
 
 def _collect_signals(project: Project) -> list[_Signal]:
-    signals = [_Signal(io_type, SYSTEM_TAG, role, name) for io_type, role, name in _SYSTEM_SIGNALS]
+    def text(korean: str) -> str:
+        return texts.signal(korean, project.settings.document_language)
+
+    signals = [_Signal(io_type, SYSTEM_TAG, role, text(name)) for io_type, role, name in _SYSTEM_SIGNALS]
     analog = {"AI": "4-20mA", "AO": "0-10V"}
     for load in project.loads:
         numbers = range(1, load.quantity + 1)
         if load.load_type == "solenoid_group":
-            signals += [_Signal("DO", f"{load.tag}_{i:02d}", "VALVE", f"{load.name} 밸브 #{i:02d} 구동") for i in numbers]
+            signals += [_Signal("DO", f"{load.tag}_{i:02d}", "VALVE", f"{load.name} {text('밸브')} #{i:02d}") for i in numbers]
         elif load.load_type == "sensor_group":
-            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "SENSOR", f"{load.name} 감지 센서 #{i:02d}") for i in numbers]
+            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "SENSOR", f"{load.name} {text('감지 센서')} #{i:02d}") for i in numbers]
         elif load.load_type == "safety_circuit":
-            signals.append(_Signal("DI", load.tag, "SAFETY_OK", "안전 릴레이 정상 (SAFETY_OK)"))
-            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "ESTOP_STATUS", f"비상정지 #{i:02d} 상태 모니터링") for i in numbers]
-            signals.append(_Signal("DO", load.tag, "SAFETY_RESET", "안전 릴레이 리셋 펄스 (SAF_RST)"))
+            signals.append(_Signal("DI", load.tag, "SAFETY_OK", text("안전 릴레이 정상 (SAFETY_OK)")))
+            signals += [_Signal("DI", f"{load.tag}_{i:02d}", "ESTOP_STATUS", text(f"비상정지 #{i:02d} 상태")) for i in numbers]
+            signals.append(_Signal("DO", load.tag, "SAFETY_RESET", text("안전 릴레이 리셋 펄스 (SAF_RST)")))
         else:
             for i in numbers:
                 suffix = f"_{i:02d}" if load.quantity > 1 else ""
                 signals += [
-                    _Signal(io_type, f"{load.tag}{suffix}", role, f"{load.name}{suffix} {name}", analog.get(io_type, "DC 24V"))
+                    _Signal(io_type, f"{load.tag}{suffix}", role, f"{load.name}{suffix} {text(name)}", analog.get(io_type, "DC 24V"))
                     for io_type, role, name in _UNIT_SIGNALS[load.load_type]
                 ]
     return signals

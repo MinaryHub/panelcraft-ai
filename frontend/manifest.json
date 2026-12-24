@@ -1,15 +1,30 @@
 {
-  "name": "PanelCraft AI — Control Panel Design Automation",
+  "name": "PanelCraft AI",
   "short_name": "PanelCraft AI",
-  "description": "Industrial electrical & control panel SSOT engineering platform: electrical sizing, BOM, PLC I/O, IEC 61082 schematics, 2D layout, EPLAN AML, and AI Copilot.",
+  "description": "Design automation for industrial control panels: electrical sizing, bill of materials, PLC I/O, schematics and panel layout from one model.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f3f5f9",
   "theme_color": "#0f172a",
   "orientation": "any",
   "icons": [
-    { "src": "/icons/icon-64.png", "sizes": "64x64", "type": "image/png" },
-    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
-  ]
+    {
+      "src": "/icons/icon-64.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "id": "/"
 }

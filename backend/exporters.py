@@ -18,7 +18,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from backend.catalog import wire_label
+from backend.catalog import icu_label, wire_label
 from backend.engine.io_plc import INTERNAL_VARIABLES, PROGRAM_VARIABLES, declared_address, program_body
 from backend.engine.layout import export_layout_dxf
 from backend.engine.macros import UnknownMacroError, generate_eplan_ema_xml
@@ -334,44 +334,63 @@ def _md(text: str) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "'").replace("<", "&lt;")
 
 
+def _wording(design: ComputedDesign) -> Callable[[str, str], str]:
+    """Picks the Korean or the English text, following the document language of the project."""
+    korean = design.project.settings.document_language == "ko"
+    return lambda ko, en: ko if korean else en
+
+
 def export_fat_checklist_md(design: ComputedDesign) -> str:
-    p, s = design.project, design.power_summary
+    p, s, say = design.project, design.power_summary, _wording(design)
+    main, supply = _md(s.main_breaker_part), _md(s.smps_selected_part)
+    enclosure = f"`{_md(s.enclosure_part)}` ({s.enclosure_size_mm}) / {_md(s.cooling_solution)}"
     lines = [
-        f"# FAT / SAT 제어반 시운전 체크시트 — {_md(p.name)}",
+        say(f"# FAT / SAT 제어반 시운전 체크시트 — {_md(p.name)}", f"# FAT / SAT checklist — {_md(p.name)}"),
         "",
-        f"- **프로젝트 ID**: `{p.id}` | **고객사**: {_md(p.client)}",
-        f"- **적용 규격**: `{p.settings.standard_profile}` | **주전원**: `{p.settings.power_system}`",
-        f"- **주 차단기**: `{_md(s.main_breaker_part)}` ({s.main_breaker_rating_a} A) | **SMPS**: `{_md(s.smps_selected_part)}` ({s.smps_capacity_a:g} A)",
-        f"- **외함 / 냉각**: `{_md(s.enclosure_part)}` ({s.enclosure_size_mm}) / {_md(s.cooling_solution)}",
+        say(f"- **프로젝트 ID**: `{p.id}` | **고객사**: {_md(p.client)}", f"- **Project ID**: `{p.id}` | **Client**: {_md(p.client)}"),
+        say(f"- **적용 규격**: `{p.settings.standard_profile}` | **주전원**: `{p.settings.power_system}`",
+            f"- **Standard**: `{p.settings.standard_profile}` | **Supply**: `{p.settings.power_system}`"),
+        say(f"- **주 차단기**: `{main}` ({s.main_breaker_rating_a} A) | **SMPS**: `{supply}` ({s.smps_capacity_a:g} A)",
+            f"- **Main breaker**: `{main}` ({s.main_breaker_rating_a} A) | **24 V supply**: `{supply}` ({s.smps_capacity_a:g} A)"),
+        say(f"- **외함 / 냉각**: {enclosure}", f"- **Enclosure / cooling**: {enclosure}"),
         "",
-        "검사 기준값은 IEC 60204-1 18장을 따르며, 적용 전 현장 책임자가 확인해야 합니다.",
+        say("검사 기준값은 IEC 60204-1 18장을 따르며, 적용 전 현장 책임자가 확인해야 합니다.",
+            "The limits follow IEC 60204-1 clause 18. The person responsible on site has to confirm them before use."),
         "",
-        "## 1. 전원 및 안전 사전 점검",
-        "- [ ] 동력 회로와 보호 본딩 회로 사이 절연저항 측정 (DC 500 V, 1 MΩ 이상, SPD와 전자기기는 분리)",
-        "- [ ] 보호 본딩 회로 연속성 확인 (외함 도어, 중판, 모터 프레임)",
-        f"- [ ] 주 차단기 `-Q0` ({_md(s.main_breaker_part)}) 투입 및 상회전 방향 확인",
-        f"- [ ] SMPS `-G1` ({_md(s.smps_selected_part)}) 무부하 / 부하 출력 전압 확인 (DC 24 V)",
+        say("## 1. 전원 및 안전 사전 점검", "## 1. Power supply and safety"),
+        say("- [ ] 동력 회로와 보호 본딩 회로 사이 절연저항 측정 (DC 500 V, 1 MΩ 이상, SPD와 전자기기는 분리)",
+            "- [ ] Insulation resistance between power circuits and protective bonding (500 V DC, at least 1 MΩ, SPD and electronics disconnected)"),
+        say("- [ ] 보호 본딩 회로 연속성 확인 (외함 도어, 중판, 모터 프레임)",
+            "- [ ] Continuity of the protective bonding circuit (doors, mounting plate, motor frames)"),
+        say(f"- [ ] 주 차단기 `-Q0` ({main}) 투입 및 상회전 방향 확인", f"- [ ] Close the main breaker `-Q0` ({main}) and check the phase rotation"),
+        say(f"- [ ] SMPS `-G1` ({supply}) 무부하 / 부하 출력 전압 확인 (DC 24 V)",
+            f"- [ ] Output voltage of `-G1` ({supply}) without and with load (24 V DC)"),
     ]
     safety = [c for c in design.load_calculations if c.load_type == "safety_circuit"]
     lines += [
-        f"- [ ] 비상정지 동작 시 안전 릴레이 `{c.iec_device_tag}`와 접촉기 `{c.switch_tag}` 차단 및 자동 재기동 방지 확인 ({_md(c.name)})"
+        say(f"- [ ] 비상정지 동작 시 안전 릴레이 `{c.iec_device_tag}`와 접촉기 `{c.switch_tag}` 차단 및 자동 재기동 방지 확인 ({_md(c.name)})",
+            f"- [ ] Emergency stop opens the safety relay `{c.iec_device_tag}` and the contactors `{c.switch_tag}`, without automatic restart ({_md(c.name)})")
         for c in safety
-    ] or ["- [ ] **설계에 비상정지 회로가 없습니다. 전원 투입 전에 추가하세요.**"]
+    ] or [say("- [ ] **설계에 비상정지 회로가 없습니다. 전원 투입 전에 추가하세요.**",
+              "- [ ] **The design has no emergency stop circuit. Add one before switching on.**")]
     if s.unresolved_parts:
-        lines += ["", "### 선정되지 않은 부품 (출하 전 확정 필요)"]
+        lines += ["", say("### 선정되지 않은 부품 (출하 전 확정 필요)", "### Parts still to be selected before delivery")]
         lines += [f"- [ ] `{part.target_tag}` {part.item}: {_md(part.required)}" for part in s.unresolved_parts]
     lines += [
         "",
-        "## 2. PLC I/O 포인트별 루프 테스트",
-        "| 체크 | 구분 | PLC 주소 | 단자번호 | 와이어 | 기기 태그 | 신호명 |",
+        say("## 2. PLC I/O 포인트별 루프 테스트", "## 2. PLC I/O loop test"),
+        say("| 체크 | 구분 | PLC 주소 | 단자번호 | 와이어 | 기기 태그 | 신호명 |", "| Done | Type | PLC address | Terminal | Wire | Device tag | Signal |"),
         "| :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
     ]
     lines += [
         f"| [ ] | {ch.io_type} | `{ch.plc_address}` | `{ch.terminal_tag}` | `{ch.wire_number}` | {_md(ch.unit_tag)} | {_md(ch.signal_name)} |"
         for ch in design.plc_channels
     ]
-    lines += ["", "## 3. 자동 검도(ERC/DRC) 요약"]
-    lines += [f"- **[{r.severity}] {r.rule_id} ({r.standard_ref})** — {_md(r.title)}: {_md(r.detail)}" for r in design.rule_checks]
+    lines += ["", say("## 3. 자동 검도(ERC/DRC) 요약", "## 3. Automatic design checks (ERC/DRC)")]
+    lines += [
+        f"- **[{r.severity}] {r.rule_id} ({r.standard_ref})** — {_md(say(r.title, r.title_en))}: {_md(say(r.detail, r.detail_en))}"
+        for r in design.rule_checks
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -395,44 +414,69 @@ th{background:#f1f5f9}td.n{text-align:right;white-space:nowrap}p.note{color:#475
 
 def export_engineering_dossier_html(design: ComputedDesign) -> str:
     """Printable engineering report."""
-    p, s = design.project, design.power_summary
+    p, s, say = design.project, design.power_summary, _wording(design)
     thermal = s.thermal_analysis
     main_wire = f"{wire_label(s.main_wire_sq, s.main_wire_parallel)} ({s.main_wire_awg})"
     facts: list[tuple[str, Any]] = [
-        ("Organization", design.tenant_name), ("Project", f"{p.id} {p.name}"), ("Client", p.client),
-        ("Standard", p.settings.standard_profile), ("Supply", p.settings.power_system.replace("_", " ")),
-        ("Connected / demand", f"{s.total_connected_kw:g} / {s.total_demand_kw:g} kW, {s.total_demand_current_a:g} A"),
-        ("Main breaker", f"{s.main_breaker_part}, {s.main_breaker_rating_a} A, Icu {s.main_breaker_icu_ka} kA"),
-        ("Main cable", main_wire),
-        ("Short circuit (IEC 60909)", f"Ik3 max {s.ik3_main_ka:g} kA, peak {s.ip_peak_ka:g} kA, Ik1 min {s.ik1_min_ka:g} kA"),
-        ("Transformer", f"{s.transformer_part}, {s.transformer_kva:g} kVA" if s.transformer_part else "not required"),
-        ("DC 24 V supply", f"{s.smps_count} × {s.smps_selected_part}, {s.smps_capacity_a:g} A, load {s.total_dc24v_current_a:g} A"),
-        ("Enclosure", f"{s.enclosure_part}, {s.enclosure_size_mm}"), ("Heat loss", f"{s.total_heat_loss_w:g} W"), ("Cooling", s.cooling_solution),
+        (say("조직", "Organization"), design.tenant_name), (say("프로젝트", "Project"), f"{p.id} {p.name}"), (say("고객사", "Client"), p.client),
+        (say("적용 규격", "Standard"), p.settings.standard_profile), (say("주전원", "Supply"), p.settings.power_system.replace("_", " ")),
+        (say("설비 용량 / 수용 용량", "Connected / demand"), f"{s.total_connected_kw:g} / {s.total_demand_kw:g} kW, {s.total_demand_current_a:g} A"),
+        (say("주 차단기", "Main breaker"), f"{s.main_breaker_part}, {s.main_breaker_rating_a} A, Icu {icu_label(s.main_breaker_icu_ka)}"),
+        (say("인입 케이블", "Main cable"), main_wire),
+        (say("단락전류 (IEC 60909)", "Short circuit (IEC 60909)"), f"Ik3 max {s.ik3_main_ka:g} kA, ip {s.ip_peak_ka:g} kA, Ik1 min {s.ik1_min_ka:g} kA"),
+        (say("변압기", "Transformer"), f"{s.transformer_part}, {s.transformer_kva:g} kVA" if s.transformer_part else say("불필요", "not required")),
+        (say("DC 24 V 전원", "DC 24 V supply"),
+         f"{s.smps_count} × {s.smps_selected_part}, {s.smps_capacity_a:g} A, {say('부하', 'load')} {s.total_dc24v_current_a:g} A"),
+        (say("외함", "Enclosure"), f"{s.enclosure_part}, {s.enclosure_size_mm}"),
+        (say("발열량", "Heat loss"), f"{s.total_heat_loss_w:g} W"), (say("냉각", "Cooling"), s.cooling_solution),
     ]
     if thermal:
-        facts.append(("Internal temperature", f"{thermal.predicted_uncooled_temp_c:g} °C without, {thermal.predicted_cooled_temp_c:g} °C with cooling"))
+        without, cooled = thermal.predicted_uncooled_temp_c, thermal.predicted_cooled_temp_c
+        facts.append((
+            say("반 내부 온도", "Internal temperature"),
+            say(f"냉각 전 {without:g} °C, 냉각 후 {cooled:g} °C", f"{without:g} °C without, {cooled:g} °C with cooling"),
+        ))
     circuits = [
         (c.tag, c.name, c.iec_device_tag, f"{c.rated_current_a:g} A", f"{wire_label(c.wire_sq, c.wire_parallel)} ({c.wire_awg})", f"{c.wire_ampacity_a:g} A",
          f"{c.voltage_drop_pct:g} %", f"{c.breaker_tag} {c.breaker_part}", c.drive_part or c.contactor_part or "")
         for c in design.load_calculations
     ]
+    circuit_header = [
+        say("태그", "Tag"), say("부하", "Load"), say("기기", "Devices"), "In", say("전선", "Wire"), "Iz", "dU",
+        say("차단기", "Breaker"), say("드라이브 / 접촉기", "Drive / contactor"),
+    ]
     bom = [(b.line_no, b.category, b.part_number, b.manufacturer, b.spec, b.lifecycle_status, b.quantity, f"{b.total_price_krw:,}") for b in design.bom]
-    checks = [(r.severity, r.rule_id, r.target_tag, r.title_en, r.detail_en, r.recommendation_en) for r in design.rule_checks]
+    bom_header = [
+        "#", say("분류", "Category"), say("품번", "Part number"), say("제조사", "Manufacturer"), say("사양", "Specification"),
+        say("상태", "Status"), say("수량", "Qty"), say("금액 (원)", "Total (KRW)"),
+    ]
+    checks = [
+        (r.severity, r.rule_id, r.target_tag, say(r.title, r.title_en), say(r.detail, r.detail_en), say(r.recommendation, r.recommendation_en))
+        for r in design.rule_checks
+    ]
+    check_header = [say("등급", "Severity"), say("규칙", "Rule"), say("기기", "Device"), say("항목", "Finding"), say("내용", "Detail"), say("권고", "Recommendation")]
     unresolved = ""
     if s.unresolved_parts:
-        unresolved = "<h2>Parts still to be selected</h2>" + _html_table(
-            ["Device", "Part", "Requirement"], [(u.target_tag, u.item, u.required) for u in s.unresolved_parts]
+        unresolved = f"<h2>{say('선정되지 않은 부품', 'Parts still to be selected')}</h2>" + _html_table(
+            [say("기기", "Device"), say("부품", "Part"), say("요구 사양", "Requirement")],
+            [(u.target_tag, u.item, u.required) for u in s.unresolved_parts],
         )
+    title = say("제어반 설계 계산서", "Control Panel Engineering Report")
+    stamp = html.escape(p.updated_at[:16].replace("T", " "))
+    note = say(
+        f"PanelCraft AI {get_app_version()}, 데이터 기준 {stamp} UTC. 계산 결과와 품번은 사용 전에 자격을 갖춘 엔지니어가 검토해야 합니다. 가격은 참고용입니다.",
+        f"Generated by PanelCraft AI {get_app_version()} from the data of {stamp} UTC. "
+        "A qualified engineer has to review the calculations and part numbers before use. Prices are reference values.",
+    )
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{html.escape(p.name)} Engineering Report</title><style>{_REPORT_STYLE}</style></head><body>
-<h1>Control Panel Engineering Report</h1>
-<p class="note">Generated by PanelCraft AI {html.escape(get_app_version())} from the data of {html.escape(p.updated_at[:16].replace("T", " "))} UTC.
-A qualified engineer has to review the calculations and part numbers before use. Prices are reference values.</p>
-<h2>1. Panel data</h2>{_html_table(["Item", "Value"], facts)}
+<html lang="{p.settings.document_language}"><head><meta charset="utf-8"><title>{html.escape(p.name)} — {title}</title><style>{_REPORT_STYLE}</style></head><body>
+<h1>{title}</h1>
+<p class="note">{note}</p>
+<h2>1. {say("기본 정보", "Panel data")}</h2>{_html_table([say("항목", "Item"), say("값", "Value")], facts)}
 {unresolved}
-<h2>2. Branch circuits</h2>{_html_table(["Tag", "Load", "Devices", "In", "Wire", "Iz", "dU", "Breaker", "Drive / contactor"], circuits, [3, 5, 6])}
-<h2>3. Bill of materials ({design.bom_total_krw:,} KRW)</h2>{_html_table(["#", "Category", "Part number", "Manufacturer", "Specification", "Status", "Qty", "Total (KRW)"], bom, [0, 6, 7])}
-<h2>4. Verification</h2>{_html_table(["Severity", "Rule", "Device", "Finding", "Detail", "Recommendation"], checks)}
+<h2>2. {say("분기 회로", "Branch circuits")}</h2>{_html_table(circuit_header, circuits, [3, 5, 6])}
+<h2>3. {say("부품표", "Bill of materials")} ({design.bom_total_krw:,} KRW)</h2>{_html_table(bom_header, bom, [0, 6, 7])}
+<h2>4. {say("설계 검증", "Verification")}</h2>{_html_table(check_header, checks)}
 </body></html>"""
 
 

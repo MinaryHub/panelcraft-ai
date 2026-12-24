@@ -27,6 +27,7 @@ from backend.exporters import TEXT_FORMATS, UnknownFormatError, render_artifact
 from backend.models import (
     ComputedDesign,
     CopilotParseRequest,
+    DocumentLanguage,
     LoadType,
     LoadUnit,
     PlcVendor,
@@ -382,6 +383,7 @@ _TOOLS: dict[str, _Tool] = {
                 "supply_impedance_pct": _numeric("Short-circuit voltage of the supply transformer in %.", 2, 12),
                 "feeder_length_m": _numeric("Length of the incoming cable.", 1, 500),
                 "enclosure_install_type": {"type": "string", "enum": ["freestanding_all_open", "wall_mounted", "bayed_side_by_side"]},
+                "document_language": _choice(DocumentLanguage),
             },
             ("project_id",), changes_data=True,
         ),

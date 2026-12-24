@@ -193,10 +193,13 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary)
                 Text("Poor selectivity", f"The rating ratio between the main breaker ({branch.upstream_rating_a} A) and this branch ({branch.downstream_rating_a} A) is {branch.selectivity_ratio}. A branch fault may trip the main breaker as well.", "Adjust the main rating or its trip delay, and check the vendor's selectivity table."),
             )
     if project.settings.standard_profile == "UL 508A":
+        sccr = summary.panel_sccr_ka
+        shown_ko = f"표시된 {sccr} kA는 차단기 정격 중 최솟값입니다." if sccr else "차단용량을 알 수 없는 차단기가 있어 최솟값을 표시할 수 없습니다."
+        shown_en = f"The {sccr} kA shown is the lowest breaker rating." if sccr else "The rating of at least one breaker is unknown."
         checks.add(
             "UL-001", "WARNING", "ERC", "UL 508A Supplement SB", "=A1+P1",
-            Text("SCCR 별도 평가 필요", f"표시된 {summary.panel_sccr_ka} kA는 차단기 정격 중 최솟값입니다. 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 SB4.2 표의 기본값을 적용합니다."),
-            Text("SCCR needs a separate evaluation", f"The {summary.panel_sccr_ka} kA shown is the lowest breaker rating. Contactors, drives and other power components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure. Unmarked components take the default values of Table SB4.1."),
+            Text("SCCR 별도 평가 필요", f"{shown_ko} 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 SB4.2 표의 기본값을 적용합니다."),
+            Text("SCCR needs a separate evaluation", f"{shown_en} Contactors, drives and other power components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure. Unmarked components take the default values of Table SB4.1."),
         )
 
 

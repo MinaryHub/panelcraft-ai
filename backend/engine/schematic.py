@@ -6,7 +6,7 @@ import html
 import math
 import unicodedata
 
-from backend.catalog import voltage_matches, wire_label
+from backend.catalog import icu_label, voltage_matches, wire_label
 from backend.engine.calculator import POWER_LOADS, SECONDARY_V
 from backend.engine.devices import expand_tag, field_conductors
 from backend.engine.dxf import DxfDrawing
@@ -181,7 +181,7 @@ def _power_sheet(summary: PowerSummary) -> list[str]:
     x_last = xs[lines[-1]]
     parts.append(
         _device(
-            "-Q0", f"Main breaker {summary.main_breaker_part}, {summary.main_breaker_rating_a} A, Icu {summary.main_breaker_icu_ka} kA",
+            "-Q0", f"Main breaker {summary.main_breaker_part}, {summary.main_breaker_rating_a} A, Icu {icu_label(summary.main_breaker_icu_ka)}",
             _box(94, 200, x_last - 78, 70, BLUE, "#eff6ff"),
             *(_line(xs[n], 200, xs[n] - 8, 248, BLUE, 2) for n in lines),
             _line(98, 226, x_last - 2, 226, BLUE, 1, True),
@@ -191,7 +191,7 @@ def _power_sheet(summary: PowerSummary) -> list[str]:
     parts += [
         _text(label_x, 218, "-Q0 MAIN BREAKER", 11.5, BLUE, bold=True),
         _text(label_x, 235, summary.main_breaker_part, 10),
-        _text(label_x, 251, f"{summary.main_breaker_rating_a} A, Icu {summary.main_breaker_icu_ka} kA", 10, MUTED),
+        _text(label_x, 251, f"{summary.main_breaker_rating_a} A, Icu {icu_label(summary.main_breaker_icu_ka)}", 10, MUTED),
     ]
 
     def tap(x: float, names: list[str], y_end: float) -> list[str]:
@@ -242,7 +242,7 @@ def _power_sheet(summary: PowerSummary) -> list[str]:
     ]
     facts = [
         ("Connected / demand", f"{summary.total_connected_kw:g} / {summary.total_demand_kw:g} kW"),
-        ("Lowest breaker Icu", f"{summary.panel_sccr_ka} kA" if summary.panel_sccr_ka else "unknown"),
+        ("Lowest breaker Icu", icu_label(summary.panel_sccr_ka)),
         ("Heat loss", f"{summary.total_heat_loss_w:g} W"),
         ("Enclosure", summary.enclosure_part),
         ("Size", summary.enclosure_size_mm),
@@ -302,7 +302,7 @@ def _drives_sheet(chunk: list[LoadCalculationResult], summary: PowerSummary) -> 
         cable = f"{wire_label(calc.wire_sq, calc.wire_parallel)} ({calc.wire_awg})"
         parts += [
             _device(
-                calc.breaker_tag, f"{calc.name}: breaker {calc.breaker_part}, {calc.breaker_rating_a} A, Icu {calc.breaker_icu_ka} kA",
+                calc.breaker_tag, f"{calc.name}: breaker {calc.breaker_part}, {calc.breaker_rating_a} A, Icu {icu_label(calc.breaker_icu_ka)}",
                 _box(cx - 62, 190, 124, 56, BLUE, "#eff6ff"),
                 _text(cx, 206, calc.breaker_tag, 9.5, BLUE, bold=True, anchor="middle", width=118),
                 _text(cx, 221, f"{calc.breaker_rating_a} A", 9.5, anchor="middle"),

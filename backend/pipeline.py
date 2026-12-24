@@ -5,12 +5,23 @@ PLC and I/O -> electrical sizing and BOM -> 2D layout and wire routing -> rule c
 
 from __future__ import annotations
 
+from backend.engine import texts
 from backend.engine.calculator import compute_electrical_and_bom
 from backend.engine.io_plc import build_plc_and_io
 from backend.engine.layout import build_panel_layout
 from backend.engine.rules import run_design_verification
 from backend.engine.schematic import build_terminals, synthesize_schematics
-from backend.models import BomItem, ComputedDesign, CustomCatalogItem, CustomEplanMacro, PanelLayout, Project
+from backend.models import (
+    BomItem,
+    ComputedDesign,
+    CustomCatalogItem,
+    CustomEplanMacro,
+    DocumentLanguage,
+    LoadCalculationResult,
+    PanelLayout,
+    PowerSummary,
+    Project,
+)
 from backend.storage import get_tenant, list_custom_catalog, list_custom_macros
 
 
@@ -39,6 +50,23 @@ def _wire_bom(project: Project, layout: PanelLayout, first_line: int) -> list[Bo
     return items
 
 
+def _translate(
+    language: DocumentLanguage, bom: list[BomItem], summary: PowerSummary, calcs: list[LoadCalculationResult], layout: PanelLayout
+) -> None:
+    for item in bom:
+        item.category = texts.bom_category(item.category, language)
+        item.spec = texts.bom_spec(texts.remark(item.spec, language), language)
+        item.lifecycle_status = texts.bom_status(item.lifecycle_status, language)
+    summary.cooling_solution = texts.remark(summary.cooling_solution, language)
+    summary.enclosure_size_mm = texts.remark(summary.enclosure_size_mm, language)
+    for check in summary.selectivity_checks:
+        check.note = texts.remark(check.note, language)
+    for calc in calcs:
+        calc.formula_trace = texts.remark(calc.formula_trace, language)
+    for wire in layout.wire_length_summary:
+        wire.purpose = texts.remark(wire.purpose, language)
+
+
 def compute_full_design(
     project: Project,
     custom_catalog: list[CustomCatalogItem] | None = None,
@@ -55,6 +83,7 @@ def compute_full_design(
     summary, calcs = electrical.summary, electrical.calcs
     layout = build_panel_layout(project, summary, calcs, plc_modules, electrical.placement)
     bom = electrical.bom + _wire_bom(project, layout, len(electrical.bom) + 1)
+    _translate(project.settings.document_language, bom, summary, calcs, layout)
     rule_checks = run_design_verification(project, summary, calcs, plc_modules, plc_channels, layout.layout_issues)
 
     return ComputedDesign(

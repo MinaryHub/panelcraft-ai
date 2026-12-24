@@ -112,6 +112,7 @@ def demo_projects() -> list[Project]:
             description="3P 480V UL 508A control cabinet with ABB drives, Rockwell ControlLogix 5580, 3x gantry servos, PLe safety",
             settings=ProjectSettings(
                 standard_profile="UL 508A",
+                document_language="en",
                 power_system="3P_480V_60Hz",
                 preferred_vendor="ABB",
                 plc_vendor="Rockwell Automation",
@@ -143,6 +144,7 @@ def starter_project(tenant: TenantOrg, project_id: str) -> Project:
         settings=ProjectSettings(
             standard_profile=tenant.default_standard,
             power_system="3P_480V_60Hz" if is_ul else "3P_380V_60Hz",
+            document_language="en" if is_ul else "ko",
             preferred_vendor=tenant.default_vendor,
             plc_vendor=tenant.default_plc,
         ),

@@ -1,0 +1,102 @@
+/** Building blocks shared by the views and dialogs. */
+
+import { html, options } from "./dom.js";
+import { tr } from "./i18n.js";
+
+export const VENDORS = ["LS Electric", "Schneider Electric", "Siemens", "Mitsubishi Electric", "ABB", "Fuji Electric", "Omron"].map((v) => [v, v]);
+
+export const PLCS = [
+  ["Mitsubishi Electric", "Mitsubishi iQ-R"],
+  ["LS Electric", "LS XGT (XGI)"],
+  ["Siemens", "Siemens S7-1500"],
+  ["Rockwell Automation", "Rockwell ControlLogix"],
+  ["Omron", "Omron Sysmac NX"],
+  ["Beckhoff", "Beckhoff TwinCAT"],
+];
+
+export const STANDARDS = ["IEC 60204-1", "KS C IEC 60364", "UL 508A"].map((s) => [s, s]);
+
+export const POWER_SYSTEMS = [
+  ["3P_380V_60Hz", "3P 380 V 60 Hz"],
+  ["3P_440V_60Hz", "3P 440 V 60 Hz"],
+  ["3P_480V_60Hz", "3P 480 V 60 Hz"],
+  ["3P_220V_60Hz", "3P 220 V 60 Hz"],
+  ["1P_220V_60Hz", "1P 220 V 60 Hz"],
+];
+
+export const DOCUMENT_LANGUAGES = [["ko", "한국어"], ["en", "English"]];
+
+/** Voltage and number of phases of a power system such as "3P_380V_60Hz". */
+export function supplyOf(powerSystem) {
+  const [phases, volts] = powerSystem.match(/\d+/g).map(Number);
+  return { voltage: volts, phases };
+}
+
+export const panel = ({ title, subtitle, actions, body, content }) => html`
+  <section class="panel">
+    <header class="panel-header">
+      <div><h2 class="panel-title">${title}</h2>${subtitle && html`<p class="panel-subtitle">${subtitle}</p>`}</div>
+      ${actions && html`<div class="actions">${actions}</div>`}
+    </header>
+    ${body && html`<div class="panel-body stack">${body}</div>`}
+    ${content}
+  </section>`;
+
+/**
+ * Columns are titles or [title, class] pairs; the class applies to the whole column. ``scroll`` names a
+ * long table, which then scrolls inside the panel below its header.
+ */
+export function table(columns, rows, { empty = "–", scroll, footer } = {}) {
+  const heads = columns.map((c) => (Array.isArray(c) ? c : [c, ""]));
+  const row = (cells) => html`<tr>${cells.map((cell, i) => html`<td class="${heads[i][1]}">${cell}</td>`)}</tr>`;
+  return html`
+    <div class="table-wrap ${scroll && "table-tall"}" ${scroll && html`data-scroll="${scroll}" tabindex="0"`}>
+      <table class="data-table">
+        <thead><tr>${heads.map(([title, cls]) => html`<th scope="col" class="${cls}">${title}</th>`)}</tr></thead>
+        <tbody>${rows.length ? rows.map(row) : html`<tr><td class="empty" colspan="${heads.length}">${empty}</td></tr>`}</tbody>
+        ${footer && html`<tfoot>${footer}</tfoot>`}
+      </table>
+    </div>`;
+}
+
+/** Two columns: name and value. */
+export const facts = (rows) => html`
+  <table class="data-table facts"><tbody>${rows.map(([name, value]) => html`<tr><th scope="row">${name}</th><td>${value}</td></tr>`)}</tbody></table>`;
+
+export const field = (label, control, hint) => html`
+  <label class="field"><span class="field-label">${label}</span>${control}${hint && html`<span class="field-hint">${hint}</span>`}</label>`;
+
+export const select = (attributes, entries, selected) => html`<select class="input" ${attributes}>${options(entries, selected)}</select>`;
+
+export const exportButton = (format, label, { params, primary } = {}) => html`
+  <button type="button" class="btn btn-sm ${primary ? "btn-primary" : "btn-secondary"}" data-export="${format}"
+    data-params="${JSON.stringify(params || {})}">${label}</button>`;
+
+export const badge = (level, text) => html`<span class="sev-badge sev-${level}">${text}</span>`;
+
+export const severityName = (severity) =>
+  ({ ERROR: tr("Error", "오류"), WARNING: tr("Warning", "경고"), INFO: tr("OK", "정상") })[severity];
+
+export const revisionStatusName = (status) =>
+  ({ Draft: tr("Draft", "작성 중"), "In Review": tr("In review", "검토 중"), Released: tr("Released", "승인·배포") })[status];
+
+export const loading = () => html`<p class="muted">${tr("Loading…", "불러오는 중…")}</p>`;
+export const failed = () => html`<p class="muted">${tr("Could not be loaded.", "불러오지 못했습니다.")}</p>`;
+
+export const zoomButtons = (zoom) => html`
+  <span class="btn-group" role="group" aria-label="${tr("Zoom", "확대/축소")}">
+    <button type="button" class="btn btn-secondary btn-sm" data-zoom="-0.25" aria-label="${tr("Zoom out", "축소")}">−</button>
+    <button type="button" class="btn btn-secondary btn-sm mono" data-zoom="0" aria-label="${tr("Reset zoom", "원래 크기")}">${Math.round(zoom * 100)}%</button>
+    <button type="button" class="btn btn-secondary btn-sm" data-zoom="0.25" aria-label="${tr("Zoom in", "확대")}">+</button>
+  </span>`;
+
+export const nextZoom = (zoom, step) => (step === 0 ? 1 : Math.min(3, Math.max(0.5, zoom + step)));
+
+/** Message above a drawing about the device that was clicked. */
+export function showDevice(bar, el) {
+  bar.replaceChildren();
+  const tag = document.createElement("strong");
+  tag.className = "mono";
+  tag.textContent = el.dataset.device;
+  bar.append(tag, ` ${el.dataset.desc}`);
+}

@@ -84,7 +84,7 @@ def _add_missing_safety(loads: list[LoadUnit], settings: ProjectSettings, korean
 
 def _project(req: CopilotParseRequest, settings: ProjectSettings, loads: list[LoadUnit]) -> Project:
     return Project(
-        id=new_project_id(), tenant_id=req.tenant_id, name=req.project_name or "AI Control Panel", client="AI Copilot Draft",
+        id=new_project_id(), tenant_id=req.tenant_id, name=req.project_name or "AI Control Panel", client="",
         description=f"Spec: {req.prompt.strip()[:1000]}", settings=settings, loads=loads,
     )
 
@@ -133,7 +133,9 @@ def _project_from_llm(req: CopilotParseRequest, data: dict[str, Any], engine: st
         "preferred_vendor": req.preferred_vendor or _allowed(data.get("preferred_vendor"), VendorProfile),
         "plc_vendor": req.plc_vendor or _allowed(data.get("plc_vendor"), PlcVendor),
     }
-    settings = ProjectSettings(**{key: value for key, value in chosen.items() if value})  # type: ignore[arg-type]
+    settings = ProjectSettings(
+        **{key: value for key, value in chosen.items() if value}, document_language=req.document_language or ("ko" if korean else "en")  # type: ignore[arg-type]
+    )
     raw_notes = data.get("notes")
     notes = [str(note)[:500] for note in raw_notes[:30]] if isinstance(raw_notes, list) else []
     loads: list[LoadUnit] = []
@@ -386,7 +388,7 @@ def _parse_offline(req: CopilotParseRequest) -> CopilotParseResponse:
     if ambient and 10 <= int(ambient.group(1)) <= 55:
         values["ambient_temp_c"] = float(ambient.group(1))
         notes.append(f"주위 온도: {ambient.group(1)} °C" if korean else f"Ambient temperature: {ambient.group(1)} °C")
-    settings = ProjectSettings(**{key: value for key, value in values.items() if value})
+    settings = ProjectSettings(**{key: value for key, value in values.items() if value}, document_language=req.document_language or ("ko" if korean else "en"))
 
     loads: list[LoadUnit] = []
     counters: dict[str, int] = {}
