@@ -444,6 +444,15 @@ textarea.input { resize: vertical; }
   .btn-sm, .chip-btn, .btn-link { min-height: 32px; }
 }
 
+@media (max-width: 520px) {
+  .topbar { justify-content: flex-start; gap: 8px; }
+  .topbar-left, .topbar-right { display: contents; }
+  .topbar .brand-title, .topbar .selector > span { display: none; }
+  .topbar .selector { flex: 1 1 120px; min-width: 0; }
+  .topbar .selector select { width: 100%; max-width: none; }
+  .topbar .brand { margin: 0; }
+}
+
 @media print {
   #topbar, #sidebar, #welcome, #nextStep, .actions, .toolbar, .chips, .toast, .btn, .btn-link { display: none !important; }
   html, body, #app, #main { height: auto; overflow: visible; background: none; }

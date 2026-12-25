@@ -112,7 +112,7 @@ function topbar() {
   const { me, tenants, projects, design } = state;
   return html`
     <div class="topbar-left">
-      <div class="brand"><img class="brand-icon" src="/icons/icon-64.png" alt="" width="32" height="32" /><h1 class="brand-title">PanelCraft AI</h1></div>
+      <div class="brand"><img class="brand-icon" src="/icons/icon.svg" alt="" width="32" height="32" /><h1 class="brand-title">PanelCraft AI</h1></div>
       <label class="selector"><span>${tr("Organization", "조직")}</span>
         ${tenants.length > 1
           ? html`<select id="tenantSelect">${options(tenants.map((t) => [t.id, t.name]), state.tenantId)}</select>`

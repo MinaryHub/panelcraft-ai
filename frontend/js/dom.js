@@ -1,5 +1,7 @@
 /** Rendering helpers. Every value inserted into html`` is escaped unless it is Markup itself. */
 
+import { tr } from "./i18n.js";
+
 class Markup {
   constructor(text) {
     this.text = text;
@@ -110,7 +112,7 @@ export function toast(message, { type = "info", action = null } = {}) {
   el.className = `toast toast-${type}`;
   el.setAttribute("role", type === "error" ? "alert" : "status");
   el.innerHTML = html`<span>${message}</span>${action && html`<button type="button" class="toast-action">${action.label}</button>`}
-    <button type="button" class="toast-close" aria-label="Close">✕</button>`.text;
+    <button type="button" class="toast-close" aria-label="${tr("Close", "닫기")}">✕</button>`.text;
   const hide = () => {
     el.hidden = true;
   };
@@ -226,14 +228,28 @@ const blobToBase64 = (blob) =>
     reader.readAsDataURL(blob);
   });
 
+/** The Android web view cannot download. */
+async function saveOnPhone({ Filesystem, Share }, blob, filename) {
+  const data = await blobToBase64(blob);
+  // Closing the share sheet without a choice counts as an error.
+  const share = (uri) => Share.share({ title: filename, files: [uri] }).catch(() => {});
+  try {
+    const path = `PanelCraft AI/${filename}`;
+    const { uri } = await Filesystem.writeFile({ path, data, directory: "DOCUMENTS", recursive: true });
+    toast(tr(`Saved in Documents/${path}`, `Documents/${path}에 저장했습니다.`), {
+      type: "success",
+      action: { label: tr("Share", "공유"), run: () => share(uri) },
+    });
+  } catch {
+    // Some Android versions do not let an app write there. The user chooses the place.
+    const { uri } = await Filesystem.writeFile({ path: filename, data, directory: "CACHE" });
+    await share(uri);
+  }
+}
+
 export async function saveBlob(blob, filename) {
   const native = window.Capacitor?.isNativePlatform?.() && window.Capacitor.Plugins;
-  if (native) {
-    // The Android web view cannot download, so the file goes to the share sheet.
-    const { uri } = await native.Filesystem.writeFile({ path: filename, data: await blobToBase64(blob), directory: "CACHE" });
-    await native.Share.share({ title: filename, files: [uri] });
-    return;
-  }
+  if (native) return saveOnPhone(native, blob, filename);
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

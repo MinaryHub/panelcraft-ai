@@ -2,13 +2,14 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
-## [0.9.0] - 2026-12-24
+## [0.9.0] - 2026-12-25
 ### Before you update
 - **Servers now require a sign-in.** With PostgreSQL, `PANELCRAFT_ENV=production` or `PANELCRAFT_AUTH_REQUIRED=true` every request needs an account. Set `PANELCRAFT_ADMIN_EMAIL` and `PANELCRAFT_ADMIN_PASSWORD` to create the first administrator. Demo accounts work only on the local computer.
 - **Everyone has to sign in again.** Published example values are no longer accepted as `PANELCRAFT_JWT_SECRET`. Without the setting a random key is created and kept in the database.
 - **`docker compose` needs `POSTGRES_PASSWORD` in `.env`**, and its application service is now called `api`.
 - **Results change.** Corrected calculations can select other parts than version 0.8. Compare existing projects before you build from them.
 - **Import and copilot**: a specification without any load is now an error. Earlier versions created an invented example design.
+- **Revisions made before this version have no stored documents.** Their design can still be compared and restored.
 
 ### Security
 - Projects, parts, macros, AI settings, revisions and MCP tools are isolated by organization, and every change is checked against the role of the user.
@@ -23,17 +24,37 @@ All notable changes to **PanelCraft AI** are documented in this file.
 - PLC addresses follow the notation of each vendor. Structured Text and PLCopen XML use the real symbols of the project.
 - New drawings for power, safety and I/O with consistent device tags, and a layout with clearances, several enclosure sections and wire lengths in the bill of materials.
 - Documents in Korean or English, chosen for each project.
+- Values that a specification or import did not contain are marked until somebody confirms them, also in the documents. New checks report them, part numbers to confirm, and safety functions that need a validation.
+
+### Revisions
+- Each revision keeps its documents, with the photos, as they were when it was saved.
+- Releasing a design with open errors needs a written reason, which the documents show together with their status.
+
+### Photos of parts
+- Photos in the bill of materials, the company parts and the engineering report: one at a time, many at once by part number, or from the web sites of the manufacturers on request.
 
 ### Interface
-- New interface with keyboard operation and phone layout, a sign-in page, member management, undo for deleted loads and a warning when somebody else changed the project.
+- New interface with keyboard operation and phone layout, a sign-in page, member management, and a warning when somebody else changed the project.
 - Messages of the server and of file imports in English and Korean.
 - Links lead to a project and step, and the back button works.
+- Dark theme, a short guide for the first visit, and printing of every step.
+- Undo and redo for every change to a project, keyboard shortcuts (`?` shows them), and files can be dropped on the page.
+- Project list with search, duplicate, delete and backup files. Bill of materials with search and sorting.
+- Findings of the design checks open the field that solves them.
+- Components move with the arrow keys, drawings zoom with `Ctrl` and the mouse wheel.
+- Large projects open faster: answers are compressed, schematics are loaded when they are shown, and an unchanged design is not computed again. A project holds up to 300 loads.
 
 ### Desktop, Android and releases
 - The desktop app keeps projects in the user folder. Earlier versions could lose them when the app was closed.
-- The desktop app starts only once, reports a server that does not start, and stops the server when it quits.
-- Separate macOS installers for Apple silicon and Intel. The Android app connects to your server and shares exported files.
-- Releases are tested first and created as drafts with checksums.
+- The desktop app starts only once, shows a start screen, keeps its window size, language and theme, and has a menu for the data folder, the log and updates.
+- When its server stops, the desktop app offers a restart. The server also ends when the app crashes.
+- The desktop app no longer downloads dictionaries from Google.
+- New icons for all systems, readable at small sizes.
+- Separate macOS installers for Apple silicon and Intel. The Android app connects to your server, saves exported files in *Documents/PanelCraft AI* and shares them.
+- Releases are tested first, also in a real browser and by starting the finished app on each system, and created as drafts with checksums. They are signed when certificates are set up.
+
+### Documentation
+- [User guide](docs/USER_GUIDE.md) in English and Korean, [privacy page](docs/PRIVACY.md), [security](SECURITY.md) and [texts for app stores](docs/STORE_LISTING.md).
 
 ## [0.8.0] - 2026-11-27
 ### Added

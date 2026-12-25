@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2F6BFF"/>
+      <stop offset="0.55" stop-color="#1636A8"/>
+      <stop offset="1" stop-color="#0A1640"/>
+    </linearGradient>
+  </defs>
+  <!-- Simplified mark for 16–48 px: cabinet + breakers + bolt, heavier strokes -->
+  <rect x="0" y="0" width="1024" height="1024" rx="200" fill="url(#bg)"/>
+  <rect x="196" y="140" width="632" height="744" rx="72" fill="none" stroke="#FFFFFF" stroke-width="84"/>
+  <g fill="#FFFFFF">
+    <rect x="300" y="250" width="116" height="196" rx="20"/>
+    <rect x="454" y="250" width="116" height="196" rx="20"/>
+    <rect x="608" y="250" width="116" height="196" rx="20"/>
+  </g>
+  <path d="M580 500 L404 712 L512 712 L466 840 L652 620 L540 620 L604 500 Z" fill="#FFC531"/>
+</svg>

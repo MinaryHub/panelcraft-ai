@@ -27,7 +27,7 @@ const registerFields = () => html`
   ${field(tr("Email", "이메일"), html`<input class="input" type="email" name="email" autocomplete="username" maxlength="254" required />`)}
   ${field(tr("Password", "비밀번호"), password("password", "new-password", true), newPasswordHint())}`;
 
-const brand = html`<div class="brand"><img class="brand-icon" src="/icons/icon-64.png" alt="" width="36" height="36" /><span class="brand-title">PanelCraft AI</span></div>`;
+const brand = html`<div class="brand"><img class="brand-icon" src="/icons/icon.svg" alt="" width="36" height="36" /><span class="brand-title">PanelCraft AI</span></div>`;
 
 /** Full page. ``onDone`` runs once the user has a session, ``onLanguage`` after a language switch. */
 export function renderSignIn(container, { signupAllowed, message, onDone, onLanguage }) {

@@ -12,14 +12,14 @@
 | --- | --- |
 | **Specification** | Load list by hand, from Excel or CSV, from a text or PDF specification, or from circuit macros |
 | **Sizing** | Currents, wires with voltage drop, breakers, contactors, drives, transformer, 24 V supply; short circuit (IEC 60909) and selectivity; enclosure temperature and cooling (IEC 60890) |
-| **Bill of materials** | Parts of 7 vendors with reference prices; your company parts come first |
+| **Bill of materials** | Parts of 7 vendors with reference prices and photos; your company parts come first |
 | **PLC** | Rack, native addresses and I/O list for 6 PLC families; IEC 61131-3 Structured Text, PLCopen XML, interlock and alarm code |
 | **Schematics** | Power, safety and I/O sheets as SVG and DXF; AutomationML and parts list for EPLAN |
 | **Panel layout** | Mounting plate to scale with drag and drop, collision and clearance checks, heat view, wire lengths, DXF 1:1 |
 | **Checks** | Electrical, PLC and layout rules for IEC 60204-1, UL 508A and KS C IEC 60364; FAT/SAT checklist |
-| **Revisions** | Snapshots, comparison, release approval and restore |
+| **Revisions** | Comparison, release approval and restore. The documents of each revision stay as they were |
 
-The interface is in English and Korean. Each project sets the language of its documents.
+The interface is in English and Korean, light and dark, with undo and keyboard shortcuts. Each project sets the language of its documents. The [user guide](docs/USER_GUIDE.md) ([한국어](docs/USER_GUIDE.md#사용-설명서)) explains every step.
 
 The calculations are deterministic and work offline. A language model is optional: it only reads specifications and drafts interlock code.
 
@@ -61,7 +61,7 @@ Each organization sees only its own projects, parts and macros. The roles are:
 
 ### Desktop app
 
-Windows, macOS and Linux installers are on the [releases page](https://github.com/MinaryHub/panelcraft-ai/releases). They contain everything and keep the projects in your user folder. The installers are not code-signed, so Windows and macOS show a warning.
+Windows, macOS and Linux installers are on the [releases page](https://github.com/MinaryHub/panelcraft-ai/releases). They contain everything and keep the projects in your user folder. The installers are not signed with a certificate, so Windows and macOS show a warning. On macOS allow the app in **System Settings › Privacy & Security** after the first attempt.
 
 To build one for the system you are on (Node.js 22 or later):
 
@@ -79,7 +79,7 @@ Open your server in Chrome and choose **Install app**. For a native app (Node.js
 cd mobile && npm ci && npm run android:add && npm run android:debug
 ```
 
-The app asks for the address of your server. The server needs HTTPS and `PANELCRAFT_CORS_ORIGINS=https://localhost`.
+The app asks for the address of your server. The server needs HTTPS and `PANELCRAFT_CORS_ORIGINS=https://localhost`. The test APK on the releases page is signed with a temporary key, so uninstall the old one before you install a new one.
 
 ## Connect an AI assistant (MCP)
 
@@ -103,7 +103,7 @@ A server offers the same tools at `POST /mcp` with the header `Authorization: Be
 
 - **Part numbers** are partly generated from the numbering scheme of the vendor. Those lines are marked *Confirm part number*.
 - **Dimensions, heat losses and prices** are typical values, not data sheet values.
-- **Missing parts**: when no part of the catalog is large enough, the design says so instead of choosing a smaller one. Such a project cannot be released.
+- **Missing parts**: when no part of the catalog is large enough, the design says so instead of choosing a smaller one. Such a project can only be released with a written reason.
 - **UL 508A**: the panel SCCR needs a separate evaluation. The value shown is the lowest breaker rating.
 - **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2.
 - **EPLAN**: import the AutomationML file and the parts list. The `.ema` export is an XML description of the placeholders, not a native EPLAN macro.
@@ -116,6 +116,7 @@ A server offers the same tools at `POST /mcp` with the header `Authorization: Be
 pip install -r requirements-dev.txt
 python -m unittest discover -s tests -t .
 ruff check . && mypy
+node --test tests/browser/app.test.js    # needs Playwright with Chromium
 ```
 
 The tests use SQLite. Set `TEST_DATABASE_URL` to run the API tests on PostgreSQL. They **erase** that database, so its name has to end with `_test`.
@@ -128,7 +129,9 @@ The tests use SQLite. Set `TEST_DATABASE_URL` to run the API tests on PostgreSQL
 | `backend/mcp_server.py` | MCP tools |
 | `frontend/js/views/` | One module for each step; no build step and no dependencies |
 | `desktop/`, `mobile/`, `packaging/`, `deploy/` | Installers and server setup |
+| `scripts/` | Version, icons and screenshots |
+| `docs/` | User guide, privacy page and texts for app stores |
 
-**Release**: run `python3 scripts/bump_version.py <version>`, add the changes to [CHANGELOG.md](CHANGELOG.md), commit, and push the tag `v<version>`. The workflow tests, builds all installers and creates a draft release.
+**Release**: run `python3 scripts/bump_version.py <version>`, add the changes to [CHANGELOG.md](CHANGELOG.md), commit, and push the tag `v<version>`. The workflow tests, builds all installers and creates a draft release. It signs them when the repository has the secrets listed in `.github/workflows/release.yml`.
 
-Questions and problems: [discussions](https://github.com/MinaryHub/panelcraft-ai/discussions) and [issues](https://github.com/MinaryHub/panelcraft-ai/issues).
+Questions and problems: [discussions](https://github.com/MinaryHub/panelcraft-ai/discussions) and [issues](https://github.com/MinaryHub/panelcraft-ai/issues). Security problems: [SECURITY.md](SECURITY.md).

@@ -7,6 +7,8 @@ directories:
 
 files:
   - main.js
+  - splash.html
+  - icon.svg
 
 extraResources:
   - from: ../dist/backend/panelcraft-backend
@@ -35,8 +37,9 @@ nsis:
 portable:
   artifactName: PanelCraft-AI-${version}-win-${arch}-portable.${ext}
 
+# Signed only if a certificate is given, see .github/workflows/release.yml.
 mac:
-  icon: ../assets/icons/icon-1024.png
+  icon: ../assets/icons/icon-mac.png
   category: public.app-category.developer-tools
   target: [dmg]
 

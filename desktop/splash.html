@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'" />
+  <title>PanelCraft AI</title>
+  <style>
+    :root { color-scheme: light dark; --bg: #eff2f6; --text: #1b2434; --muted: #5a6579; --bar: #1d4ed8; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #11141c; --text: #e6eaf2; --muted: #a0a9bb; --bar: #6ea0ff; } }
+    body { display: grid; place-content: center; justify-items: center; gap: 14px; height: 100vh; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; text-align: center; cursor: default; user-select: none; }
+    h1 { margin: 0; font-size: 20px; }
+    p { margin: 0; color: var(--muted); }
+    .bar { width: 180px; height: 4px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--bar) 20%, transparent); }
+    .bar::after { content: ""; display: block; width: 40%; height: 100%; border-radius: 2px; background: var(--bar); animation: slide 1.2s ease-in-out infinite; }
+    @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+    @media (prefers-reduced-motion: reduce) { .bar::after { width: 100%; animation: none; } }
+  </style>
+</head>
+<body>
+  <img src="icon.svg" alt="" width="96" height="96" />
+  <h1>PanelCraft AI</h1>
+  <div class="bar"></div>
+  <p>Starting…<br /><span lang="ko">시작하는 중입니다…</span></p>
+</body>
+</html>
