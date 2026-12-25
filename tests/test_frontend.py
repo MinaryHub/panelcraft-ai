@@ -75,7 +75,7 @@ class FrontendTest(unittest.TestCase):
             console.log(JSON.stringify({json.dumps(messages)}.filter((m) => !/[가-힣]/.test(serverMessage(m)))));
         """
         run = subprocess.run(
-            ["node", "--experimental-default-type=module", "--input-type=module", "--no-warnings", "-e", script],
+            ["node", "--input-type=module", "--no-warnings", "-e", script],
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
