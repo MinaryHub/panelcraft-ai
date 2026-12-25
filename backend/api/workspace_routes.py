@@ -5,9 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 
+from backend import maker_photos
 from backend.api.deps import CurrentPrincipal, file_response, read_upload
+from backend.config import MIB
 from backend.engine.llm_gateway import LlmError, check_llm_address, test_llm_connection
 from backend.engine.macros import STANDARD_MACROS
 from backend.importers import (
@@ -24,6 +26,10 @@ from backend.models import (
     CustomEplanMacroRequest,
     ImportCatalogResponse,
     LlmConfig,
+    MakerPhotosRequest,
+    MakerPhotosResponse,
+    PartPhoto,
+    RequiredLabel,
     TenantOrg,
 )
 from backend.seeds import starter_project
@@ -31,16 +37,21 @@ from backend.storage import (
     clear_custom_catalog,
     delete_custom_catalog_item,
     delete_custom_macro,
+    delete_part_photo,
     get_llm_config,
     get_tenant,
     list_audit_logs,
     list_custom_catalog,
     list_custom_macros,
+    list_part_photos,
     list_projects,
     list_tenants,
     new_project_id,
+    part_key,
+    read_part_photo,
     record_audit_log,
     save_llm_config,
+    save_part_photo,
     save_project,
     save_tenant,
     upsert_custom_catalog_items,
@@ -170,6 +181,92 @@ def import_template(kind: str, principal: CurrentPrincipal):
         raise HTTPException(404, "Unknown template.")
     render, filename = templates[kind]
     return file_response(render(), "text/csv; charset=utf-8", filename)
+
+
+# --- Product photos ---
+
+def _image_type(data: bytes) -> Optional[str]:
+    """By content, never by name. SVG is left out because it can contain scripts."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+@router.get("/parts/photos", response_model=list[PartPhoto])
+def part_photos(principal: CurrentPrincipal, tenant_id: Optional[str] = None) -> list[PartPhoto]:
+    return list(list_part_photos(principal.resolve_tenant(tenant_id)).values())
+
+
+@router.post("/parts/photos", response_model=PartPhoto, status_code=201)
+def add_part_photo(
+    principal: CurrentPrincipal,
+    file: Annotated[UploadFile, File()],
+    manufacturer: Annotated[RequiredLabel, Form()],
+    part_number: Annotated[RequiredLabel, Form()],
+    tenant_id: Annotated[Optional[str], Form()] = None,
+) -> PartPhoto:
+    actor = principal.require("manage_catalog")
+    target = principal.resolve_tenant(tenant_id)
+    picture = read_upload(file)
+    if len(picture) > maker_photos.MAX_BYTES:
+        raise HTTPException(413, f"The file is larger than {maker_photos.MAX_BYTES // MIB} MB.")
+    media_type = _image_type(picture)
+    if not media_type:
+        raise HTTPException(415, "Only JPG, PNG and WebP photos can be used.")
+    photo = save_part_photo(target, manufacturer, part_number, media_type, picture, added_by=actor)
+    assert photo is not None
+    record_audit_log(target, "CATALOG", "PART_PHOTO_SAVED", f"Added a photo of {manufacturer} {part_number}", actor=actor)
+    return photo
+
+
+@router.post("/parts/photos/makers", response_model=MakerPhotosResponse)
+def fetch_maker_photos(body: MakerPhotosRequest, principal: CurrentPrincipal) -> MakerPhotosResponse:
+    """Photos from the sites of the manufacturers for the parts that have none."""
+    actor = principal.require("manage_catalog")
+    target = principal.resolve_tenant(body.tenant_id)
+    present = list_part_photos(target)
+    parts = {key: p for p in body.parts if (key := part_key(p.manufacturer, p.part_number)) not in present}
+    known = {key: found for key, p in parts.items() if (found := maker_photos.find(p.manufacturer, p.part_number))}
+    received = maker_photos.fetch_all(known.values())
+    # A site that moved a picture often answers with a web page instead.
+    pictures = {url: (kind, data) for url, data in received.items() if (kind := _image_type(data))}
+    saved = [
+        save_part_photo(
+            target, parts[key].manufacturer, parts[key].part_number, *pictures[found.image],
+            added_by=actor, shows=found.shows, source_page=found.page, replace=False,
+        )
+        for key, found in known.items()
+        if found.image in pictures
+    ]
+    photos = [photo for photo in saved if photo]
+    if photos:
+        record_audit_log(target, "CATALOG", "MAKER_PHOTOS_SAVED", f"Added {len(photos)} photos from the manufacturers", actor=actor)
+    return MakerPhotosResponse(
+        saved=photos,
+        unknown=[p for key, p in parts.items() if key not in known],
+        failed=[parts[key] for key, found in known.items() if found.image not in pictures],
+    )
+
+
+@router.get("/parts/photos/{photo_id}")
+def part_photo(photo_id: str, principal: CurrentPrincipal) -> Response:
+    found = read_part_photo(photo_id, tenant_id=principal.tenant_filter)
+    if not found:
+        raise HTTPException(404, "Photo not found.")
+    return Response(content=found[1], media_type=found[0])
+
+
+@router.delete("/parts/photos/{photo_id}")
+def remove_part_photo(photo_id: str, principal: CurrentPrincipal) -> dict[str, bool]:
+    actor = principal.require("manage_catalog")
+    if not delete_part_photo(photo_id, tenant_id=principal.tenant_filter):
+        raise HTTPException(404, "Photo not found.")
+    record_audit_log(principal.home_tenant_id, "CATALOG", "PART_PHOTO_DELETED", f"Deleted photo {photo_id}", actor=actor)
+    return {"deleted": True}
 
 
 # --- LLM settings (one per organization) ---

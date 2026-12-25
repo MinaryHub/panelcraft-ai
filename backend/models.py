@@ -151,6 +151,34 @@ class CustomCatalogItem(FiniteModel):
     lifecycle_status: str = "Preferred (사내표준)"
 
 
+class PartName(BaseModel):
+    manufacturer: RequiredLabel
+    part_number: RequiredLabel
+
+
+class PartPhoto(PartName):
+    """Photo of a product, registered once per manufacturer and part number for a whole organization."""
+
+    id: str
+    shows: str = Field(default="", description="Product in the picture, when it is another size of the same series")
+    source_page: str = Field(default="", description="Page of the manufacturer; empty for a photo a person added")
+    added_by: str = ""
+    created_at: str
+
+
+class MakerPhotosRequest(BaseModel):
+    tenant_id: Optional[str] = None
+    parts: list[PartName] = Field(max_length=1000)
+
+
+class MakerPhotosResponse(BaseModel):
+    """What happened to each part that had no photo."""
+
+    saved: list[PartPhoto]
+    unknown: list[PartName] = Field(description="No checked picture of the manufacturer is known")
+    failed: list[PartName] = Field(description="The site of the manufacturer did not deliver the picture")
+
+
 class LoadCalculationResult(BaseModel):
     unit_id: str
     tag: str

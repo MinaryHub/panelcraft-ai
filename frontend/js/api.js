@@ -138,6 +138,12 @@ export const api = {
   catalog: (tenant_id) => request(url("/api/catalog/custom", { tenant_id })),
   importCatalog: (tenant_id, file) => request("/api/import/catalog", { method: "POST", form: { file, tenant_id } }),
   deleteCatalogItem: (tenant_id, id) => request(url(`/api/catalog/custom/${encodeURIComponent(id)}`, { tenant_id }), { method: "DELETE" }),
+  partPhotos: (tenant_id) => request(url("/api/parts/photos", { tenant_id })),
+  partPhoto: async (id) => (await send(`/api/parts/photos/${encodeURIComponent(id)}`)).blob(),
+  savePartPhoto: (tenant_id, manufacturer, part_number, file) =>
+    request("/api/parts/photos", { method: "POST", form: { tenant_id, manufacturer, part_number, file } }),
+  makerPhotos: (tenant_id, parts) => request("/api/parts/photos/makers", post({ tenant_id, parts })),
+  deletePartPhoto: (id) => request(`/api/parts/photos/${encodeURIComponent(id)}`, { method: "DELETE" }),
   template: (kind) => download(`/api/templates/${kind}`),
   macros: () => request("/api/macros"),
   companyMacros: (tenant_id) => request(url("/api/macros/custom", { tenant_id })),

@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { confirmDialog, html, mount, on, onEdit, openDialog, options, saveBlob, toast } from "../dom.js";
 import { getLang, loadTypeName, tr, wireSize, won } from "../i18n.js";
 import { serverMessage } from "../messages.js";
+import { bindPhotos, photoCell, photosOf } from "../photos.js";
 import {
   DOCUMENT_LANGUAGES, POWER_SYSTEMS, STANDARDS, badge, exportButton, failed, field, loading, panel, select, supplyOf, table,
 } from "../ui.js";
@@ -244,10 +245,11 @@ function loadsPanel({ project, load_calculations: calcs }) {
   });
 }
 
-function importPanels(catalog) {
+function importPanels(catalog, photoOf) {
   const fileInput = (name, label) => html`<input class="input" type="file" name="${name}" accept=".xlsx,.csv" aria-label="${label}" />`;
   const rows = (catalog || []).map((item) => [
     html`<span class="tag-pill">${item.category}</span>`,
+    photoCell(item, photoOf(item)),
     item.manufacturer,
     item.part_number,
     `${item.rated_value} ${["INVERTER", "SERVO"].includes(item.category) ? "kW" : "A"}`,
@@ -279,7 +281,7 @@ function importPanels(catalog) {
         <button type="button" class="btn btn-primary btn-sm" data-action="import-parts">${tr("Import", "가져오기")}</button>
       </div>`,
       content: catalog === undefined ? loading() : catalog === null ? failed() : table(
-        [tr("Category", "분류"), tr("Manufacturer", "제조사"), [tr("Part number", "품번"), "mono"], [tr("Rating", "정격"), "num"], tr("Specification", "사양"), [tr("Price", "단가"), "num"], ""],
+        [tr("Category", "분류"), [tr("Photo", "사진"), "photo-cell"], tr("Manufacturer", "제조사"), [tr("Part number", "품번"), "mono"], [tr("Rating", "정격"), "num"], tr("Specification", "사양"), [tr("Price", "단가"), "num"], ""],
         rows, { empty: tr("No company parts yet.", "등록된 사내 부품이 없습니다."), scroll: "parts" },
       ),
     })}`;
@@ -328,9 +330,10 @@ export function renderLoads(container, design) {
 
   const root = mount(container, html`
     <fieldset class="stack" ${!can("edit_project") && "disabled"}>${settingsPanel(design)}${loadsPanel(design)}</fieldset>
-    <fieldset class="grid-2" ${!can("manage_catalog") && "disabled"}>${importPanels(catalog)}</fieldset>
+    <fieldset class="grid-2" ${!can("manage_catalog") && "disabled"}>${importPanels(catalog, photosOf(org))}</fieldset>
     <fieldset class="stack" ${!can("edit_project") && "disabled"}>${macroPanels(macros, companyMacros)}</fieldset>`);
 
+  bindPhotos(root, org);
   onEdit(root, "[data-setting]", (el) => editSetting(el.dataset.setting, el.type === "number" ? el.valueAsNumber : el.value.trim()));
   onEdit(root, "[data-load]", (el) => {
     const value = el.type === "checkbox" ? el.checked : el.type === "number" ? el.valueAsNumber : el.value.trim();

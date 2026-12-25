@@ -5,12 +5,15 @@ PLC and I/O -> electrical sizing and BOM -> 2D layout and wire routing -> rule c
 
 from __future__ import annotations
 
+import base64
+
 from backend.engine import texts
 from backend.engine.calculator import compute_electrical_and_bom
 from backend.engine.io_plc import build_plc_and_io
 from backend.engine.layout import build_panel_layout
 from backend.engine.rules import run_design_verification
 from backend.engine.schematic import build_terminals, synthesize_schematics
+from backend.exporters import ReportPhoto
 from backend.models import (
     BomItem,
     ComputedDesign,
@@ -22,7 +25,7 @@ from backend.models import (
     PowerSummary,
     Project,
 )
-from backend.storage import get_tenant, list_custom_catalog, list_custom_macros
+from backend.storage import get_tenant, list_custom_catalog, list_custom_macros, list_part_photos, part_key, read_part_photo
 
 
 def _wire_bom(project: Project, layout: PanelLayout, first_line: int) -> list[BomItem]:
@@ -101,3 +104,17 @@ def compute_full_design(
         schematic_sheets=synthesize_schematics(project, summary, calcs, plc_modules, plc_channels, tenant_name=tenant_name),
         panel_layout=layout,
     )
+
+
+def report_photos(design: ComputedDesign) -> dict[int, ReportPhoto]:
+    """BOM line number -> photo, for the printed report."""
+    tenant_id = design.project.tenant_id
+    registered = list_part_photos(tenant_id)
+    photos: dict[int, ReportPhoto] = {}
+    for item in design.bom:
+        photo = registered.get(part_key(item.manufacturer, item.part_number))
+        found = photo and read_part_photo(photo.id, tenant_id)
+        if photo and found:
+            data = base64.b64encode(found[1]).decode("ascii")
+            photos[item.line_no] = ReportPhoto(f"data:{found[0]};base64,{data}", photo.shows, item.manufacturer if photo.source_page else "")
+    return photos

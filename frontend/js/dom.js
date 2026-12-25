@@ -186,7 +186,7 @@ export function openDialog({ title, subtitle, body, submit, cancel, danger = fal
   on(el, "click", "[data-close]", dialog.close);
   form.addEventListener("submit", async (evt) => {
     evt.preventDefault();
-    if (onSubmit && (await dialog.busy(() => onSubmit(dialog))) !== false) dialog.close();
+    if (!onSubmit || (await dialog.busy(() => onSubmit(dialog))) !== false) dialog.close();
   });
   el.addEventListener("close", () => {
     const message = el.querySelector("#toast");

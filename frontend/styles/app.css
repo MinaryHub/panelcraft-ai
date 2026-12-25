@@ -251,6 +251,10 @@ fieldset:disabled .input, fieldset:disabled .input-inline { opacity: 1; backgrou
 .input { width: 100%; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-surface); font-size: 13px; }
 textarea.input { resize: vertical; }
 .inline-form .input { flex: 1 1 160px; width: auto; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.toolbar .input { width: auto; max-width: 240px; }
+.toolbar input[type="search"] { flex: 1 1 220px; max-width: 340px; }
+.toolbar-end { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .input-inline { width: 100%; padding: 4px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; }
 .input-inline:hover:enabled { border-color: var(--border-strong); }
 .input-inline:focus { background: var(--bg-surface); }
@@ -277,6 +281,19 @@ textarea.input { resize: vertical; }
 .data-table input[data-field="name"] { min-width: 170px !important; }
 .data-table select.input-inline { min-width: 98px; }
 .data-table tfoot td { position: sticky; bottom: 0; background: var(--bg-subtle); border-top: 2px solid var(--border-strong); font-weight: 700; }
+.sort { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; font-weight: inherit; cursor: pointer; }
+.sort span { font-size: 9px; color: var(--ink-muted); }
+.photo-cell { width: 64px; }
+.photo-thumb { display: grid; place-items: center; width: 48px; height: 48px; padding: 2px; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: 4px; background: #fff; cursor: zoom-in; }
+.photo-thumb:hover { border-color: var(--accent); }
+.photo-thumb img, .photo-box img { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; }
+.photo-add { height: 28px; border-style: dashed; background: none; color: var(--ink-muted); cursor: pointer; }
+.photo-series { display: block; width: 48px; font-size: 11px; text-align: center; color: var(--ink-muted); }
+.photo-box { display: grid; place-items: center; height: min(360px, 42vh); padding: 8px; border: 1px dashed var(--border-strong); border-radius: var(--radius-sm); background: #fff; color: hsl(216, 14%, 40%); text-align: center; }
+.photo-origin { font-size: 13px; }
+.file-button { position: relative; overflow: hidden; cursor: pointer; }
+.file-button input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .facts th { width: 42%; font-weight: 500; color: var(--ink-secondary); }
 
 /* Labels */

@@ -24,6 +24,8 @@ const KOREAN = [
   [/^Revision not found\.$/, "리비전을 찾을 수 없습니다."],
   [/^Macro not found\.$|^Custom EPLAN macro not found\.$/, "매크로를 찾을 수 없습니다."],
   [/^Catalog item not found\.$/, "부품을 찾을 수 없습니다."],
+  [/^Photo not found\.$/, "사진을 찾을 수 없습니다."],
+  [/^Only JPG, PNG and WebP photos can be used\.$/, "JPG, PNG, WebP 사진만 사용할 수 있습니다."],
   [/^Unknown template\.$/, "알 수 없는 양식입니다."],
   [/^Project id '(.*)' is already in use\.$/, "프로젝트 ID '$1'은(는) 이미 사용 중입니다."],
   [/^Macro id '(.*)' is already in use\.$/, "매크로 ID '$1'은(는) 이미 사용 중입니다."],

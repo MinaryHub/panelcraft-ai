@@ -33,7 +33,7 @@ from backend.models import (
     RevisionRecord,
     RevisionStatusRequest,
 )
-from backend.pipeline import compute_full_design
+from backend.pipeline import compute_full_design, report_photos
 from backend.revisions import diff_revisions, snapshot_of
 from backend.storage import (
     create_revision,
@@ -305,8 +305,9 @@ def export_artifact(
 ) -> Response:
     custom_macros = list_custom_macros(tenant_id=project.tenant_id)
     design = compute_full_design(project, custom_macros=custom_macros)
+    photos = report_photos(design) if fmt in ("dossier_html", "package_zip") else None
     try:
-        artifact = render_artifact(design, fmt, custom_macros, sheet=sheet, thermal=thermal, macro_file=macro_file)
+        artifact = render_artifact(design, fmt, custom_macros, sheet=sheet, thermal=thermal, macro_file=macro_file, photos=photos)
     except UnknownFormatError as exc:
         raise HTTPException(400, str(exc)) from exc
     if fmt == "package_zip":

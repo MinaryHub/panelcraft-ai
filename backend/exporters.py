@@ -9,10 +9,10 @@ import re
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -394,12 +394,22 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
     return "\n".join(lines) + "\n"
 
 
+class ReportPhoto(NamedTuple):
+    source: str  # data: address
+    shows: str  # product in the picture, when it is another size of the same series
+    owner: str  # manufacturer whose site it comes from, empty for a photo a person added
+
+
+class _Html(str):
+    """Text that is already HTML."""
+
+
 def _html_table(header: list[str], rows: Iterable[Iterable[Any]], numeric: Iterable[int] = ()) -> str:
     right = set(numeric)
 
     def cell(index: int, value: Any) -> str:
         style = ' class="n"' if index in right else ""
-        return f"<td{style}>{html.escape(str(value))}</td>"
+        return f"<td{style}>{value if isinstance(value, _Html) else html.escape(str(value))}</td>"
 
     head = "".join(f"<th>{html.escape(title)}</th>" for title in header)
     body = "".join("<tr>" + "".join(cell(i, value) for i, value in enumerate(row)) + "</tr>" for row in rows)
@@ -408,12 +418,12 @@ def _html_table(header: list[str], rows: Iterable[Iterable[Any]], numeric: Itera
 
 _REPORT_STYLE = """body{font-family:sans-serif;margin:32px;color:#0f172a;font-size:13px}h1{font-size:22px;margin:0 0 4px}
 h2{font-size:16px;margin:28px 0 8px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px 8px;text-align:left;vertical-align:top}
-th{background:#f1f5f9}td.n{text-align:right;white-space:nowrap}p.note{color:#475569}thead{display:table-header-group}tr{break-inside:avoid}
+th{background:#f1f5f9}td.n{text-align:right;white-space:nowrap}p.note{color:#475569}img{display:block;max-width:72px;max-height:72px;margin:auto}small{color:#475569}thead{display:table-header-group}tr{break-inside:avoid}
 @media print{body{margin:0}@page{size:A4 landscape;margin:12mm}}"""
 
 
-def export_engineering_dossier_html(design: ComputedDesign) -> str:
-    """Printable engineering report."""
+def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Mapping[int, ReportPhoto]] = None) -> str:
+    """Printable engineering report. ``photos`` belong to the lines of the bill of materials."""
     p, s, say = design.project, design.power_summary, _wording(design)
     thermal = s.thermal_analysis
     main_wire = f"{wire_label(s.main_wire_sq, s.main_wire_parallel)} ({s.main_wire_awg})"
@@ -445,11 +455,29 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
         say("태그", "Tag"), say("부하", "Load"), say("기기", "Devices"), "In", say("전선", "Wire"), "Iz", "dU",
         say("차단기", "Breaker"), say("드라이브 / 접촉기", "Drive / contactor"),
     ]
-    bom = [(b.line_no, b.category, b.part_number, b.manufacturer, b.spec, b.lifecycle_status, b.quantity, f"{b.total_price_krw:,}") for b in design.bom]
+    bom: list[tuple[Any, ...]] = [(b.line_no, b.category, b.part_number, b.manufacturer, b.spec, b.lifecycle_status, b.quantity, f"{b.total_price_krw:,}") for b in design.bom]
     bom_header = [
         "#", say("분류", "Category"), say("품번", "Part number"), say("제조사", "Manufacturer"), say("사양", "Specification"),
         say("상태", "Status"), say("수량", "Qty"), say("금액 (원)", "Total (KRW)"),
     ]
+    photo_note = ""
+    if photos:
+        def picture(line_no: int) -> str:
+            photo = photos.get(line_no)
+            if not photo:
+                return ""
+            series = say("시리즈 대표", "Series photo")
+            return _Html(f'<img src="{photo.source}" alt="">' + (f"<small>{series}: {html.escape(photo.shows)}</small>" if photo.shows else ""))
+
+        bom_header.insert(1, say("사진", "Photo"))
+        bom = [(row[0], picture(row[0]), *row[1:]) for row in bom]
+        photo_note = '<p class="note">' + html.escape(say(
+            "사진은 참고용입니다. 시리즈 대표 사진은 주문 형번과 크기가 다를 수 있습니다.",
+            "Photos are for orientation. A series photo can show another size than the ordered part.",
+        ))
+        if owners := sorted({photo.owner for photo in photos.values() if photo.owner}):
+            photo_note += " © " + html.escape(", ".join(owners))
+        photo_note += "</p>"
     checks = [
         (r.severity, r.rule_id, r.target_tag, say(r.title, r.title_en), say(r.detail, r.detail_en), say(r.recommendation, r.recommendation_en))
         for r in design.rule_checks
@@ -475,7 +503,7 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
 <h2>1. {say("기본 정보", "Panel data")}</h2>{_html_table([say("항목", "Item"), say("값", "Value")], facts)}
 {unresolved}
 <h2>2. {say("분기 회로", "Branch circuits")}</h2>{_html_table(circuit_header, circuits, [3, 5, 6])}
-<h2>3. {say("부품표", "Bill of materials")} ({design.bom_total_krw:,} KRW)</h2>{_html_table(bom_header, bom, [0, 6, 7])}
+<h2>3. {say("부품표", "Bill of materials")} ({design.bom_total_krw:,} KRW)</h2>{_html_table(bom_header, bom, [0, 7, 8] if photos else [0, 6, 7])}{photo_note}
 <h2>4. {say("설계 검증", "Verification")}</h2>{_html_table(check_header, checks)}
 </body></html>"""
 
@@ -485,7 +513,11 @@ def export_engineering_dossier_html(design: ComputedDesign) -> str:
 _EMA_NAME = "EPLAN/macros"
 
 
-def export_full_package_zip(design: ComputedDesign, custom_macros: Optional[list[CustomEplanMacro]] = None) -> bytes:
+def export_full_package_zip(
+    design: ComputedDesign,
+    custom_macros: Optional[list[CustomEplanMacro]] = None,
+    photos: Optional[Mapping[int, ReportPhoto]] = None,
+) -> bytes:
     """Every deliverable of the project in one archive."""
     pid = design.project.id
     files: dict[str, str | bytes] = {
@@ -503,7 +535,7 @@ def export_full_package_zip(design: ComputedDesign, custom_macros: Optional[list
         f"BOM/{pid}_Schedules.xlsx": export_schedules_xlsx(design),
         f"BOM/{pid}_Terminals_Wires.csv": export_terminals_csv(design),
         f"BOM/{pid}_WireMarkers_Labels.csv": export_wire_labels_csv(design),
-        f"DOCS/{pid}_Engineering_Report.html": export_engineering_dossier_html(design),
+        f"DOCS/{pid}_Engineering_Report.html": export_engineering_dossier_html(design, photos),
         f"DOCS/{pid}_FAT_Checklist.md": export_fat_checklist_md(design),
     }
     for macro_file in dict.fromkeys(c.eplan_macro for c in design.load_calculations):
@@ -534,9 +566,8 @@ _FORMATS: dict[str, tuple[str, str, Callable[[ComputedDesign], str | bytes]]] = 
     "dxf": ("_Schematic.dxf", DXF_TYPE, lambda d: export_dxf(d.project, d.power_summary, d.load_calculations)),
     "layout_dxf": ("_MountingPlate_2D.dxf", DXF_TYPE, lambda d: export_layout_dxf(d.project, d.panel_layout)),
     "fat_md": ("_FAT_Checklist.md", "text/markdown; charset=utf-8", export_fat_checklist_md),
-    "dossier_html": ("_Engineering_Report.html", "text/html; charset=utf-8", export_engineering_dossier_html),
 }
-EXPORT_FORMATS = [*_FORMATS, "layout_svg", "svg", "eplan_ema", "package_zip"]
+EXPORT_FORMATS = [*_FORMATS, "dossier_html", "layout_svg", "svg", "eplan_ema", "package_zip"]
 TEXT_FORMATS = [name for name in EXPORT_FORMATS if name not in ("schedules_xlsx", "package_zip")]
 
 
@@ -548,12 +579,16 @@ def render_artifact(
     sheet: int = 1,
     thermal: bool = False,
     macro_file: Optional[str] = None,
+    photos: Optional[Mapping[int, ReportPhoto]] = None,
 ) -> Artifact:
     """Create one downloadable file. ``sheet``, ``thermal`` and ``macro_file`` select a variant where one exists."""
     pid = design.project.id
+    if fmt == "dossier_html":
+        report = export_engineering_dossier_html(design, photos)
+        return Artifact(f"{pid}_Engineering_Report.html", "text/html; charset=utf-8", report, inline=True)
     if fmt in _FORMATS:
         suffix, media_type, render = _FORMATS[fmt]
-        return Artifact(f"{pid}{suffix}", media_type, render(design), inline=fmt == "dossier_html")
+        return Artifact(f"{pid}{suffix}", media_type, render(design))
     if fmt == "layout_svg":
         layout = design.panel_layout
         name = "MountingPlate_Thermal" if thermal else "MountingPlate_2D"
@@ -570,5 +605,5 @@ def render_artifact(
             raise UnknownFormatError(str(exc)) from exc
         return Artifact(name, XML_TYPE, macro_xml)
     if fmt == "package_zip":
-        return Artifact(f"{pid}_Engineering_Package.zip", "application/zip", export_full_package_zip(design, custom_macros))
+        return Artifact(f"{pid}_Engineering_Package.zip", "application/zip", export_full_package_zip(design, custom_macros, photos))
     raise UnknownFormatError(f"Unknown export format '{fmt}'. Available: {', '.join(EXPORT_FORMATS)}.")

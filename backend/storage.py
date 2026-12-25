@@ -21,6 +21,7 @@ from backend.models import (
     CustomCatalogItem,
     CustomEplanMacro,
     LlmConfig,
+    PartPhoto,
     Project,
     RevisionRecord,
     TenantOrg,
@@ -159,6 +160,22 @@ _TABLES = (
         window_started_at DOUBLE PRECISION NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS part_photos (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        part_key TEXT NOT NULL,
+        manufacturer TEXT NOT NULL,
+        part_number TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        content {binary} NOT NULL,
+        shows TEXT NOT NULL,
+        source_page TEXT NOT NULL,
+        added_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (tenant_id, part_key)
+    )
+    """,
 )
 
 # Columns added after the first release: (table, column, definition).
@@ -199,7 +216,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
 def _upgrade_schema(conn: DatabaseSession) -> None:
     for ddl in _TABLES:
-        conn.execute(ddl)
+        conn.execute(ddl.replace("{binary}", "BYTEA" if conn.dialect == "postgresql" else "BLOB"))
     for table, column, definition in _ADDED_COLUMNS:
         if conn.dialect == "postgresql":
             conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
@@ -461,6 +478,69 @@ def delete_custom_catalog_item(item_id: str, tenant_id: Optional[str] = None, db
 def clear_custom_catalog(tenant_id: str, db_path: Optional[Path] = None) -> int:
     with _connect(db_path) as conn:
         return conn.execute("DELETE FROM custom_catalog WHERE tenant_id = ?", (tenant_id,)).rowcount
+
+
+# --- Product photos ---
+
+_PHOTO_COLUMNS = ", ".join(PartPhoto.model_fields)
+
+
+def part_key(manufacturer: str, part_number: str) -> str:
+    """The same part, however its name was typed."""
+    return json.dumps([" ".join(text.split()).casefold() for text in (manufacturer, part_number)], ensure_ascii=False)
+
+
+def list_part_photos(tenant_id: str, db_path: Optional[Path] = None) -> dict[str, PartPhoto]:
+    """``part_key`` -> photo, without the pictures themselves."""
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(f"SELECT part_key, {_PHOTO_COLUMNS} FROM part_photos WHERE tenant_id = ?", (tenant_id,))
+    return {row.pop("part_key"): PartPhoto(**row) for row in rows}
+
+
+def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> Optional[tuple[str, bytes]]:
+    """Media type and picture."""
+    where, params = ("id = ? AND tenant_id = ?", (photo_id, tenant_id)) if tenant_id else ("id = ?", (photo_id,))
+    with _connect(db_path) as conn:
+        row = conn.fetchone(f"SELECT media_type, content FROM part_photos WHERE {where}", params)
+    return (row["media_type"], bytes(row["content"])) if row else None
+
+
+def save_part_photo(
+    tenant_id: str,
+    manufacturer: str,
+    part_number: str,
+    media_type: str,
+    content: bytes,
+    added_by: str,
+    shows: str = "",
+    source_page: str = "",
+    replace: bool = True,
+    db_path: Optional[Path] = None,
+) -> Optional[PartPhoto]:
+    """A new photo gets a new id, so that a browser never shows the old picture. ``None``: one exists and ``replace`` is off."""
+    photo = PartPhoto(
+        id=_new_id("PHOTO"), manufacturer=manufacturer, part_number=part_number, shows=shows, source_page=source_page,
+        added_by=added_by, created_at=utc_now(),
+    )
+    columns = ("id", "manufacturer", "part_number", "media_type", "content", "shows", "source_page", "added_by", "created_at")
+    on_conflict = "UPDATE SET " + ", ".join(f"{c} = excluded.{c}" for c in columns) if replace else "NOTHING"
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            f"""
+            INSERT INTO part_photos (tenant_id, part_key, {", ".join(columns)})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, part_key) DO {on_conflict}
+            """,
+            (
+                tenant_id, part_key(manufacturer, part_number), photo.id, photo.manufacturer, photo.part_number, media_type, content,
+                shows, source_page, added_by, photo.created_at,
+            ),
+        )
+        return photo if cur.rowcount else None
+
+
+def delete_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> bool:
+    return _delete_scoped("part_photos", photo_id, tenant_id, db_path)
 
 
 # --- Settings ---

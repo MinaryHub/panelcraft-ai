@@ -1,8 +1,10 @@
 /** Step 2: electrical sizing, short circuit, cooling and bill of materials. */
 
-import { html, mount } from "../dom.js";
+import { html, mount, on, options } from "../dom.js";
 import { tr, wireSize, won } from "../i18n.js";
-import { badge, exportButton, facts, panel, table } from "../ui.js";
+import { bindPhotos, openMakerPhotos, openPhotoImport, photoCell, photosOf } from "../photos.js";
+import { badge, exportButton, facts, nextOrder, panel, sortable, table } from "../ui.js";
+import { can } from "../workspace.js";
 
 const unknown = () => tr("unknown", "미확인");
 const icu = (ka) => (ka ? `Icu ${ka} kA` : `Icu ${unknown()}`);
@@ -85,20 +87,55 @@ function selectivityPanel({ power_summary: s }) {
   });
 }
 
-function status(text) {
-  if (text === "Active") return "";
-  const names = {
+const statusName = (text) =>
+  ({
+    Active: tr("Active", "정상"),
     "Confirm part number": tr("Confirm part number", "품번 확인 필요"),
     Unresolved: tr("To be selected", "미선정"),
     "Estimated length": tr("Estimated length", "추정 길이"),
-  };
-  const level = { Unresolved: "ERROR", "Confirm part number": "WARNING" }[text] || "INFO";
-  return badge(level, names[text] || text);
+  })[text] || text;
+
+function status(text) {
+  if (text === "Active") return "";
+  return badge({ Unresolved: "ERROR", "Confirm part number": "WARNING" }[text] || "INFO", statusName(text));
+}
+
+// --- Bill of materials ---
+
+let filter = { text: "", category: "", status: "" };
+let order = { by: "", descending: false };
+
+const SORT_KEYS = {
+  category: (b) => b.category, maker: (b) => b.manufacturer, part: (b) => b.part_number, quantity: (b) => b.quantity,
+  price: (b) => b.unit_price_krw, total: (b) => b.total_price_krw, lead: (b) => b.lead_time_days,
+};
+
+function visibleItems(bom) {
+  const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
+  const items = bom.filter((b) => {
+    const text = [b.category, b.manufacturer, b.part_number, b.spec, ...b.iec_tags].join(" ").toLowerCase();
+    return words.every((word) => text.includes(word)) && (!filter.category || b.category === filter.category) && (!filter.status || b.lifecycle_status === filter.status);
+  });
+  const key = SORT_KEYS[order.by];
+  if (!key) return items;
+  const compare = (a, b) => (typeof key(a) === "number" ? key(a) - key(b) : key(a).localeCompare(key(b), undefined, { numeric: true }));
+  return items.sort((a, b) => (order.descending ? compare(b, a) : compare(a, b)));
 }
 
 function bomPanel(design) {
-  const { bom } = design;
+  const { bom, project } = design;
   const toConfirm = bom.filter((b) => b.lifecycle_status === "Confirm part number").length;
+  const categories = [...new Set(bom.map((b) => b.category))];
+  const statuses = [...new Set(bom.map((b) => b.lifecycle_status))];
+  // A category can disappear when the design changes.
+  if (!categories.includes(filter.category)) filter.category = "";
+  if (!statuses.includes(filter.status)) filter.status = "";
+  const items = visibleItems(bom);
+  const filtered = items.length < bom.length;
+  const sum = items.reduce((total, b) => total + b.total_price_krw, 0);
+  const photoOf = photosOf(project.tenant_id);
+  const column = (title, name, cls = "") => [title, cls, sortable(name, order)];
+
   return panel({
     title: tr("Bill of materials", "부품표 (BOM)"),
     subtitle: html`${tr("Reference prices in KRW, without tax.", "참고용 단가이며 부가세 별도입니다.")}
@@ -107,19 +144,52 @@ function bomPanel(design) {
       exportButton("dossier_html", tr("Report", "계산서")), exportButton("bom_csv", "CSV"),
       exportButton("schedules_xlsx", "Excel"), exportButton("eplan_parts_csv", tr("EPLAN parts", "EPLAN 부품")),
     ],
+    body: html`<div class="toolbar">
+      <input class="input" type="search" data-bom="text" data-key="bom-text" value="${filter.text}" placeholder="${tr("Search part, tag, manufacturer…", "품번, 태그, 제조사 검색…")}" aria-label="${tr("Search the bill of materials", "부품표 검색")}" />
+      <select class="input" data-bom="category" data-key="bom-category" aria-label="${tr("Category", "분류")}">${options([["", tr("All categories", "전체 분류")], ...categories.map((c) => [c, c])], filter.category)}</select>
+      <select class="input" data-bom="status" data-key="bom-status" aria-label="${tr("Status", "상태")}">${options([["", tr("Any status", "전체 상태")], ...statuses.map((s) => [s, statusName(s)])], filter.status)}</select>
+      ${can("manage_catalog") && html`<span class="toolbar-end">
+        <button type="button" class="btn btn-secondary btn-sm" data-photos="makers">${tr("Photos of the manufacturers", "제조사 사진 채우기")}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-photos="files">${tr("Add photos", "사진 여러 장 넣기")}</button></span>`}
+    </div>`,
     content: table(
       [
-        ["#", "num"], tr("Category", "분류"), [tr("Tags", "태그"), "mono"], tr("Manufacturer", "제조사"), [tr("Part number", "품번"), "mono"],
-        tr("Specification", "사양"), tr("Status", "상태"), [tr("Qty", "수량"), "num"], [tr("Price", "단가"), "num"], [tr("Total", "금액"), "num"],
-        [tr("Lead time", "납기"), "num"],
+        ["#", "num"], [tr("Photo", "사진"), "photo-cell"], column(tr("Category", "분류"), "category"), [tr("Tags", "태그"), "mono"],
+        column(tr("Manufacturer", "제조사"), "maker"), column(tr("Part number", "품번"), "part", "mono"), tr("Specification", "사양"), tr("Status", "상태"),
+        column(tr("Qty", "수량"), "quantity", "num"), column(tr("Price", "단가"), "price", "num"), column(tr("Total", "금액"), "total", "num"),
+        column(tr("Lead time", "납기"), "lead", "num"),
       ],
-      bom.map((b) => [
-        b.line_no, html`<strong>${b.category}</strong>`, b.iec_tags.join(", "), b.manufacturer, b.part_number, b.spec, status(b.lifecycle_status),
+      items.map((b) => [
+        b.line_no, photoCell(b, photoOf(b)), html`<strong>${b.category}</strong>`, b.iec_tags.join(", "), b.manufacturer, b.part_number, b.spec, status(b.lifecycle_status),
         `${b.quantity}${b.unit === "EA" ? "" : ` ${b.unit.toLowerCase()}`}`, won(b.unit_price_krw), won(b.total_price_krw), tr(`${b.lead_time_days} d`, `${b.lead_time_days}일`),
       ]),
-      { footer: html`<tr class="total-row"><td colspan="9">${tr("Total", "합계")}</td><td class="num">${won(design.bom_total_krw)}</td><td></td></tr>`, scroll: "bom" },
+      {
+        empty: bom.length ? tr("No item matches the filter.", "조건에 맞는 품목이 없습니다.") : "–",
+        footer: html`
+          ${filtered && html`<tr><td colspan="10">${tr(`Shown: ${items.length} of ${bom.length} items`, `표시 중: ${bom.length}품목 중 ${items.length}품목`)}</td><td class="num">${won(sum)}</td><td></td></tr>`}
+          <tr class="total-row"><td colspan="10">${tr("Total", "합계")}</td><td class="num">${won(design.bom_total_krw)}</td><td></td></tr>`,
+        scroll: "bom",
+      },
     ),
   });
+}
+
+function renderBom(container, design) {
+  const root = mount(container, bomPanel(design), "");
+  const tenantId = design.project.tenant_id;
+  bindPhotos(root, tenantId);
+  for (const event of ["input", "change"]) {
+    on(root, event, "[data-bom]", (el) => {
+      if (filter[el.dataset.bom] === el.value) return;
+      filter = { ...filter, [el.dataset.bom]: el.value };
+      renderBom(container, design);
+    });
+  }
+  on(root, "click", "[data-sort]", (el) => {
+    order = nextOrder(order, el.dataset.sort);
+    renderBom(container, design);
+  });
+  on(root, "click", "[data-photos]", (el) => (el.dataset.photos === "makers" ? openMakerPhotos : openPhotoImport)(tenantId, design.bom));
 }
 
 function calculationPanel({ load_calculations: calcs }) {
@@ -145,8 +215,9 @@ function calculationPanel({ load_calculations: calcs }) {
 }
 
 export function renderSizing(container, design) {
-  mount(container, html`
+  const root = mount(container, html`
     ${unresolvedPanel(design.power_summary.unresolved_parts)}
     <div class="grid-2">${powerPanel(design)}${thermalPanel(design)}</div>
-    ${selectivityPanel(design)}${bomPanel(design)}${calculationPanel(design)}`);
+    ${selectivityPanel(design)}<div data-part="bom"></div>${calculationPanel(design)}`);
+  renderBom(root.querySelector("[data-part=bom]"), design);
 }

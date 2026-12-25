@@ -43,8 +43,8 @@ export const panel = ({ title, subtitle, actions, body, content }) => html`
   </section>`;
 
 /**
- * Columns are titles or [title, class] pairs; the class applies to the whole column. ``scroll`` names a
- * long table, which then scrolls inside the panel below its header.
+ * Columns are titles or [title, class, sort] lists; the class applies to the whole column. ``scroll`` names a
+ * long table, which then scrolls inside the panel below its header. ``sort`` is made by sortable().
  */
 export function table(columns, rows, { empty = "–", scroll, footer } = {}) {
   const heads = columns.map((c) => (Array.isArray(c) ? c : [c, ""]));
@@ -52,11 +52,23 @@ export function table(columns, rows, { empty = "–", scroll, footer } = {}) {
   return html`
     <div class="table-wrap ${scroll && "table-tall"}" ${scroll && html`data-scroll="${scroll}" tabindex="0"`}>
       <table class="data-table">
-        <thead><tr>${heads.map(([title, cls]) => html`<th scope="col" class="${cls}">${title}</th>`)}</tr></thead>
+        <thead><tr>${heads.map(([title, cls, sort]) => html`<th scope="col" class="${cls}" ${sort?.state}>${sort ? sort.button(title) : title}</th>`)}</tr></thead>
         <tbody>${rows.length ? rows.map(row) : html`<tr><td class="empty" colspan="${heads.length}">${empty}</td></tr>`}</tbody>
         ${footer && html`<tfoot>${footer}</tfoot>`}
       </table>
     </div>`;
+}
+
+/** Column header that sorts. ``order`` is { by, descending } of the whole table. */
+export const sortable = (name, order) => ({
+  state: order.by === name && html`aria-sort="${order.descending ? "descending" : "ascending"}"`,
+  button: (title) => html`<button type="button" class="sort" data-sort="${name}" data-key="sort-${name}">${title}<span aria-hidden="true">${order.by === name ? (order.descending ? "▼" : "▲") : "↕"}</span></button>`,
+});
+
+/** The next order after a click: ascending, descending, original. */
+export function nextOrder(order, name) {
+  if (order.by !== name) return { by: name, descending: false };
+  return order.descending ? { by: "", descending: false } : { by: name, descending: true };
 }
 
 /** Two columns: name and value. */
