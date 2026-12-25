@@ -6,6 +6,8 @@ PLC and I/O -> electrical sizing and BOM -> 2D layout and wire routing -> rule c
 from __future__ import annotations
 
 import base64
+import hashlib
+import threading
 
 from backend.engine import texts
 from backend.engine.calculator import compute_electrical_and_bom
@@ -71,17 +73,47 @@ def _translate(
         wire.purpose = texts.remark(wire.purpose, language)
 
 
+#: Recent results. The interface asks for a design and then, one by one, for its drawings and files.
+_CACHE_SIZE = 8
+_cache: dict[bytes, ComputedDesign] = {}
+_cache_lock = threading.Lock()
+
+
 def compute_full_design(
     project: Project,
     custom_catalog: list[CustomCatalogItem] | None = None,
     custom_macros: list[CustomEplanMacro] | None = None,
 ) -> ComputedDesign:
-    """Compute the design. Without explicit lists, the organization's own catalog and macros are loaded."""
+    """
+    Compute the design. Without explicit lists, the organization's own catalog and macros are loaded.
+
+    The parts of the result are shared with other callers, so they must not be changed.
+    """
     tenant = get_tenant(project.tenant_id)
     tenant_name = tenant.titleblock_company if tenant else "PanelCraft Organization"
     catalog = custom_catalog if custom_catalog is not None else list_custom_catalog(tenant_id=project.tenant_id)
     macros = custom_macros if custom_macros is not None else list_custom_macros(tenant_id=project.tenant_id)
 
+    # The key covers everything the result depends on. Of the time of the last change, only the day is printed.
+    content = [project.model_dump_json(exclude={"created_at", "updated_at"}), project.updated_at[:10], tenant_name]
+    content += [item.model_dump_json() for item in (*catalog, *macros)]
+    key = hashlib.sha256("\n".join(content).encode("utf-8")).digest()
+    with _cache_lock:
+        known = _cache.pop(key, None)
+        if known:
+            _cache[key] = known  # the most recently used one is last
+    if known is None:
+        known = _compute(project, tenant_name, catalog, macros)
+        with _cache_lock:
+            _cache[key] = known
+            while len(_cache) > _CACHE_SIZE:
+                del _cache[next(iter(_cache))]
+    return known.model_copy(update={"project": project})
+
+
+def _compute(
+    project: Project, tenant_name: str, catalog: list[CustomCatalogItem], macros: list[CustomEplanMacro]
+) -> ComputedDesign:
     plc_modules, plc_channels, st_code = build_plc_and_io(project)
     electrical = compute_electrical_and_bom(project, plc_modules, catalog, macros)
     summary, calcs = electrical.summary, electrical.calcs

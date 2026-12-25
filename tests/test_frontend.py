@@ -13,10 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 #: Not shown in the interface: a start-up error, and a text that is part of "Please sign in again: …".
-INTERNAL = ("PANELCRAFT_JWT_SECRET is", "The account or session is no longer valid")
+INTERNAL = ("PANELCRAFT_JWT_SECRET is", "phases must be", "The account or session is no longer valid")
 #: Modules whose errors reach the user of the interface.
 USER_FACING = [
-    "backend/auth.py", "backend/importers.py", "backend/engine/macros.py", "backend/engine/llm_gateway.py",
+    "backend/auth.py", "backend/importers.py", "backend/models.py", "backend/engine/macros.py", "backend/engine/llm_gateway.py",
     "backend/api/auth_routes.py", "backend/api/deps.py", "backend/api/project_routes.py",
     "backend/api/system_routes.py", "backend/api/workspace_routes.py",
 ]

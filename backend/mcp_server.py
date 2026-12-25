@@ -36,6 +36,7 @@ from backend.models import (
     ProjectSettings,
     SafetyLevel,
     StandardProfile,
+    TooManyLoadsError,
     VendorProfile,
 )
 from backend.pipeline import compute_full_design
@@ -194,7 +195,7 @@ def _add_load(args: Args, principal: Principal) -> dict[str, Any]:
     if kind == "safety_circuit":
         values.setdefault("safety_level", "PLd")
     unit = LoadUnit(**{"id": f"mcp_{uuid.uuid4().hex[:12]}", "power_kw": 1.5, "voltage": volts, "phases": phases, **values})
-    project.loads.append(unit)
+    project.add_loads([unit])
     design = _save(project, principal, "MCP_LOAD_ADDED", f"Added load {unit.tag} ({unit.load_type})")
     return {"added_unit": unit.model_dump(), "design_summary": _summary(design)}
 
@@ -203,7 +204,7 @@ def _apply_macro(args: Args, principal: Principal) -> dict[str, Any]:
     principal.require("edit_project")
     project = _project_of(args, principal)
     units = instantiate_macro_units(args["macro_id"], project)
-    project.loads.extend(units)
+    project.add_loads(units)
     design = _save(project, principal, "MCP_MACRO_APPLIED", f"Inserted macro {args['macro_id']} (+{len(units)} units)")
     return {"macro_id": args["macro_id"], "inserted_tags": [u.tag for u in units], "design_summary": _summary(design)}
 
@@ -599,7 +600,7 @@ def _call_tool(params: Args, principal: Principal) -> dict[str, Any]:
     except ValidationError as exc:
         first = exc.errors()[0]
         message = f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
-    except (McpError, HTTPException, SpecNotUnderstoodError, UnknownFormatError, ConflictError) as exc:
+    except (McpError, HTTPException, SpecNotUnderstoodError, UnknownFormatError, ConflictError, TooManyLoadsError) as exc:
         message = str(exc)
     except Exception:
         reference = uuid.uuid4().hex[:12]

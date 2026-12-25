@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Response, UploadFile
 
 from backend.api.deps import (
     AccessibleProject,
@@ -56,6 +57,20 @@ router = APIRouter(prefix="/api", tags=["projects"])
 IfMatch = Annotated[Optional[str], Header()]
 
 
+def _answer(x_sheet_svg: Annotated[Optional[str], Header()] = None) -> Callable[[ComputedDesign], ComputedDesign]:
+    """``X-Sheet-Svg: omit`` leaves out the schematics, which are most of a large design. The interface loads them one by one."""
+
+    def answer(design: ComputedDesign) -> ComputedDesign:
+        if x_sheet_svg != "omit":
+            return design
+        return design.model_copy(update={"schematic_sheets": [sheet.model_copy(update={"svg": ""}) for sheet in design.schematic_sheets]})
+
+    return answer
+
+
+Answer = Annotated[Callable[[ComputedDesign], ComputedDesign], Depends(_answer)]
+
+
 @router.get("/projects", response_model=list[Project])
 def projects(principal: CurrentPrincipal, tenant_id: Optional[str] = None) -> list[Project]:
     if tenant_id:
@@ -64,12 +79,12 @@ def projects(principal: CurrentPrincipal, tenant_id: Optional[str] = None) -> li
 
 
 @router.get("/projects/{project_id}/design", response_model=ComputedDesign)
-def computed_design(project: AccessibleProject) -> ComputedDesign:
-    return compute_full_design(project)
+def computed_design(project: AccessibleProject, answer: Answer) -> ComputedDesign:
+    return answer(compute_full_design(project))
 
 
 @router.post("/projects", response_model=ComputedDesign)
-def save_and_compute(project: Project, principal: CurrentPrincipal, if_match: IfMatch = None) -> ComputedDesign:
+def save_and_compute(project: Project, principal: CurrentPrincipal, answer: Answer, if_match: IfMatch = None) -> ComputedDesign:
     """Create or update. Send ``If-Match: <updated_at>`` to be told about a concurrent change (409)."""
     actor = principal.require("edit_project")
     existing = get_project(project.id)
@@ -89,7 +104,7 @@ def save_and_compute(project: Project, principal: CurrentPrincipal, if_match: If
         f"Updated '{saved.name}' ({len(saved.loads)} loads, {saved.settings.preferred_vendor}/{saved.settings.plc_vendor})",
         actor=actor,
     )
-    return design
+    return answer(design)
 
 
 @router.delete("/projects/{project_id}")
@@ -103,23 +118,23 @@ def remove_project(project: AccessibleProject, principal: CurrentPrincipal) -> d
 
 
 @router.post("/projects/{project_id}/macros/{macro_id}", response_model=ComputedDesign)
-def apply_macro(macro_id: str, project: AccessibleProject, principal: CurrentPrincipal) -> ComputedDesign:
+def apply_macro(macro_id: str, project: AccessibleProject, principal: CurrentPrincipal, answer: Answer) -> ComputedDesign:
     actor = principal.require("edit_project")
     units = instantiate_macro_units(macro_id, project)
     if not units:
         raise HTTPException(404, "Macro not found.")
-    project.loads.extend(units)
+    project.add_loads(units)
     design = compute_full_design(project)
     save_project(project)
     record_audit_log(project.tenant_id, project.id, "MACRO_APPLIED", f"Inserted macro {macro_id} (+{len(units)} units)", actor=actor)
-    return design
+    return answer(design)
 
 
 # --- 2D layout ---
 
 @router.post("/projects/{project_id}/layout/positions", response_model=ComputedDesign)
 def move_components(
-    body: LayoutPositionsUpdateRequest, project: AccessibleProject, principal: CurrentPrincipal
+    body: LayoutPositionsUpdateRequest, project: AccessibleProject, principal: CurrentPrincipal, answer: Answer
 ) -> ComputedDesign:
     actor = principal.require("edit_project")
     known = {c.tag for c in compute_full_design(project).panel_layout.components}
@@ -130,16 +145,16 @@ def move_components(
         project.layout_overrides[tag] = {"x_mm": round(pos.x_mm, 1), "y_mm": round(pos.y_mm, 1)}
     save_project(project)
     record_audit_log(project.tenant_id, project.id, "LAYOUT_MOVED", f"Moved {', '.join(body.positions)}", actor=actor)
-    return compute_full_design(project)
+    return answer(compute_full_design(project))
 
 
 @router.post("/projects/{project_id}/layout/reset", response_model=ComputedDesign)
-def reset_layout(project: AccessibleProject, principal: CurrentPrincipal) -> ComputedDesign:
+def reset_layout(project: AccessibleProject, principal: CurrentPrincipal, answer: Answer) -> ComputedDesign:
     actor = principal.require("edit_project")
     project.layout_overrides = {}
     save_project(project)
     record_audit_log(project.tenant_id, project.id, "LAYOUT_RESET", "Reset the mounting plate to automatic placement", actor=actor)
-    return compute_full_design(project)
+    return answer(compute_full_design(project))
 
 
 # --- Imports and copilot ---
@@ -147,7 +162,7 @@ def reset_layout(project: AccessibleProject, principal: CurrentPrincipal) -> Com
 @router.post("/projects/{project_id}/import/loads", response_model=ImportLoadsResponse)
 def import_loads(
     project: AccessibleProject,
-    principal: CurrentPrincipal,
+    principal: CurrentPrincipal, answer: Answer,
     file: Annotated[UploadFile, File()],
     mode: Annotated[Literal["replace", "append"], Form()] = "replace",
 ) -> ImportLoadsResponse:
@@ -158,12 +173,13 @@ def import_loads(
         raise HTTPException(400, str(exc)) from exc
     if not units:
         raise HTTPException(400, "No valid load rows found. " + "; ".join(warnings[:10]))
-    loads = [*project.loads, *units] if mode == "append" else units
-    updated = Project.model_validate({**project.model_dump(), "loads": [u.model_dump() for u in loads]})
-    design = compute_full_design(updated)
-    save_project(updated)
-    record_audit_log(updated.tenant_id, updated.id, "LOADS_IMPORTED", f"Imported {len(units)} loads from '{file.filename}' ({mode})", actor=actor)
-    return ImportLoadsResponse(imported_count=len(units), skipped_rows=skipped, warnings=warnings, design=design)
+    if mode == "replace":
+        project.loads = []
+    project.add_loads(units)
+    design = compute_full_design(project)
+    save_project(project)
+    record_audit_log(project.tenant_id, project.id, "LOADS_IMPORTED", f"Imported {len(units)} loads from '{file.filename}' ({mode})", actor=actor)
+    return ImportLoadsResponse(imported_count=len(units), skipped_rows=skipped, warnings=warnings, design=answer(design))
 
 
 def _parse_spec(req: CopilotParseRequest) -> CopilotParseResponse:
@@ -292,7 +308,7 @@ def change_revision_status(
 
 
 @router.post("/projects/{project_id}/revisions/{rev_id}/restore", response_model=ComputedDesign)
-def restore_revision(rev_id: str, project: AccessibleProject, principal: CurrentPrincipal) -> ComputedDesign:
+def restore_revision(rev_id: str, project: AccessibleProject, principal: CurrentPrincipal, answer: Answer) -> ComputedDesign:
     actor = principal.require("rollback_revision")
     revision = _revision_of(project, rev_id)
     snapshot = revision.snapshot_json
@@ -304,7 +320,7 @@ def restore_revision(rev_id: str, project: AccessibleProject, principal: Current
     design = compute_full_design(project)
     save_project(project)
     record_audit_log(project.tenant_id, project.id, "REVISION_RESTORED", f"Rolled back project to {revision.version_tag}", actor=actor)
-    return design
+    return answer(design)
 
 
 @router.get("/projects/{project_id}/revisions/diff")

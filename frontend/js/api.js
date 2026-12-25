@@ -1,26 +1,10 @@
 /** REST client. */
 
 import { serverMessage } from "./messages.js";
+import { read, write } from "./storage.js";
 
 const TOKEN_KEY = "panelcraft_jwt";
 const SERVER_KEY = "panelcraft_server";
-
-function read(key) {
-  try {
-    return localStorage.getItem(key) || "";
-  } catch {
-    return "";
-  }
-}
-
-function write(key, value) {
-  try {
-    if (value) localStorage.setItem(key, value);
-    else localStorage.removeItem(key);
-  } catch {
-    // Without storage the session ends when the page is closed.
-  }
-}
 
 let token = read(TOKEN_KEY);
 
@@ -54,7 +38,8 @@ function detailText(detail, fallback) {
 
 async function send(path, { method = "GET", json, form, headers = {} } = {}) {
   const sentToken = token;
-  const init = { method, headers: { ...headers } };
+  // The schematics are most of a design. They are loaded one by one when they are shown.
+  const init = { method, headers: { "X-Sheet-Svg": "omit", ...headers } };
   if (sentToken) init.headers.Authorization = `Bearer ${sentToken}`;
   if (json !== undefined) {
     init.headers["Content-Type"] = "application/json";

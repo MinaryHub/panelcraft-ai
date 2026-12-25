@@ -239,7 +239,7 @@ function loadsPanel({ project, load_calculations: calcs }) {
   return panel({
     title: tr(`Loads (${project.loads.length})`, `부하 목록 (${project.loads.length})`),
     subtitle: tr("Rated values apply to one unit. Current, wire and breaker are calculated.", "정격은 1대 기준입니다. 전류·전선·차단기는 자동 계산됩니다."),
-    actions: LOAD_TYPES.map((t) => html`<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">+ ${loadTypeName(t)}</button>`),
+    actions: LOAD_TYPES.map((t) => html`<button type="button" class="btn btn-secondary btn-sm" data-add="${t}" data-key="add-${t}">+ ${loadTypeName(t)}</button>`),
     content: table(
       [
         tr("Tag", "태그"), tr("Description", "부하명"), tr("Type", "종류"), ["kW", "num"], tr("Voltage", "전압"), [tr("Qty", "수량"), "num"],
@@ -267,7 +267,7 @@ function importPanels(catalog, photoOf) {
   return html`
     ${panel({
       title: tr("Import loads", "부하 목록 가져오기"),
-      subtitle: tr("Excel (.xlsx) or CSV with Korean or English column names", "국문 또는 영문 열 이름의 Excel(.xlsx)·CSV 파일"),
+      subtitle: tr("Excel (.xlsx) or CSV with Korean or English column names. You can also drop the file here.", "국문 또는 영문 열 이름의 Excel(.xlsx)·CSV 파일. 여기로 끌어다 놓아도 됩니다."),
       actions: html`<button type="button" class="btn btn-secondary btn-sm" data-template="loads_csv">${tr("Template", "양식 받기")}</button>`,
       body: html`<div class="inline-form">
         ${fileInput("loadsFile", tr("Load list file", "부하 목록 파일"))}

@@ -19,6 +19,7 @@ from backend.engine.calculator import POWER_SYSTEM_SPECS
 from backend.engine.io_plc import st_comment
 from backend.engine.llm_gateway import call_llm_json
 from backend.models import (
+    MAX_LOADS,
     ComputedDesign,
     CopilotParseRequest,
     CopilotParseResponse,
@@ -66,6 +67,17 @@ def _new_load(load_type: str, tag: str, name: str, power_kw: float, quantity: in
         id=f"u_{uuid.uuid4().hex[:12]}", tag=tag, name=name, load_type=load_type,  # type: ignore[arg-type]
         power_kw=power_kw, quantity=quantity, **values,
     )
+
+
+def _limit(loads: list[LoadUnit], korean: bool, notes: list[str]) -> None:
+    """Keeps room for the safety circuit that is added when the text has none."""
+    left_out = loads[MAX_LOADS - 1:]
+    if left_out:
+        del loads[MAX_LOADS - 1:]
+        notes.insert(0, (
+            f"프로젝트 하나에 넣을 수 있는 부하 수를 넘어 {len(left_out)}개를 제외했습니다. 설비를 여러 제어반으로 나누세요."
+            if korean else f"{len(left_out)} loads were left out, because there are more than one project can hold. Divide the machine between several panels."
+        ))
 
 
 def _add_missing_safety(loads: list[LoadUnit], settings: ProjectSettings, korean: bool, notes: list[str]) -> None:
@@ -168,6 +180,7 @@ def _project_from_llm(req: CopilotParseRequest, data: dict[str, Any], engine: st
             notes.append(f"{tag}: 값이 올바르지 않아 제외했습니다." if korean else f"{tag}: left out because of invalid values.")
     if not loads:
         return None
+    _limit(loads, korean, notes)
     _add_missing_safety(loads, settings, korean, notes)
     notes.append(
         "언어 모델이 추출한 값입니다. 원문과 대조해 확인하세요." if korean else "These values come from a language model. Compare them with the original text."
@@ -440,6 +453,7 @@ def _parse_offline(req: CopilotParseRequest) -> CopilotParseResponse:
         if assumed:
             note += f" ({', '.join(assumed)} 미기재, 가정값)" if korean else f" ({', '.join(assumed)} not stated, assumed)"
         notes.append(note)
+    _limit(loads, korean, notes)
     _add_missing_safety(loads, settings, korean, notes)
     return CopilotParseResponse(
         suggested_project=_project(req, settings, loads), extracted_notes=notes,

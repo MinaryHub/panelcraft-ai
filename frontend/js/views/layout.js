@@ -3,12 +3,14 @@
 import { api } from "../api.js";
 import { confirmDialog, html, mount, on, onEdit, toast, trustedSvg } from "../dom.js";
 import { getLang, tr, won } from "../i18n.js";
-import { badge, exportButton, nextZoom, panel, showDevice, table, zoomButtons } from "../ui.js";
+import { badge, bindZoom, exportButton, panel, showDevice, table, zoomButtons } from "../ui.js";
 import { can, changeProject, refresh } from "../workspace.js";
 
 const GRID_MM = 10;
+const NUDGE_PAUSE_MS = 600;
+const view = { zoom: 1 };
 let thermal = false;
-let zoom = 1;
+let nudge = null; // the component that the arrow keys move: { tag, x, y, timer }
 
 const zoneName = (zone) =>
   ({ POWER: tr("Power", "강전"), DRIVE: tr("Drives", "드라이브"), CONTROL: tr("Control", "제어"), TERMINAL: tr("Terminals", "단자대") })[zone];
@@ -20,8 +22,11 @@ async function move(tag, x, y) {
   if (problems.length) toast(problems.map((i) => (getLang() === "ko" ? i.message_ko : i.message)).join("\n"), { type: "error" });
 }
 
-/** Drag a component in steps of the grid. Escape or a lost pointer puts it back. */
-function enableDragging(svg, inspector) {
+/**
+ * Drag a component in steps of the grid, or move it with the arrow keys. Escape or a lost pointer puts a dragged
+ * component back.
+ */
+function enableMoving(svg, inspector) {
   const plate = Object.fromEntries(Object.entries(svg.dataset).map(([key, value]) => [key, Number(value)]));
   let drag = null;
 
@@ -30,6 +35,10 @@ function enableDragging(svg, inspector) {
     const left = plate.marginLeft + (plate.plateOffX + x) * plate.scale;
     const top = plate.marginTop + (plate.plateOffY + y) * plate.scale;
     el.setAttribute("transform", `translate(${left.toFixed(1)},${top.toFixed(1)})`);
+  };
+  const limits = (el) => ({ maxX: Math.max(0, plate.plateW - Number(el.dataset.wMm)), maxY: Math.max(0, plate.plateH - Number(el.dataset.hMm)) });
+  const say = (tag, x, y) => {
+    inspector.textContent = `${tag}: X ${x} mm, Y ${y} mm`;
   };
   const snap = (value, max) => Math.min(max, Math.max(0, Math.round(value / GRID_MM) * GRID_MM));
 
@@ -41,7 +50,7 @@ function enableDragging(svg, inspector) {
     const y = Number(el.dataset.yMm);
     drag = {
       el, start: toDrawing(evt), fromX: x, fromY: y, x, y,
-      maxX: Math.max(0, plate.plateW - Number(el.dataset.wMm)), maxY: Math.max(0, plate.plateH - Number(el.dataset.hMm)),
+      ...limits(el),
     };
   });
   svg.addEventListener("pointermove", (evt) => {
@@ -51,7 +60,7 @@ function enableDragging(svg, inspector) {
     drag.y = snap(drag.fromY + (point.y - drag.start.y) / plate.scale, drag.maxY);
     if (Math.hypot(point.x - drag.start.x, point.y - drag.start.y) < 3) [drag.x, drag.y] = [drag.fromX, drag.fromY];
     place(drag.el, drag.x, drag.y);
-    inspector.textContent = `${drag.el.dataset.device}: X ${drag.x} mm, Y ${drag.y} mm`;
+    say(drag.el.dataset.device, drag.x, drag.y);
   });
   const cancel = () => {
     if (drag) place(drag.el, drag.fromX, drag.fromY);
@@ -63,9 +72,39 @@ function enableDragging(svg, inspector) {
     if (!drag) return;
     const { el, x, y, fromX, fromY } = drag;
     drag = null;
+    el.focus({ preventScroll: true });
     if (x === fromX && y === fromY) showDevice(inspector, el);
     else move(el.dataset.device, x, y);
   });
+
+  // The picture is announced as a group, because its components can be reached one by one.
+  svg.setAttribute("role", "group");
+  for (const el of svg.querySelectorAll(".layout-comp")) {
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("role", "button");
+    el.setAttribute("aria-label", `${el.dataset.device} ${el.dataset.desc}`);
+  }
+  on(svg, "keydown", ".layout-comp", (el, evt) => {
+    const [dx, dy] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[evt.key] || [];
+    if (dx === undefined || drag || evt.altKey || evt.ctrlKey || evt.metaKey) return;
+    evt.preventDefault();
+    const tag = el.dataset.device;
+    const from = nudge?.tag === tag ? nudge : { x: Number(el.dataset.xMm), y: Number(el.dataset.yMm) };
+    const { maxX, maxY } = limits(el);
+    const distance = evt.shiftKey ? 5 * GRID_MM : GRID_MM;
+    if (nudge?.tag === tag) clearTimeout(nudge.timer);
+    nudge = { tag, x: snap(from.x + dx * distance, maxX), y: snap(from.y + dy * distance, maxY) };
+    place(el, nudge.x, nudge.y);
+    say(tag, nudge.x, nudge.y);
+    const { x, y } = nudge;
+    nudge.timer = setTimeout(() => {
+      nudge = null;
+      move(tag, x, y);
+    }, NUDGE_PAUSE_MS);
+  });
+  // The drawing was rendered again while the keys are still in use.
+  const moving = nudge && svg.querySelector(`[data-device="${CSS.escape(nudge.tag)}"]`);
+  if (moving) place(moving, nudge.x, nudge.y);
 }
 
 function componentRow(c, plate, editable) {
@@ -84,6 +123,8 @@ export function renderLayout(container, design) {
   const korean = getLang() === "ko";
   const moved = Object.keys(project.layout_overrides).length;
 
+  const focused = container.contains(document.activeElement) && document.activeElement.closest(".layout-comp")?.dataset.device;
+
   const root = mount(container, html`
     ${panel({
       title: tr("Mounting plate", "중판 배치"),
@@ -96,7 +137,7 @@ export function renderLayout(container, design) {
           <button type="button" class="btn btn-secondary btn-sm" data-thermal="" aria-pressed="${!thermal}">${tr("Zones", "구역")}</button>
           <button type="button" class="btn btn-secondary btn-sm" data-thermal="1" aria-pressed="${thermal}">${tr("Heat", "발열")}</button>
         </span>
-        ${zoomButtons(zoom)}
+        ${zoomButtons(view.zoom)}
         ${editable && moved > 0 && html`<button type="button" class="btn btn-secondary btn-sm" data-action="reset">${tr("Automatic layout", "자동 배치로 되돌리기")}</button>`}
         ${exportButton("layout_svg", "SVG", { params: thermal ? { thermal: true } : {} })}
         ${exportButton("layout_dxf", "DXF 1:1", { primary: true })}`,
@@ -105,7 +146,7 @@ export function renderLayout(container, design) {
           ? html`<ul class="issues">${layout.layout_issues.map((i) => html`<li>${badge(i.severity, i.code)} ${korean ? i.message_ko : i.message}</li>`)}</ul>`
           : html`<p class="ok-line">✓ ${tr("No collisions. Plate limits and clearances are kept.", "충돌이 없고 중판 경계와 이격거리를 만족합니다.")}</p>`}
         <p class="inspector" id="layoutDevice" aria-live="polite">${editable
-          ? tr("Drag a component to move it, or enter its position in the table below.", "기기를 끌어서 옮기거나 아래 표에 좌표를 입력하세요.")
+          ? tr("Drag a component, move it with the arrow keys, or enter its position in the table below.", "기기를 끌거나 화살표 키로 옮기세요. 아래 표에 좌표를 입력해도 됩니다.")
           : tr("Select a component to see its data.", "기기를 선택하면 정보를 표시합니다.")}</p>
         <div class="drawing" data-scroll="plate" tabindex="0">${trustedSvg(thermal ? layout.svg_thermal : layout.svg)}</div>`,
     })}
@@ -134,18 +175,15 @@ export function renderLayout(container, design) {
 
   const svg = root.querySelector(".drawing svg");
   const inspector = root.querySelector("#layoutDevice");
-  svg.style.width = `${zoom * 100}%`;
+  bindZoom(root, view);
   if (editable) {
     svg.classList.add("editable");
-    enableDragging(svg, inspector);
+    enableMoving(svg, inspector);
+    if (focused) svg.querySelector(`[data-device="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   } else {
     on(svg, "click", ".layout-comp", (el) => showDevice(inspector, el));
   }
 
-  on(root, "click", "[data-zoom]", (el) => {
-    zoom = nextZoom(zoom, Number(el.dataset.zoom));
-    refresh();
-  });
   on(root, "click", "[data-thermal]", (el) => {
     thermal = Boolean(el.dataset.thermal);
     refresh();

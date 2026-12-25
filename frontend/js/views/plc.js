@@ -7,7 +7,8 @@ import { exportButton, panel, table } from "../ui.js";
 
 const TYPES = ["DI", "DO", "AI", "AO"];
 const filter = { type: "", text: "" };
-let interlock = { projectId: "", text: "", result: null };
+const interlocks = new Map(); // project id -> { text, result }
+let interlock;
 
 const EXAMPLES = [
   {
@@ -100,7 +101,8 @@ function channelTable(channels) {
 
 export function renderPlc(container, design) {
   const { project, plc_channels: channels, plc_st_code: code } = design;
-  if (interlock.projectId !== project.id) interlock = { projectId: project.id, text: "", result: null };
+  if (!interlocks.has(project.id)) interlocks.set(project.id, { text: "", result: null });
+  interlock = interlocks.get(project.id);
   const count = (type) => channels.filter((c) => c.io_type === type).length;
 
   const root = mount(container, html`

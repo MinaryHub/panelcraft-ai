@@ -19,6 +19,7 @@ from backend import config
 from backend.api import auth_routes, project_routes, system_routes, workspace_routes
 from backend.auth import jwt_secret
 from backend.db import close_pool
+from backend.models import TooManyLoadsError
 from backend.storage import ConflictError, init_db
 from backend.version import get_app_version
 
@@ -115,20 +116,24 @@ def create_app() -> FastAPI:
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
-    application.add_middleware(GZipMiddleware, minimum_size=2048)
+    application.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)
     application.add_middleware(BodySizeLimit)
     if config.cors_origins():
         application.add_middleware(
             CORSMiddleware,
             allow_origins=config.cors_origins(),
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
-            allow_headers=["Authorization", "Content-Type", "If-Match"],
+            allow_headers=["Authorization", "Content-Type", "If-Match", "X-Sheet-Svg"],
             expose_headers=["Content-Disposition", "X-Request-ID"],
         )
 
     @application.exception_handler(ConflictError)
     async def conflict(_request: Request, exc: ConflictError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @application.exception_handler(TooManyLoadsError)
+    async def too_many_loads(_request: Request, exc: TooManyLoadsError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
 
     for module in (system_routes, auth_routes, workspace_routes, project_routes):
         application.include_router(module.router)

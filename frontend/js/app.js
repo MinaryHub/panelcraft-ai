@@ -2,11 +2,14 @@
 
 import { api, getServer, isMobileApp, setToken } from "./api.js";
 import { openAccount, renderServerSetup, renderSignIn } from "./dialogs/account.js";
+import { openShortcuts } from "./dialogs/help.js";
 import { openNewProject } from "./dialogs/newProject.js";
 import { openNewOrganization, openOrganization } from "./dialogs/organization.js";
+import { askDeleteProject, backUpProject, duplicateProject, openProjects } from "./dialogs/projects.js";
 import { openAbout, openAiEngine, openMcp } from "./dialogs/settings.js";
-import { confirmDialog, html, mount, on, onEdit, options, toast, webUrl } from "./dom.js";
+import { html, mount, on, onEdit, options, toast, webUrl } from "./dom.js";
 import { getLang, setLang, tr, wireSize, won } from "./i18n.js";
+import { read, write } from "./storage.js";
 import { EXPORTS, PLCS, VENDORS } from "./ui.js";
 import { renderLayout } from "./views/layout.js";
 import { renderLoads } from "./views/loads.js";
@@ -16,7 +19,7 @@ import { renderSchematic } from "./views/schematic.js";
 import { renderSizing } from "./views/sizing.js";
 import { renderVerify } from "./views/verify.js";
 import {
-  can, createProject, deleteProject, editProject, exportFile, invalidate, isPlatformAdmin, newProjectId, onChange, openProject, openTenant, refresh, state, tenant,
+  can, canStep, editProject, exportFile, invalidate, isPlatformAdmin, onChange, openProject, openTenant, refresh, state, step, tenant,
 } from "./workspace.js";
 
 const TABS = {
@@ -28,9 +31,13 @@ const TABS = {
   verify: { render: renderVerify, name: () => tr("Design checks", "설계 검증") },
   revisions: { render: renderRevisions, name: () => tr("Revisions", "리비전") },
 };
+const LAST_PROJECT = "panelcraft_project";
+const WELCOMED = "panelcraft_welcomed";
+const THEME = "panelcraft_theme";
 const page = document.getElementById("app");
 let tab = "loads";
 let update = null;
+let found = ""; // data-key of the field that a finding points to
 
 // --- Address: #<project>/<tab> ---
 
@@ -46,12 +53,36 @@ function readAddress() {
 }
 
 function writeAddress() {
-  const address = `#${encodeURIComponent(state.design?.project.id || "")}/${tab}`;
+  const id = state.design?.project.id || "";
+  if (id) write(LAST_PROJECT, id);
+  const address = `#${encodeURIComponent(id)}/${tab}`;
   if (location.hash !== address) history.replaceState(null, "", address);
 }
 
-function openTab(name) {
-  if (tab === name) return;
+/** Show a step, and in it the field with this data-key. */
+function openTab(name, field = "") {
+  if (tab !== name) showTab(name);
+  found = field;
+  const el = markFound();
+  if (!el) return;
+  el.scrollIntoView({ block: "center" });
+  el.focus({ preventScroll: true });
+  setTimeout(() => {
+    if (found !== field) return;
+    found = "";
+    markFound();
+  }, 2500);
+}
+
+/** Also after rendering again, for example when data for the view arrives. */
+function markFound() {
+  document.querySelectorAll(".found").forEach((el) => el.classList.remove("found"));
+  const el = found && document.querySelector(`#view [data-key="${CSS.escape(found)}"]`);
+  if (el) (el.closest("tr, .field") || el).classList.add("found");
+  return el;
+}
+
+function showTab(name) {
   invalidate();
   tab = name;
   history.pushState(null, "", `#${encodeURIComponent(state.design?.project.id || "")}/${tab}`);
@@ -88,6 +119,7 @@ function topbar() {
           : html`<strong>${tenant()?.name}</strong>`}</label>
       <label class="selector"><span>${tr("Project", "프로젝트")}</span>
         <select id="projectSelect" ${!projects.length && "disabled"}>${options(projects.map((p) => [p.id, p.name]), design?.project.id)}</select></label>
+      <button type="button" class="btn btn-secondary btn-sm" data-command="projects">${tr("All projects", "전체 목록")}</button>
       ${can("edit_project") && html`<button type="button" class="btn btn-primary btn-sm" data-command="new-project">+ ${tr("New project", "새 프로젝트")}</button>`}
     </div>
     <div class="topbar-right">
@@ -100,10 +132,19 @@ function topbar() {
         isPlatformAdmin() && command("new-organization", tr("New organization", "새 조직")),
         can("manage_settings") && command("ai-engine", tr("AI engine", "AI 엔진")),
         command("mcp", tr("MCP server", "MCP 서버")),
+        html`<hr /><div class="menu-row"><span>${tr("Colours", "화면 색상")}</span>${themeSwitch()}</div><hr />`,
+        command("shortcuts", tr("Keyboard shortcuts", "단축키")),
         command("about", tr("Version and support", "버전 및 지원")),
       ].filter(Boolean))}
       <button type="button" class="btn btn-secondary btn-sm" data-command="account">${me.user ? me.user.full_name : tr("Local workspace", "로컬 작업공간")}</button>
     </div>`;
+}
+
+function themeSwitch() {
+  const chosen = read(THEME);
+  const button = (value, label) => html`<button type="button" data-theme-choice="${value}" data-key="theme-${value}" aria-pressed="${chosen === value}">${label}</button>`;
+  return html`<span class="lang-switch" role="group">
+    ${button("", tr("System", "시스템"))}${button("light", tr("Light", "밝게"))}${button("dark", tr("Dark", "어둡게"))}</span>`;
 }
 
 function sidebar() {
@@ -131,10 +172,15 @@ function projectHeader({ project }) {
         <label class="selector"><span>${tr("Vendor", "전장 제조사")}</span><select data-quick="preferred_vendor" data-key="quick-vendor">${options(VENDORS, settings.preferred_vendor)}</select></label>
         <label class="selector"><span>PLC</span><select data-quick="plc_vendor" data-key="quick-plc">${options(PLCS, settings.plc_vendor)}</select></label>
       </fieldset>
+      ${can("edit_project") && html`<span class="btn-group">
+        <button type="button" class="btn btn-secondary btn-sm btn-symbol" data-command="undo" data-key="undo" title="${tr("Undo", "실행 취소")} (Ctrl+Z)" aria-label="${tr("Undo", "실행 취소")}" ${!canStep("undo") && "disabled"}>↶</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-symbol" data-command="redo" data-key="redo" title="${tr("Redo", "다시 실행")} (Ctrl+Shift+Z)" aria-label="${tr("Redo", "다시 실행")}" ${!canStep("redo") && "disabled"}>↷</button></span>`}
       ${menu("exportMenu", tr("Export", "내보내기"), EXPORTS().map((e) => e && html`<button type="button" data-export="${e[0]}">${e[1]}</button>`))}
-      ${can("edit_project") && menu("projectMenu", "⋯", [
-        command("duplicate", tr("Duplicate project", "프로젝트 복제")), command("delete", tr("Delete project", "프로젝트 삭제"), true),
-      ], tr("Project menu", "프로젝트 메뉴"))}
+      ${menu("projectMenu", "⋯", [
+        can("edit_project") && command("duplicate", tr("Duplicate project", "프로젝트 복제")),
+        command("backup", tr("Back up as a file", "파일로 백업")),
+        can("edit_project") && command("delete", tr("Delete project", "프로젝트 삭제"), true),
+      ].filter(Boolean), tr("Project menu", "프로젝트 메뉴"))}
     </div>`;
 }
 
@@ -159,6 +205,28 @@ const emptyState = () => html`
     ${can("edit_project") && html`<button type="button" class="btn btn-primary" data-command="new-project">+ ${tr("New project", "새 프로젝트")}</button>`}
   </section>`;
 
+const welcome = () => html`
+  <section class="panel welcome">
+    <div>
+      <h2 class="panel-title">${tr("How PanelCraft AI works", "PanelCraft AI 사용 순서")}</h2>
+      <ol>
+        <li>${tr("Describe the machine or import a load list. Values that were not stated are marked.", "설비 사양을 적거나 부하 목록을 가져옵니다. 원문에 없던 값은 표시됩니다.")}</li>
+        <li>${tr("Correct the loads. Sizing, parts, PLC, schematics and layout follow immediately.", "부하를 고치면 용량, 부품표, PLC, 회로도, 배치가 바로 바뀝니다.")}</li>
+        <li>${tr("Solve the findings of the design checks, create a revision and export the documents.", "설계 검증 결과를 해결하고 리비전을 만든 뒤 산출물을 내보냅니다.")}</li>
+      </ol>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn btn-primary btn-sm" data-command="start-with-specification">${tr("Start with a specification", "사양서로 시작")}</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-command="hide-welcome">${tr("Hide", "닫기")}</button>
+    </div>
+  </section>`;
+
+function nextStep() {
+  const names = Object.keys(TABS);
+  const next = names[names.indexOf(tab) + 1];
+  return next ? html`<button type="button" class="btn btn-secondary" data-tab="${next}">${tr("Next", "다음")}: ${TABS[next].name()} →</button>` : "";
+}
+
 function showFrame() {
   page.innerHTML = html`
     <a class="skip-link" href="#main">${tr("Skip to content", "본문으로 건너뛰기")}</a>
@@ -169,7 +237,9 @@ function showFrame() {
         <div id="updateNotice"></div>
         <div id="projectHeader"></div>
         <div id="summary"></div>
+        <div id="welcome"></div>
         <div id="view"></div>
+        <div id="nextStep"></div>
       </main>
     </div>`.text;
 }
@@ -185,9 +255,12 @@ function render() {
       <a href="${webUrl(update.release_url)}" target="_blank" rel="noopener noreferrer">${tr("Release notes and download", "변경 내용 및 내려받기")}</a></p>` : "");
   mount(document.getElementById("projectHeader"), design ? projectHeader(design) : "", "project-header");
   mount(document.getElementById("summary"), design ? summary(design) : "", "summary-strip");
+  mount(document.getElementById("welcome"), can("edit_project") && !read(WELCOMED) ? welcome() : "");
+  mount(document.getElementById("nextStep"), design ? nextStep() : "", "next-step");
   const view = document.getElementById("view");
   if (design) {
     TABS[tab].render(view, design);
+    markFound();
     writeAddress();
   } else mount(view, emptyState());
 }
@@ -212,21 +285,28 @@ const COMMANDS = {
   mcp: openMcp,
   about: openAbout,
   account: () => openAccount(() => start()),
-  duplicate: () => {
-    const { project } = state.design;
-    report(createProject({ ...structuredClone(project), id: newProjectId(), name: `${project.name} (${tr("copy", "사본")})`.slice(0, 200) })
-      .then(() => toast(tr("Project duplicated. You are now working on the copy.", "프로젝트를 복제했습니다. 지금 사본을 편집 중입니다."), { type: "success" })));
-  },
-  delete: async () => {
-    const { project } = state.design;
-    const sure = await confirmDialog({
-      title: tr("Delete project?", "프로젝트를 삭제할까요?"),
-      message: tr(`"${project.name}" and all of its revisions will be deleted permanently.`, `"${project.name}"와(과) 모든 리비전이 영구 삭제됩니다.`),
-      confirm: tr("Delete", "삭제"), cancel: tr("Cancel", "취소"), danger: true,
-    });
-    if (sure) report(deleteProject(project.id).then(() => toast(tr("Project deleted.", "프로젝트를 삭제했습니다."), { type: "success" })));
+  projects: openProjects,
+  duplicate: () => report(duplicateProject(state.design.project)),
+  backup: () => report(backUpProject(state.design.project)),
+  delete: () => report(askDeleteProject(state.design.project)),
+  undo: () => stepBy("undo"),
+  redo: () => stepBy("redo"),
+  shortcuts: openShortcuts,
+  "hide-welcome": () => hideWelcome(),
+  "start-with-specification": () => {
+    hideWelcome();
+    openNewProject();
   },
 };
+
+function hideWelcome() {
+  write(WELCOMED, "1");
+  refresh();
+}
+
+async function stepBy(direction) {
+  if (await step(direction)) toast(direction === "undo" ? tr("Change undone.", "실행을 취소했습니다.") : tr("Change repeated.", "다시 실행했습니다."));
+}
 
 // The listeners are on the document because the frame is rendered again and again.
 on(document.body, "click", "[data-command]", (el) => COMMANDS[el.dataset.command]());
@@ -234,7 +314,13 @@ on(document.body, "click", "[data-export]", (el) => exportFile(el.dataset.export
 on(document.body, "click", "[data-tab]", (el, evt) => {
   if (evt.ctrlKey || evt.metaKey || evt.shiftKey) return; // open in a new window
   evt.preventDefault();
-  openTab(el.dataset.tab);
+  openTab(el.dataset.tab, el.dataset.find);
+});
+on(document.body, "click", "[data-theme-choice]", (el) => {
+  write(THEME, el.dataset.themeChoice);
+  window.dispatchEvent(new CustomEvent("theme-chosen", { detail: el.dataset.themeChoice }));
+  render();
+  document.getElementById("settingsMenu").open = true;
 });
 on(document.body, "click", "[data-lang]", (el) => {
   setLang(el.dataset.lang);
@@ -250,6 +336,7 @@ on(document.body, "change", "#projectSelect", (el) => report(openProject(el.valu
 onEdit(document.body, "[data-quick]", (el) => editProject((p) => (p.settings[el.dataset.quick] = el.value)));
 
 document.addEventListener("click", (evt) => {
+  if (evt.target.closest("[data-theme-choice]")) return; // the menu stays open to compare the colours
   for (const el of document.querySelectorAll(".menu[open]")) {
     if (!el.contains(evt.target) || evt.target.closest(".menu-list")) el.open = false;
   }
@@ -261,6 +348,79 @@ document.addEventListener("keydown", (evt) => {
     open.querySelector("summary").focus();
   }
 });
+
+// --- Keyboard ---
+
+const isTyping = (el) => el.matches("textarea, input:not([type=checkbox], [type=radio], [type=file])");
+
+/** Enter leaves a table cell for the same column of the next row, like in a spreadsheet. */
+function nextRow(el, evt) {
+  const cell = el.closest("td");
+  let row = cell.parentElement;
+  do row = evt.shiftKey ? row.previousElementSibling : row.nextElementSibling;
+  while (row && !row.cells[cell.cellIndex]?.querySelector("input:enabled"));
+  if (!row) return;
+  evt.preventDefault();
+  const field = row.cells[cell.cellIndex].querySelector("input");
+  field.focus();
+  field.select();
+}
+
+document.addEventListener("keydown", (evt) => {
+  if (evt.defaultPrevented || !document.getElementById("view") || document.querySelector("dialog[open]")) return;
+  const el = evt.target;
+  const key = evt.key.toLowerCase();
+  const digit = evt.altKey && !evt.ctrlKey && !evt.metaKey && /^Digit([1-7])$/.exec(evt.code);
+  if (digit && state.design) {
+    evt.preventDefault();
+    openTab(Object.keys(TABS)[digit[1] - 1]);
+  } else if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && (key === "z" || key === "y")) {
+    // In a field with unsaved text the browser takes back the typing.
+    if (isTyping(el) && (el.value !== el.defaultValue || !el.closest(".data-table, .settings-grid"))) return;
+    evt.preventDefault();
+    stepBy(key === "y" || evt.shiftKey ? "redo" : "undo");
+  } else if (evt.key === "?" && !isTyping(el)) {
+    openShortcuts();
+  } else if (evt.key === "Enter" && el.matches(".data-table input.input-inline")) {
+    nextRow(el, evt);
+  }
+});
+
+// --- Files that are dropped on the page ---
+
+const dropTarget = (evt) => evt.target.closest?.("dialog, .panel")?.querySelector("input[type=file]:enabled");
+
+document.addEventListener("dragover", (evt) => {
+  if (!evt.dataTransfer?.types.includes("Files")) return;
+  evt.preventDefault(); // otherwise the browser leaves the page and shows the file
+  evt.dataTransfer.dropEffect = dropTarget(evt) ? "copy" : "none";
+});
+document.addEventListener("drop", (evt) => {
+  if (!evt.dataTransfer?.files.length) return;
+  evt.preventDefault();
+  const input = dropTarget(evt);
+  if (!input) return;
+  const accepted = input.accept.split(",").filter((type) => type.startsWith("."));
+  const files = [...evt.dataTransfer.files];
+  if (accepted.length && !files.every((file) => accepted.some((type) => file.name.toLowerCase().endsWith(type)))) {
+    toast(tr(`Only these files can be used here: ${accepted.join(", ")}`, `여기에는 다음 파일만 넣을 수 있습니다: ${accepted.join(", ")}`), { type: "error" });
+    return;
+  }
+  const chosen = new DataTransfer();
+  for (const file of input.multiple ? files : files.slice(0, 1)) chosen.items.add(file);
+  input.files = chosen.files;
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+// --- Errors nobody expected ---
+
+function reportUnexpected(err) {
+  if (!err) return; // for example an image that could not be loaded
+  toast(tr("Something went wrong. Saved data is safe. Please reload the page if this happens again.",
+    "예기치 않은 오류가 발생했습니다. 저장된 데이터는 안전합니다. 반복되면 페이지를 새로 고치세요."), { type: "error" });
+}
+window.addEventListener("error", (evt) => reportUnexpected(evt.error));
+window.addEventListener("unhandledrejection", (evt) => reportUnexpected(evt.reason));
 window.addEventListener("beforeunload", (evt) => state.saving && evt.preventDefault());
 
 // --- Start ---
@@ -295,12 +455,13 @@ async function start(message = "") {
     [state.version, state.tenants] = await Promise.all([api.version(), api.tenants()]);
     const address = readAddress();
     tab = address.tab;
-    // A link can point to a project of another organization that the user may see.
-    const all = address.project && state.tenants.length > 1 ? await api.projects() : [];
-    const home = all.find((p) => p.id === address.project)?.tenant_id || state.me.user?.tenant_id || state.tenants[0]?.id;
+    // A link, or the last visit, can point to a project of another organization that the user may see.
+    const wanted = address.project || read(LAST_PROJECT);
+    const all = wanted && state.tenants.length > 1 ? await api.projects() : [];
+    const home = all.find((p) => p.id === wanted)?.tenant_id || state.me.user?.tenant_id || state.tenants[0]?.id;
     page.replaceChildren();
     invalidate();
-    await openTenant(home, address.project);
+    await openTenant(home, wanted);
   } catch (err) {
     showStartError(err);
     return;

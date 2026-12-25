@@ -64,6 +64,7 @@ LoadType = Literal[
     "safety_circuit",
 ]
 SafetyLevel = Literal["PLc", "PLd", "PLe"]
+MAX_LOADS = 300
 AssumedField = Literal["power_kw", "quantity", "cable_length_m"]
 RevisionStatus = Literal["Draft", "In Review", "Released"]
 DocumentLanguage = Literal["ko", "en"]
@@ -125,6 +126,10 @@ class ProjectSettings(FiniteModel):
     document_language: DocumentLanguage = Field(default="ko", description="Language of drawings, BOM and PLC comments")
 
 
+class TooManyLoadsError(ValueError):
+    """The project would become larger than a project may be."""
+
+
 class Project(FiniteModel):
     id: Identifier
     tenant_id: str = "TENANT-KBAT"
@@ -132,12 +137,17 @@ class Project(FiniteModel):
     client: Label = "Standard Automation Line"
     description: str = Field(default="", max_length=5000)
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
-    loads: list[LoadUnit] = Field(default_factory=list, max_length=300)
+    loads: list[LoadUnit] = Field(default_factory=list, max_length=MAX_LOADS)
     layout_overrides: dict[str, dict[str, float]] = Field(
         default_factory=dict,
         description="Custom user-dragged 2D mounting plate coordinates {tag: {x_mm, y_mm}}",
     )
     updated_at: str = Field(default_factory=_utc_now)
+
+    def add_loads(self, units: list[LoadUnit]) -> None:
+        if len(self.loads) + len(units) > MAX_LOADS:
+            raise TooManyLoadsError(f"A project can hold at most {MAX_LOADS} loads. Divide the machine between several panels.")
+        self.loads = [*self.loads, *units]
 
 
 class CustomCatalogItem(FiniteModel):

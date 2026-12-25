@@ -21,6 +21,7 @@ const KOREAN = [
   // Projects
   [/^Organization not found\.$/, "조직을 찾을 수 없습니다."],
   [/^Project not found\.$/, "프로젝트를 찾을 수 없습니다."],
+  [/^A project can hold at most (\S+) loads\..*$/, "프로젝트 하나에는 부하를 $1개까지 넣을 수 있습니다. 설비를 여러 제어반으로 나누세요."],
   [/^Revision not found\.$/, "리비전을 찾을 수 없습니다."],
   [/^Macro not found\.$|^Custom EPLAN macro not found\.$/, "매크로를 찾을 수 없습니다."],
   [/^Catalog item not found\.$/, "부품을 찾을 수 없습니다."],

@@ -1,16 +1,10 @@
 /** Interface language: the last choice, else the language of the browser. Documents follow the project setting instead. */
 
+import { read, write } from "./storage.js";
+
 const STORAGE_KEY = "panelcraft_lang";
 
-function stored() {
-  try {
-    return localStorage.getItem(STORAGE_KEY);
-  } catch {
-    return null; // storage can be blocked by the browser
-  }
-}
-
-let current = (stored() || navigator.language || "en").startsWith("ko") ? "ko" : "en";
+let current = (read(STORAGE_KEY) || navigator.language || "en").startsWith("ko") ? "ko" : "en";
 document.documentElement.lang = current;
 
 export const getLang = () => current;
@@ -21,11 +15,7 @@ export const tr = (en, ko) => (current === "ko" ? ko : en);
 export function setLang(lang) {
   current = lang === "ko" ? "ko" : "en";
   document.documentElement.lang = current;
-  try {
-    localStorage.setItem(STORAGE_KEY, current);
-  } catch {
-    // The choice then only lasts until the page is closed.
-  }
+  write(STORAGE_KEY, current);
 }
 
 export const loadTypeName = (type) =>

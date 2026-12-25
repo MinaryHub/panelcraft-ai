@@ -45,6 +45,40 @@ function enqueue(task) {
   return result;
 }
 
+// --- Undo and redo: the projects as they were before each change ---
+
+const HISTORY_LIMIT = 50;
+let edits = { id: "", undo: [], redo: [] };
+
+const input = ({ created_at: _created, updated_at: _updated, ...project }) => JSON.stringify(project);
+
+function remember(before, after) {
+  if (input(before) === input(after)) return; // for example new prices in the catalog
+  if (edits.id !== before.id) edits = { id: before.id, undo: [], redo: [] };
+  edits.undo = [...edits.undo, before].slice(-HISTORY_LIMIT);
+  edits.redo = [];
+}
+
+const steps = (direction) => (edits.id === state.design?.project.id ? edits[direction] : []);
+export const canStep = (direction) => can("edit_project") && steps(direction).length > 0;
+
+/** ``direction`` is "undo" or "redo". Resolves to false when there is nothing to do. */
+export async function step(direction) {
+  if (!canStep(direction)) return false;
+  let from;
+  const design = await changeProject(
+    () => {
+      from = steps(direction).at(-1);
+      return from ? api.saveProject(from, state.design.project.updated_at) : null;
+    },
+    (before) => {
+      const opposite = direction === "undo" ? "redo" : "undo";
+      edits = { ...edits, [direction]: edits[direction].slice(0, -1), [opposite]: [...edits[opposite], before] };
+    },
+  );
+  return Boolean(design);
+}
+
 function setDesign(design) {
   state.design = design;
   const index = state.projects.findIndex((p) => p.id === design.project.id);
@@ -56,18 +90,23 @@ function setDesign(design) {
  * Run a request that returns the new design. Resolves to the design, or to null when the request failed;
  * the user has then been told and the view shows the state of the server again.
  */
-export function changeProject(request) {
+export function changeProject(request, record = remember) {
   state.saving += 1;
   notifySaving();
   return enqueue(async () => {
     try {
-      const design = await request(state.design.project.id);
-      if (design) setDesign(design);
+      const before = state.design.project;
+      const design = await request(before.id);
+      if (design) {
+        record(before, design.project);
+        setDesign(design);
+      }
       return design;
     } catch (err) {
       if (err.status === 409) {
         toast(tr("Someone else changed this project. It was reloaded, please repeat your last change.",
           "다른 사용자가 이 프로젝트를 변경했습니다. 최신 내용을 불러왔으니 마지막 변경을 다시 입력하세요."), { type: "error" });
+        edits = { id: "", undo: [], redo: [] }; // going back would remove the other person's change
         setDesign(await api.design(state.design.project.id));
       } else {
         toast(err.message, { type: "error" });
@@ -116,7 +155,7 @@ export async function createProject(project) {
 
 export async function deleteProject(id) {
   await api.deleteProject(id);
-  await openTenant(state.tenantId);
+  await openTenant(state.tenantId, state.design?.project.id);
 }
 
 // --- Data that only some views need ---
@@ -139,6 +178,28 @@ export function resource(name, key, load) {
       if (resources.get(name) === entry) notify();
     });
   return entry.value;
+}
+
+const drawings = new WeakMap();
+
+/** A schematic sheet as SVG: ``undefined`` while loading, ``null`` after an error. The view renders again when it arrives. */
+export function sheetSvg(design, sheet) {
+  if (!drawings.has(design)) drawings.set(design, new Map());
+  const known = drawings.get(design);
+  if (!known.has(sheet)) {
+    known.set(sheet, undefined);
+    api.exportFile(design.project.id, "svg", { sheet })
+      .then(({ blob }) => blob.text())
+      .catch((err) => {
+        toast(err.message, { type: "error" });
+        return null;
+      })
+      .then((svg) => {
+        known.set(sheet, svg);
+        if (state.design === design) notify();
+      });
+  }
+  return known.get(sheet);
 }
 
 /** Load again on the next use. The old data stays visible until then. */

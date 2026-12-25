@@ -1,6 +1,6 @@
 /** Building blocks shared by the views and dialogs. */
 
-import { html, options } from "./dom.js";
+import { html, on, options } from "./dom.js";
 import { tr } from "./i18n.js";
 
 export const VENDORS = ["LS Electric", "Schneider Electric", "Siemens", "Mitsubishi Electric", "ABB", "Fuji Electric", "Omron"].map((v) => [v, v]);
@@ -124,7 +124,33 @@ export const zoomButtons = (zoom) => html`
     <button type="button" class="btn btn-secondary btn-sm" data-zoom="0.25" aria-label="${tr("Zoom in", "확대")}">+</button>
   </span>`;
 
-export const nextZoom = (zoom, step) => (step === 0 ? 1 : Math.min(3, Math.max(0.5, zoom + step)));
+/** Zoom buttons and Ctrl + mouse wheel for the drawing in ``root``. ``view.zoom`` lasts between renderings. */
+export function bindZoom(root, view) {
+  const box = root.querySelector(".drawing");
+  const svg = box.querySelector("svg");
+  if (!svg) return;
+  svg.style.width = `${view.zoom * 100}%`;
+  /** The point (x, y) of the box stays where it is. */
+  const zoomTo = (value, x, y) => {
+    const zoom = Math.min(4, Math.max(0.5, value));
+    const left = ((box.scrollLeft + x) * zoom) / view.zoom - x;
+    const top = ((box.scrollTop + y) * zoom) / view.zoom - y;
+    view.zoom = zoom;
+    svg.style.width = `${zoom * 100}%`;
+    root.querySelector('[data-zoom="0"]').textContent = `${Math.round(zoom * 100)}%`;
+    box.scrollTo(left, top);
+  };
+  on(root, "click", "[data-zoom]", (el) => {
+    const change = Number(el.dataset.zoom);
+    zoomTo(change ? view.zoom + change : 1, box.clientWidth / 2, box.clientHeight / 2);
+  });
+  box.addEventListener("wheel", (evt) => {
+    if (!evt.ctrlKey && !evt.metaKey) return;
+    evt.preventDefault();
+    const { left, top } = box.getBoundingClientRect();
+    zoomTo(view.zoom * Math.exp(-evt.deltaY / 500), evt.clientX - left, evt.clientY - top);
+  }, { passive: false });
+}
 
 /** Message above a drawing about the device that was clicked. */
 export function showDevice(bar, el) {

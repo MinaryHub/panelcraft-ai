@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from backend import config
+from backend.models import MAX_LOADS
 from backend.security import encode_token
 from tests.support import PASSWORD, TEST_DATABASE_URL, ApiTestCase, ServerTestCase
 
@@ -196,6 +197,36 @@ class ProjectApiTest(ApiTestCase):
             with self.subTest(change):
                 body = {**self.project, "loads": [{**self.project["loads"][0], **change}]}
                 self.assertEqual(self.http.post("/api/projects", json=body).status_code, 422)
+
+    def test_a_project_never_grows_beyond_its_limit(self) -> None:
+        unit = next(u for u in self.project["loads"] if u["load_type"] == "motor_inv")
+        full = [{**unit, "id": f"u{i}", "tag": f"M{i}"} for i in range(MAX_LOADS)]
+        self.assertEqual(self.http.post("/api/projects", json={**self.project, "loads": full}).status_code, 200)
+        macro = self.http.get("/api/macros").json()[0]["macro_id"]
+        self.assertEqual(self.http.post(f"{self.base}/macros/{macro}").status_code, 400)
+        file = {"file": ("a.csv", b"Tag,Name,Type,kW\nX,Pump,motor,2.2\n")}
+        self.assertEqual(self.http.post(f"{self.base}/import/loads", files=file, data={"mode": "append"}).status_code, 400)
+        self.assertEqual(len(self.http.get(f"{self.base}/design").json()["project"]["loads"]), MAX_LOADS)
+        self.assertEqual(self.http.post(f"{self.base}/import/loads", files=file, data={"mode": "replace"}).status_code, 200)
+        text = "\n".join("Conveyor inverter 1.5 kW 1 unit" for _ in range(MAX_LOADS + 5))
+        parsed = self.http.post("/api/copilot/parse", json={"prompt": text}).json()
+        self.assertEqual(len(parsed["suggested_project"]["loads"]), MAX_LOADS)
+
+    def test_schematics_can_be_left_out(self) -> None:
+        full = self.http.get(f"{self.base}/design").json()
+        light = self.http.get(f"{self.base}/design", headers={"X-Sheet-Svg": "omit"}).json()
+        self.assertEqual({sheet["svg"] for sheet in light["schematic_sheets"]}, {""})
+        self.assertTrue(all(sheet["svg"] for sheet in self.http.get(f"{self.base}/design").json()["schematic_sheets"]))
+        self.assertEqual({**light, "schematic_sheets": []}, {**full, "schematic_sheets": []})
+
+    def test_a_repeated_design_has_the_current_version(self) -> None:
+        """The same content is not computed twice, but it must carry the time of the last change."""
+        before = self.http.get(f"{self.base}/design").json()["project"]
+        for _ in range(2):
+            stamp = self.http.get(f"{self.base}/design").json()["project"]["updated_at"]
+            saved = self.http.post("/api/projects", json=before, headers={"If-Match": f'"{stamp}"'})
+            self.assertEqual(saved.status_code, 200)
+            self.assertGreater(saved.json()["project"]["updated_at"], stamp)
 
     def test_every_export_format(self) -> None:
         from backend.exporters import EXPORT_FORMATS
