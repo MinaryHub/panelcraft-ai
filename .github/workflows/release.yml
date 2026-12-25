@@ -71,10 +71,15 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        # Macs with Apple silicon refuse a program without any signature, so without a certificate it gets a local one ("-").
+        shell: bash
         run: |
           npm ci
-          npm run ${{ matrix.script }} -- ${{ runner.os == 'macOS' && secrets.MAC_CSC_LINK == '' && '-c.mac.identity=-' || '' }}
+          if [ -z "$CSC_LINK" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD # An empty name counts as a missing file.
+            # Macs with Apple silicon refuse a program without any signature, so it gets a local one ("-").
+            if [ "$RUNNER_OS" = macOS ]; then set -- -c.mac.identity=-; fi
+          fi
+          npm run ${{ matrix.script }} -- "$@"
       - name: Start the finished app
         shell: bash
         run: |
@@ -109,6 +114,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
+          cache-dependency-path: mobile/package-lock.json
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -126,9 +133,11 @@ jobs:
           npm run android:add
           name="PanelCraft-AI-$(cat ../VERSION)-android"
           outputs=android/app/build/outputs
+          # Maven Central limits the requests of the shared runners now and then.
+          build() { for pause in 60 180; do npm run "$@" && return; sleep $pause; done; npm run "$@"; }
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-            npm run android:release -- \
+            build android:release -- \
               "-Pandroid.injected.signing.store.file=$RUNNER_TEMP/release.keystore" \
               "-Pandroid.injected.signing.store.password=$KEYSTORE_PASSWORD" \
               "-Pandroid.injected.signing.key.alias=$KEY_ALIAS" \
@@ -136,7 +145,7 @@ jobs:
             mv $outputs/apk/release/app-release.apk "$name.apk"
             mv $outputs/bundle/release/app-release.aab "$name.aab"
           else
-            npm run android:debug
+            build android:debug
             mv $outputs/apk/debug/app-debug.apk "$name-debug.apk"
           fi
       - uses: actions/upload-artifact@v7
