@@ -5,12 +5,16 @@ Every check is deterministic. Passing them does not replace the review by a qual
 
 from __future__ import annotations
 
+import math
 from collections import Counter
+from collections.abc import Iterable
 from typing import Literal, NamedTuple
 
 from backend.catalog import voltage_matches, wire_label
-from backend.engine.calculator import NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V
+from backend.engine.calculator import NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V, UNCONFIRMED
 from backend.models import (
+    AssumedField,
+    BomItem,
     LayoutIssue,
     LoadCalculationResult,
     PlcChannel,
@@ -75,6 +79,65 @@ class _Checks:
         )
 
 
+def _listed(names: Iterable[str], limit: int = 8) -> str:
+    names = list(names)
+    return ", ".join(names[:limit]) + (f" … (+{len(names) - limit})" if len(names) > limit else "")
+
+
+_FIELD_NAMES: dict[AssumedField, tuple[str, str]] = {
+    "power_kw": ("용량", "power"), "quantity": ("수량", "quantity"), "cable_length_m": ("케이블 길이", "cable length"),
+}
+
+
+def _check_inputs(checks: _Checks, project: Project) -> None:
+    """Input that makes every calculated value worthless when it is missing or wrong."""
+    if not project.loads:
+        checks.add(
+            "INP-001", "ERROR", "DRC", "Project data", "PROJECT",
+            Text("부하가 없음", "부하 목록이 비어 있어 계산 결과에 의미가 없습니다.", "부하를 추가하거나 부하 목록 파일을 가져오세요."),
+            Text("No loads", "The load list is empty, so the calculated results have no meaning.", "Add loads or import a load list."),
+        )
+    for load in project.loads:
+        if load.load_type in POWER_LOADS and load.power_kw <= 0:
+            checks.add(
+                "INP-002", "ERROR", "DRC", "Project data", load.tag,
+                Text("정격 용량 없음", f"{load.name}의 용량이 0 kW입니다. 차단기, 전선, 드라이브 선정이 유효하지 않습니다.", "명판이나 사양서의 정격 용량을 입력하세요."),
+                Text("No rated power", f"The power of {load.name} is 0 kW. Its breaker, cable and drive are not valid.", "Enter the rated power from the nameplate or the specification."),
+            )
+    assumed = [load for load in project.loads if load.assumed]
+    if assumed:
+        values_ko = _listed(f"{load.tag}({', '.join(_FIELD_NAMES[f][0] for f in load.assumed)})" for load in assumed)
+        values_en = _listed(f"{load.tag} ({', '.join(_FIELD_NAMES[f][1] for f in load.assumed)})" for load in assumed)
+        checks.add(
+            "INP-003", "WARNING", "DRC", "Project data", _listed((load.tag for load in assumed), 4),
+            Text(f"확인하지 않은 가정값: 부하 {len(assumed)}개", f"원문에 없어 기본값으로 채운 값입니다: {values_ko}", "부하 목록에 표시된 값을 사양서와 대조해 고치거나, 상세 창에서 확인 처리하세요."),
+            Text(f"Assumed values of {len(assumed)} loads are not confirmed", f"The source did not state these values, so defaults were used: {values_en}", "Compare the marked values with the specification. Correct them, or confirm them in the details of the load."),
+        )
+
+
+def _check_parts(checks: _Checks, bom: list[BomItem]) -> None:
+    """Parts that must not reach purchasing unnoticed."""
+    unconfirmed = [item.part_number for item in bom if item.lifecycle_status == UNCONFIRMED]
+    if unconfirmed:
+        checks.add(
+            "BOM-001", "WARNING", "DRC", "Purchasing", "BOM",
+            Text(f"확인이 필요한 품번 {len(unconfirmed)}건", f"정격에 맞춰 만든 품번이라 제조사 자료와 대조해야 합니다: {_listed(unconfirmed)}", "발주 전에 제조사에서 품번을 확인하거나, 확인된 품번을 사내 부품으로 등록하세요."),
+            Text(f"{len(unconfirmed)} part numbers have to be confirmed", f"These numbers were composed from the rating and have to be compared with the manufacturer's data: {_listed(unconfirmed)}", "Confirm them with the manufacturer before ordering, or import confirmed numbers as company parts."),
+        )
+    unpriced = [item.part_number for item in bom if item.unit_price_krw <= 0 and item.part_number != "-"]
+    if unpriced:
+        checks.add(
+            "BOM-002", "WARNING", "DRC", "Purchasing", "BOM",
+            Text(f"단가가 없는 품목 {len(unpriced)}건", f"합계 금액에 포함되지 않았습니다: {_listed(unpriced)}", "사내 부품에 단가를 등록한 뒤 견적 금액을 확정하세요."),
+            Text(f"{len(unpriced)} items have no price", f"The total does not include them: {_listed(unpriced)}", "Add the prices to the company parts before you use the total in a quotation."),
+        )
+    checks.add(
+        "BOM-003", "INFO", "DRC", "Purchasing", "BOM",
+        Text("부품표에 없는 자재", "DIN 레일, 배선 덕트, 접지 바, 명판, 압착단자, 도어 조작기기(주 스위치 핸들, 램프, 누름버튼), HMI, PLC 커넥터와 통신 케이블, 현장 케이블은 자동으로 산출하지 않습니다.", "제작 도면을 확정한 뒤 견적서와 발주서에 추가하세요."),
+        Text("Material that is not in the list", "DIN rails, wiring ducts, earth bars, nameplates, ferrules, door devices (main switch handle, lamps, push buttons), HMI, PLC connectors, communication and field cables are not calculated.", "Add them to the quotation and the order once the panel drawings are final."),
+    )
+
+
 def _check_tags(checks: _Checks, project: Project) -> None:
     for tag, count in Counter(load.tag.strip().upper() for load in project.loads).items():
         if count > 1:
@@ -100,6 +163,17 @@ def _check_safety(checks: _Checks, project: Project) -> None:
             "SAF-002", "WARNING", "SAFETY", "ISO 13849-1 / IEC 61800-5-2", low[0].tag,
             Text("서보 축의 안전 등급 확인 필요", "서보 축이 있는 설비에 PLc 이하의 안전 회로가 지정되었습니다.", "위험성 평가에서 PLd 이상이 요구되면 등급을 올리고 이중화 STO를 연결하세요."),
             Text("Check the safety level for the servo axes", "The machine has servo axes but its safety circuit is rated PLc or lower.", "If the risk assessment asks for PLd or higher, raise the level and wire the dual-channel STO inputs."),
+        )
+
+
+def _check_safety_level(checks: _Checks, project: Project) -> None:
+    circuits = [load for load in project.loads if load.load_type == "safety_circuit"]
+    if circuits:
+        levels = ", ".join(sorted({load.safety_level or "PLd" for load in circuits}))
+        checks.add(
+            "SAF-003", "INFO", "SAFETY", "ISO 13849-1 / ISO 13849-2", circuits[0].tag,
+            Text(f"달성 성능 등급({levels})은 별도 검증 필요", "목표 등급에 맞는 회로 구성을 제안할 뿐, MTTFd, DCavg, CCF로 달성 등급을 계산하지 않습니다.", "위험성 평가로 요구 등급을 정하고 SISTEMA 같은 도구로 안전 기능마다 계산하세요."),
+            Text(f"The achieved performance level ({levels}) needs its own proof", "The circuit follows the target level, but the level is not calculated from MTTFd, DCavg and CCF.", "Set the required level with a risk assessment and calculate each safety function, for example with SISTEMA."),
         )
 
 
@@ -164,7 +238,10 @@ def _check_circuits(checks: _Checks, project: Project, summary: PowerSummary, ca
             )
 
 
-def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary) -> None:
+MAGNETIC_TRIP = 10  # times the rated current, typical for thermal-magnetic breakers
+
+
+def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult]) -> None:
     standard = "IEC 60909-0 / IEC 60947-2"
 
     def breaking(tag: str, part: str, icu_ka: int, fault_ka: float) -> None:
@@ -192,6 +269,22 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary)
                 Text("주·분기 차단기 선택성 부족", f"주 차단기 {branch.upstream_rating_a} A와 분기 {branch.downstream_rating_a} A의 정격비가 {branch.selectivity_ratio}입니다. 분기 사고에 주 차단기도 함께 트립할 수 있습니다.", "주 차단기 정격이나 지연 트립을 조정하고 제조사 선택성 표를 확인하세요."),
                 Text("Poor selectivity", f"The rating ratio between the main breaker ({branch.upstream_rating_a} A) and this branch ({branch.downstream_rating_a} A) is {branch.selectivity_ratio}. A branch fault may trip the main breaker as well.", "Adjust the main rating or its trip delay, and check the vendor's selectivity table."),
             )
+        if branch.ik1_end_a is not None and branch.ik1_end_a < MAGNETIC_TRIP * branch.downstream_rating_a:
+            trip = MAGNETIC_TRIP * branch.downstream_rating_a
+            checks.add(
+                "ERC-010", "WARNING", "SAFETY", "IEC 60364-4-41 §411.3.2 / IEC 60204-1 §18.2", branch.tag,
+                Text("지락 시 순시 차단이 보장되지 않음", f"부하 측 최소 지락전류 약 {branch.ik1_end_a:.0f} A가 차단기 순시 동작 추정값 {trip} A(10 × In)보다 작습니다.", "전선을 굵게 하거나 누전차단기를 적용하고, 실제 트립 곡선으로 차단 시간을 확인하세요."),
+                Text("Instant disconnection of an earth fault is not certain", f"The lowest earth fault current at the load is about {branch.ik1_end_a:.0f} A, below the estimated magnetic trip of the breaker at {trip} A (10 × In).", "Use a larger conductor or a residual current device, and check the disconnection time with the real trip curve."),
+            )
+    # Adiabatic check with a trip after 10 ms that does not limit the current, k = 115 (copper, PVC).
+    area = {calc.tag: calc.wire_sq * calc.wire_parallel for calc in calcs}
+    thin = [b.tag for b in summary.selectivity_checks if b.ik3_branch_ka * 1000.0 * math.sqrt(0.01) / 115.0 > area.get(b.tag, math.inf)]
+    if thin:
+        checks.add(
+            "ERC-011", "INFO", "ERC", "IEC 60364-4-43 §434.5.2", _listed(thin, 4),
+            Text(f"전선 단락 내량 확인 필요: 회로 {len(thin)}개", f"차단기가 전류를 제한하지 않고 10 ms에 끊는다고 가정하면 전선이 가늡니다: {_listed(thin)}", "차단기 제조사의 I²t 곡선이 전선의 k²S² 이하인지 확인하세요."),
+            Text(f"Check the short-circuit rating of the conductors in {len(thin)} circuits", f"They are too thin for a breaker that trips after 10 ms without limiting the current: {_listed(thin)}", "Check that the I²t curve of the breaker stays below k²S² of the conductor."),
+        )
     if project.settings.standard_profile == "UL 508A":
         sccr = summary.panel_sccr_ka
         shown_ko = f"표시된 {sccr} kA는 차단기 정격 중 최솟값입니다." if sccr else "차단용량을 알 수 없는 차단기가 있어 최솟값을 표시할 수 없습니다."
@@ -285,17 +378,20 @@ def _check_layout(checks: _Checks, issues: list[LayoutIssue]) -> None:
 
 def run_design_verification(
     project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult],
-    plc_modules: list[PlcModule], plc_channels: list[PlcChannel], layout_issues: list[LayoutIssue],
+    plc_modules: list[PlcModule], plc_channels: list[PlcChannel], layout_issues: list[LayoutIssue], bom: list[BomItem],
 ) -> list[RuleCheckItem]:
     checks = _Checks()
+    _check_inputs(checks, project)
     _check_layout(checks, layout_issues)
     _check_tags(checks, project)
     _check_safety(checks, project)
+    _check_safety_level(checks, project)
     _check_supply(checks, project, summary)
     _check_circuits(checks, project, summary, calcs)
-    _check_fault_level(checks, project, summary)
+    _check_fault_level(checks, project, summary, calcs)
     _check_plc(checks, project, plc_modules, plc_channels)
     _check_thermal(checks, project, summary)
+    _check_parts(checks, bom)
     _advise(checks, project)
     severity_order = {"ERROR": 0, "WARNING": 1, "INFO": 2}
     checks.items.sort(key=lambda item: severity_order[item.severity])

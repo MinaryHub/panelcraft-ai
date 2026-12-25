@@ -23,6 +23,7 @@ from backend.exporters import (
     export_schedules_xlsx,
     export_terminals_csv,
 )
+from backend.importers import parse_loads_file
 from backend.models import ComputedDesign, CopilotParseRequest, PlcVendor, PowerSystem, VendorProfile
 from backend.pipeline import compute_full_design
 from backend.seeds import demo_projects
@@ -162,6 +163,42 @@ class SelectionTest(unittest.TestCase):
     def test_terminals_for_every_unit(self) -> None:
         design = compute(load("P", "motor_dol", power_kw=2.2, quantity=5), load("S", "safety_circuit"))
         self.assertEqual(sum(1 for t in design.terminals if t.strip == "-X1"), 5 * 4)
+
+
+class InputTest(unittest.TestCase):
+    def test_missing_input_is_an_error(self) -> None:
+        self.assertIn("INP-001", rules(compute()))
+        self.assertIn("INP-002", rules(compute(load("M1", "motor_dol", power_kw=0))))
+        self.assertFalse({"INP-001", "INP-002"} & rules(compute(*STANDARD_LOADS)))
+
+    def test_assumed_values_are_marked_until_they_are_confirmed(self) -> None:
+        text = "Conveyor inverter 1.5 kW 4 units with 30 m cable\npump\n2 e-stops"
+        loads = parse_nl_spec(CopilotParseRequest(prompt=text)).suggested_project.loads
+        marks = {unit.load_type: unit.assumed for unit in loads}
+        self.assertEqual(marks["motor_inv"], [])
+        self.assertEqual(marks["motor_dol"], ["power_kw", "quantity", "cable_length_m"])
+        self.assertIn("INP-003", rules(compute(*loads), "WARNING"))
+        for unit in loads:
+            unit.assumed = []
+        self.assertNotIn("INP-003", rules(compute(*loads), "WARNING"))
+
+        units, _, _ = parse_loads_file("a.csv", b"Tag,Name,Type,kW,Qty,Cable\nA,Pump,motor,2.2,1,20\nB,Fan,motor,,,\n")
+        self.assertEqual([unit.assumed for unit in units], [[], ["power_kw", "quantity", "cable_length_m"]])
+
+    def test_earth_fault_at_the_end_of_a_long_cable(self) -> None:
+        def result(kind: str, length: float) -> tuple[float | None, bool]:
+            design = compute(load("M1", kind, power_kw=2.2, cable_length_m=length))
+            return design.power_summary.selectivity_checks[0].ik1_end_a, "ERC-010" in rules(design, "WARNING")
+
+        near, far, drive = result("motor_dol", 10), result("motor_dol", 400), result("motor_inv", 400)
+        assert near[0] and far[0]
+        self.assertGreater(near[0], far[0] * 4)
+        self.assertEqual((near[1], far[1], drive), (False, True, (None, False)))
+
+    def test_parts_without_a_confirmed_number_are_reported(self) -> None:
+        design = compute(*STANDARD_LOADS)
+        self.assertIn("BOM-001", rules(design, "WARNING"))
+        self.assertIn("BOM-003", rules(design, "INFO"))
 
 
 class ProgramTest(unittest.TestCase):

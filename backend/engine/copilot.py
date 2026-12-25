@@ -149,11 +149,14 @@ def _project_from_llm(req: CopilotParseRequest, data: dict[str, Any], engine: st
         copy = 2
         while tag.upper() in used:
             tag, copy = f"{base}_{copy}", copy + 1
+        _, _, default_kw, _ = _DEFAULTS[load_type]
+        stated = {"power_kw": load_type in DC_LOADS or item.get("power_kw"), "quantity": item.get("quantity"), "cable_length_m": item.get("cable_length_m")}
         try:
             loads.append(
                 _new_load(
-                    load_type, tag, str(item.get("name") or tag)[:200], float(item.get("power_kw") or 0), int(item.get("quantity") or 1),
+                    load_type, tag, str(item.get("name") or tag)[:200], float(item.get("power_kw") or default_kw), int(item.get("quantity") or 1),
                     settings,
+                    assumed=[name for name, value in stated.items() if not value],
                     voltage=None if load_type in DC_LOADS else item.get("voltage"),
                     phases=None if load_type in DC_LOADS else item.get("phases"),
                     cable_length_m=item.get("cable_length_m"),
@@ -403,23 +406,29 @@ def _parse_offline(req: CopilotParseRequest) -> CopilotParseResponse:
         if number > 1:
             name += f" #{number}"
         assumed = []
+        fields = []
         if kind not in DC_LOADS:
             wanted += 1
             known += item.power_kw is not None
             if item.power_kw is None:
                 assumed.append("용량" if korean else "power")
+                fields.append("power_kw")
         wanted += 1
         known += item.quantity is not None
         if item.quantity is None:
             assumed.append("수량" if korean else "quantity")
+            fields.append("quantity")
         power = default_kw if item.power_kw is None else item.power_kw
         quantity = item.quantity or default_quantity
         cable = re.search(r"(\d{1,4})\s*m(?![a-z\d²])", clause)
+        cable_m = float(cable.group(1)) if cable else 0.0
+        if not cable_m:
+            fields.append("cable_length_m")
         level = re.search(r"pl\s*[-=]?\s*([cde])(?![a-z])", clause)
         try:
             load = _new_load(
                 kind, f"{_TAG_PREFIX[kind]}_{number:02d}", name, power, quantity, settings,
-                cable_length_m=float(cable.group(1)) if cable and int(cable.group(1)) else None,
+                assumed=fields, cable_length_m=cable_m or None,
                 safety_level=(f"PL{level.group(1)}" if level else "PLd") if kind == "safety_circuit" else None,
             )
         except ValidationError:

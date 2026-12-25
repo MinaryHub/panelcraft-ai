@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import sqlite3
 import unittest
@@ -241,14 +242,59 @@ class ProjectApiTest(ApiTestCase):
         self.http.post("/api/projects", json={**current, "loads": without_safety})
         unsafe = self.http.post(f"{self.base}/revisions", json={"version_tag": "Rev.B"}).json()
         self.assertGreater(unsafe["error_count"], 0)
-        self.assertEqual(self.http.patch(f"{self.base}/revisions/{unsafe['id']}/status", json={"status": "Released"}).status_code, 409)
-        self.assertEqual(self.http.patch(f"{self.base}/revisions/{rev}/status", json={"status": "Released"}).status_code, 200)
+        status = f"{self.base}/revisions/{unsafe['id']}/status"
+        self.assertEqual(self.http.patch(status, json={"status": "Released"}).status_code, 409)
+        self.assertEqual(self.http.patch(status, json={"status": "Released", "release_reason": "too short"}).status_code, 409)
+        reason = {"status": "Released", "release_reason": "Emergency stop is part of the machine"}
+        excepted = self.http.patch(status, json=reason).json()
+        self.assertEqual(excepted["release_reason"], reason["release_reason"])
+        self.assertTrue(excepted["released_by"] and excepted["released_at"])
+        withdrawn = self.http.patch(status, json={"status": "Draft"}).json()
+        self.assertEqual((withdrawn["release_reason"], withdrawn["released_by"], withdrawn["released_at"]), ("", "", ""))
+        released = self.http.patch(f"{self.base}/revisions/{rev}/status", json={"status": "Released"}).json()
+        self.assertEqual((released["status"], released["release_reason"]), ("Released", ""))
         diff = self.http.get(f"{self.base}/revisions/diff", params={"base_id": rev, "target_id": unsafe["id"]})
         self.assertEqual(diff.status_code, 200)
         restored = self.http.post(f"{self.base}/revisions/{rev}/restore").json()["project"]
         self.assertEqual(len(restored["loads"]), len(current["loads"]))
         self.assertEqual(self.http.delete(self.base).status_code, 200)
         self.assertEqual(self.http.get(f"{self.base}/design").status_code, 404)
+
+    def test_a_revision_keeps_its_documents(self) -> None:
+        photo = {"manufacturer": "", "part_number": ""}
+        design = self.http.get(f"{self.base}/design").json()
+        photo = {key: design["bom"][0][key] for key in photo}
+        old, new = b"\xff\xd8\xffold", b"\xff\xd8\xffnew"
+        self.http.post("/api/parts/photos", data=photo, files={"file": ("a.jpg", old)})
+        reason = "Tested as a complete unit <b>"
+        body = {"version_tag": "Rev A/1", "status": "Released", "release_reason": reason}
+        without_safety = [unit for unit in design["project"]["loads"] if unit["load_type"] != "safety_circuit"]
+        self.http.post("/api/projects", json={**design["project"], "loads": without_safety})
+        revision = self.http.post(f"{self.base}/revisions", json=body).json()
+        self.assertTrue(revision["has_documents"])
+
+        def export(fmt: str, **params):
+            return self.http.get(f"{self.base}/export/{fmt}", params={"revision_id": revision["id"], **params})
+
+        before = {fmt: export(fmt).content for fmt in ("dossier_html", "bom_csv", "dxf", "layout_dxf", "svg", "plc_st", "plcopen_xml", "eplan_aml", "fat_md")}
+        # Everything that the documents depend on changes afterwards.
+        self.http.post("/api/projects", json={**design["project"], "loads": without_safety[:1], "name": "Another name"})
+        self.http.post("/api/parts/photos", data=photo, files={"file": ("a.jpg", new)})
+        for fmt, content in before.items():
+            with self.subTest(fmt):
+                answer = export(fmt)
+                self.assertEqual(answer.content, content)
+                self.assertIn(b"Tested as a complete unit", content)
+                self.assertIn("Rev_A_1", answer.headers["content-disposition"])
+        report = before["dossier_html"].decode()
+        self.assertIn(base64.b64encode(old).decode(), report)
+        self.assertNotIn("unit <b>", report)
+        self.assertNotIn("Tested as", self.http.get(f"{self.base}/export/dossier_html").text)
+        with zipfile.ZipFile(io.BytesIO(export("package_zip").content)) as archive:
+            self.assertEqual(archive.read(next(n for n in archive.namelist() if n.endswith("Report.html"))), before["dossier_html"])
+        self.assertEqual(len(self.http.get("/api/parts/photos").json()), 1)
+        self.assertEqual(self.http.delete(self.base).status_code, 200)
+        self.assertEqual(len(self.http.get("/api/parts/photos").json()), 1)
 
     def test_layout_move_rejects_unknown_components(self) -> None:
         good = {"positions": {"-F0": {"x_mm": 300, "y_mm": 200}}}
@@ -295,6 +341,8 @@ class UpgradeTest(ApiTestCase):
 
         (revision,) = client.get(f"{url}/revisions").json()
         self.assertEqual(revision["version_tag"], "Rev.A")
+        self.assertFalse(revision["has_documents"])
+        self.assertEqual(client.get(f"{url}/export/bom_csv", params={"revision_id": revision["id"]}).status_code, 409)
         self.assertEqual(client.post(f"{url}/revisions/{revision['id']}/restore").status_code, 200)
 
         tenant = {"tenant_id": project["tenant_id"]}

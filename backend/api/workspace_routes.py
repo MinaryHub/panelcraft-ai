@@ -257,7 +257,8 @@ def part_photo(photo_id: str, principal: CurrentPrincipal) -> Response:
     found = read_part_photo(photo_id, tenant_id=principal.tenant_filter)
     if not found:
         raise HTTPException(404, "Photo not found.")
-    return Response(content=found[1], media_type=found[0])
+    _, media_type, content = found
+    return Response(content=content, media_type=media_type)
 
 
 @router.delete("/parts/photos/{photo_id}")

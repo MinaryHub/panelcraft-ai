@@ -7,7 +7,7 @@ import { openNewOrganization, openOrganization } from "./dialogs/organization.js
 import { openAbout, openAiEngine, openMcp } from "./dialogs/settings.js";
 import { confirmDialog, html, mount, on, onEdit, options, toast, webUrl } from "./dom.js";
 import { getLang, setLang, tr, wireSize, won } from "./i18n.js";
-import { PLCS, VENDORS } from "./ui.js";
+import { EXPORTS, PLCS, VENDORS } from "./ui.js";
 import { renderLayout } from "./views/layout.js";
 import { renderLoads } from "./views/loads.js";
 import { renderPlc } from "./views/plc.js";
@@ -28,27 +28,6 @@ const TABS = {
   verify: { render: renderVerify, name: () => tr("Design checks", "설계 검증") },
   revisions: { render: renderRevisions, name: () => tr("Revisions", "리비전") },
 };
-const EXPORTS = () => [
-  ["package_zip", tr("Complete package (.zip)", "전체 산출물 (.zip)")],
-  ["dossier_html", tr("Engineering report, printable", "설계 계산서 (인쇄용)")],
-  ["schedules_xlsx", tr("All lists (.xlsx)", "전체 목록 (.xlsx)")],
-  null,
-  ["dxf", tr("Schematics (.dxf)", "회로도 (.dxf)")],
-  ["layout_dxf", tr("Mounting plate 1:1 (.dxf)", "중판 배치 1:1 (.dxf)")],
-  ["eplan_aml", "AutomationML (.aml)"],
-  ["eplan_parts_csv", tr("EPLAN parts list (.csv)", "EPLAN 부품 목록 (.csv)")],
-  ["eplan_ema", tr("EPLAN placeholder XML (.ema)", "EPLAN 플레이스홀더 XML (.ema)")],
-  null,
-  ["plc_st", tr("PLC program (.st)", "PLC 프로그램 (.st)")],
-  ["plcopen_xml", "PLCopen XML (.xml)"],
-  null,
-  ["bom_csv", tr("Bill of materials (.csv)", "부품표 (.csv)")],
-  ["io_csv", tr("I/O list (.csv)", "I/O 목록 (.csv)")],
-  ["terminals_csv", tr("Terminals (.csv)", "단자대 (.csv)")],
-  ["wire_labels_csv", tr("Wire and device labels (.csv)", "선번·기기 라벨 (.csv)")],
-  ["fat_md", tr("FAT / SAT checklist (.md)", "FAT / SAT 체크시트 (.md)")],
-];
-
 const page = document.getElementById("app");
 let tab = "loads";
 let update = null;

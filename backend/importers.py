@@ -249,7 +249,8 @@ def parse_loads_file(
             power = 0.0 if load_type in DC_LOADS else 1.5
             if load_type not in DC_LOADS:
                 warnings.append(f"Row {number}: no power given, 1.5 kW assumed. Please check it.")
-        quantity = _number(table.cell(row, "quantity"))
+        quantity, cable = _number(table.cell(row, "quantity")), _number(table.cell(row, "cable"))
+        stated = {"power_kw": load_type in DC_LOADS or table.cell(row, "power"), "quantity": quantity, "cable_length_m": cable}
         volts, phases = _supply_of(load_type, power, table.cell(row, "voltage"), table.cell(row, "phases"), settings)
         tag = table.cell(row, "tag") or f"UNIT_{number - 1:02d}"
         level = re.search(r"PL\s*([CDE])", table.cell(row, "safety").upper())
@@ -259,7 +260,8 @@ def parse_loads_file(
                     id=f"imp_{uuid.uuid4().hex[:12]}", tag=tag, name=name or tag, load_type=load_type,  # type: ignore[arg-type]
                     power_kw=0.0 if load_type in DC_LOADS else power,
                     quantity=1 if quantity is None else round(quantity), voltage=volts, phases=phases,
-                    cable_length_m=_number(table.cell(row, "cable")) or 15.0,
+                    cable_length_m=cable or 15.0,
+                    assumed=[name for name, value in stated.items() if not value],  # type: ignore[misc]
                     power_factor=1.0 if load_type == "heater" else 0.85,
                     efficiency=1.0 if load_type == "heater" else 0.88,
                     safety_level=(f"PL{level.group(1).lower()}" if level else "PLd") if load_type == "safety_circuit" else None,  # type: ignore[arg-type]

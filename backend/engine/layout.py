@@ -438,7 +438,7 @@ def _render_layout_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {view_w} {view_h}" class="schematic-svg interactive-layout-svg" '
         f'role="img" aria-label="{title}" data-scale="{scale:.6f}" data-margin-left="{left}" data-margin-top="{top}" '
         f'data-plate-off-x="{off_x:.2f}" data-plate-off-y="{off_y:.2f}" data-plate-w="{plate_w}" data-plate-h="{plate_h}">'
-        f'<rect x="0" y="0" width="{view_w}" height="{view_h}" fill="#ffffff"/>' + "\n".join(parts) + "</svg>"
+        f'<rect x="0" y="0" width="{view_w}" height="{view_h}" fill="#ffffff"/>' + "\n".join(parts) + f"<!--status {left} {view_h - 6}--></svg>"
     )
 
 
@@ -487,7 +487,7 @@ def build_panel_layout(
     )
 
 
-def export_layout_dxf(project: Project, layout: PanelLayout) -> str:
+def export_layout_dxf(project: Project, layout: PanelLayout, status: str = "") -> str:
     """Mounting plate in millimetres, 1:1, with the origin at the lower left corner of the enclosure."""
     dxf = DxfDrawing()
     height = float(layout.enclosure_h_mm)
@@ -497,6 +497,7 @@ def export_layout_dxf(project: Project, layout: PanelLayout) -> str:
     dxf.rect(off_x, off_y, layout.plate_w_mm, layout.plate_h_mm, "MOUNTING_PLATE")
     size = f"{layout.enclosure_w_mm}x{layout.enclosure_h_mm}x{layout.enclosure_d_mm} mm"
     dxf.text(off_x + 20, height - 45, f"PANELCRAFT 2D LAYOUT - {project.id} ({size})", 18.0, "TEXT")
+    dxf.text(off_x + 20, -30, status, 14.0, "TEXT")
     for c in layout.components:
         x = off_x + c.x_mm
         y = height - (off_y + c.y_mm + c.h_mm)

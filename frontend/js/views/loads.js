@@ -77,8 +77,11 @@ function editLoad(id, name, value) {
     if (name === "supply") [load.voltage, load.phases] = value.split("/").map(Number);
     else if (name === "load_type") Object.assign(load, typeValues(value, p.settings), { quantity: load.quantity });
     else load[name] = value;
+    load.assumed = load.assumed.filter((field) => field !== name && !(name === "load_type" && field === "power_kw"));
   });
 }
+
+const assumedNames = () => ({ power_kw: tr("power", "용량"), quantity: tr("quantity", "수량"), cable_length_m: tr("cable length", "케이블 길이") });
 
 const PERCENT = "io_spare_ratio";
 
@@ -122,9 +125,12 @@ function openLoadDetails(load) {
         ${ratio("efficiency", tr("Efficiency", "효율"))}
         ${ratio("demand_factor", tr("Demand factor", "수용률"), tr("Share of the rated power in simultaneous use", "동시에 사용하는 정격 용량의 비율"))}
       </div>`}
-      ${field(tr("Notes", "비고"), html`<textarea class="input" name="notes" rows="4" maxlength="2000">${load.notes}</textarea>`)}`,
+      ${field(tr("Notes", "비고"), html`<textarea class="input" name="notes" rows="4" maxlength="2000">${load.notes}</textarea>`)}
+      ${load.assumed.length > 0 && html`<label class="check"><input type="checkbox" name="confirmed" />
+        ${tr(`The assumed values are correct: ${load.assumed.map((f) => assumedNames()[f]).join(", ")}`, `가정값이 맞습니다: ${load.assumed.map((f) => assumedNames()[f]).join(", ")}`)}</label>`}`,
     onSubmit: async ({ form, value }) => {
       const changes = { notes: value("notes") };
+      if (form.elements.confirmed?.checked) changes.assumed = [];
       if (isAc) for (const name of ["power_factor", "efficiency", "demand_factor"]) changes[name] = form.elements[name].valueAsNumber;
       return Boolean(await editProject((p) => Object.assign(p.loads.find((u) => u.id === load.id) || {}, changes)));
     },
@@ -189,8 +195,9 @@ function loadRow(load, calc, settings) {
   const id = load.id;
   const isAc = !DC_TYPES.includes(load.load_type);
   const attributes = (name, label) => html`data-load="${id}" data-field="${name}" data-key="${id}-${name}" aria-label="${load.tag}: ${label}"`;
+  const hint = (name) => load.assumed.includes(name) && html`title="${tr("Assumed, because the source did not state it. Please check.", "원문에 없어 가정한 값입니다. 확인하세요.")}"`;
   const number = (name, label, min, max, step) =>
-    html`<input class="input-inline num" type="number" ${attributes(name, label)} min="${min}" max="${max}" step="${step}" value="${load[name]}" required />`;
+    html`<input class="input-inline num ${load.assumed.includes(name) && "assumed"}" type="number" ${attributes(name, label)} ${hint(name)} min="${min}" max="${max}" step="${step}" value="${load[name]}" required />`;
   const checkbox = (name, label) =>
     html`<label class="check"><input type="checkbox" ${attributes(name, label)} ${load[name] && "checked"} />${label}</label>`;
 

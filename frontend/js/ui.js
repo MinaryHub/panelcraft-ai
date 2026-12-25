@@ -84,10 +84,32 @@ export const exportButton = (format, label, { params, primary } = {}) => html`
   <button type="button" class="btn btn-sm ${primary ? "btn-primary" : "btn-secondary"}" data-export="${format}"
     data-params="${JSON.stringify(params || {})}">${label}</button>`;
 
+/** Every file that can be exported: [format, name]; null separates the groups. */
+export const EXPORTS = () => [
+  ["package_zip", tr("Complete package (.zip)", "전체 산출물 (.zip)")],
+  ["dossier_html", tr("Engineering report, printable", "설계 계산서 (인쇄용)")],
+  ["schedules_xlsx", tr("All lists (.xlsx)", "전체 목록 (.xlsx)")],
+  null,
+  ["dxf", tr("Schematics (.dxf)", "회로도 (.dxf)")],
+  ["layout_dxf", tr("Mounting plate 1:1 (.dxf)", "중판 배치 1:1 (.dxf)")],
+  ["eplan_aml", "AutomationML (.aml)"],
+  ["eplan_parts_csv", tr("EPLAN parts list (.csv)", "EPLAN 부품 목록 (.csv)")],
+  ["eplan_ema", tr("EPLAN placeholder XML (.ema)", "EPLAN 플레이스홀더 XML (.ema)")],
+  null,
+  ["plc_st", tr("PLC program (.st)", "PLC 프로그램 (.st)")],
+  ["plcopen_xml", "PLCopen XML (.xml)"],
+  null,
+  ["bom_csv", tr("Bill of materials (.csv)", "부품표 (.csv)")],
+  ["io_csv", tr("I/O list (.csv)", "I/O 목록 (.csv)")],
+  ["terminals_csv", tr("Terminals (.csv)", "단자대 (.csv)")],
+  ["wire_labels_csv", tr("Wire and device labels (.csv)", "선번·기기 라벨 (.csv)")],
+  ["fat_md", tr("FAT / SAT checklist (.md)", "FAT / SAT 체크시트 (.md)")],
+];
+
 export const badge = (level, text) => html`<span class="sev-badge sev-${level}">${text}</span>`;
 
 export const severityName = (severity) =>
-  ({ ERROR: tr("Error", "오류"), WARNING: tr("Warning", "경고"), INFO: tr("OK", "정상") })[severity];
+  ({ ERROR: tr("Error", "오류"), WARNING: tr("Warning", "경고"), INFO: tr("Note", "참고") })[severity];
 
 export const revisionStatusName = (status) =>
   ({ Draft: tr("Draft", "작성 중"), "In Review": tr("In review", "검토 중"), Released: tr("Released", "승인·배포") })[status];

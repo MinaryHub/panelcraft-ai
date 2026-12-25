@@ -19,7 +19,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from backend.catalog import icu_label, wire_label
-from backend.engine.io_plc import INTERNAL_VARIABLES, PROGRAM_VARIABLES, declared_address, program_body
+from backend.engine.io_plc import INTERNAL_VARIABLES, PROGRAM_VARIABLES, declared_address, program_body, st_comment
 from backend.engine.layout import export_layout_dxf
 from backend.engine.macros import UnknownMacroError, generate_eplan_ema_xml
 from backend.engine.schematic import export_dxf
@@ -44,6 +44,19 @@ class Artifact:
     media_type: str
     content: str | bytes
     inline: bool = False
+
+
+def _file_stem(design: ComputedDesign) -> str:
+    """Project id, and the revision tag for the documents of a stored revision."""
+    tag = re.sub(r"[^\w.-]+", "_", design.revision_tag)
+    return f"{design.project.id}_{tag}" if tag else design.project.id
+
+
+def _with_status(svg: str, design: ComputedDesign) -> str:
+    """The drawings reserve a place for the document status, because it changes after they are drawn."""
+    text = r'<text x="\1" y="\2" font-size="8" fill="#475569" font-family="sans-serif">{}</text>'
+    status = html.escape(design.document_status).replace("\\", "&#92;")
+    return re.sub(r"<!--status (\d+) (\d+)-->", text.format(status), svg)
 
 
 # -- tables ------------------------------------------------------------------------
@@ -119,7 +132,8 @@ def circuit_table(design: ComputedDesign) -> Table:
 
 
 def export_bom_csv(design: ComputedDesign) -> str:
-    return to_csv(bom_table(design))
+    header, rows = bom_table(design)
+    return to_csv((header, [*rows, ["", "", "", "", "", f"DOCUMENT STATUS: {design.document_status}", *[""] * 6]]))
 
 
 def export_io_csv(design: ComputedDesign) -> str:
@@ -152,6 +166,10 @@ def export_schedules_xlsx(design: ComputedDesign) -> bytes:
     tables = {
         "BOM": bom_table(design), "Circuits": circuit_table(design),
         "PLC I-O": io_table(design), "Terminals": terminal_table(design),
+        "Document": (["Item", "Value"], [
+            ["Project", f"{design.project.id} {design.project.name}"], ["Status", design.document_status],
+            ["Created with", f"PanelCraft AI {get_app_version()}"],
+        ]),
     }
     for name, (header, rows) in tables.items():
         sheet = book.create_sheet(name)
@@ -223,7 +241,7 @@ def export_eplan_aml(design: ComputedDesign) -> str:
     hierarchy = ET.SubElement(caex, "InstanceHierarchy", {"Name": f"PanelCraft_{p.id}"})
     panel_attributes = [
         ("ProjectName", p.name, ""), ("Client", p.client, ""), ("StandardProfile", p.settings.standard_profile, ""),
-        ("PowerSystem", p.settings.power_system, ""), ("EnclosurePartNumber", s.enclosure_part, ""),
+        ("PowerSystem", p.settings.power_system, ""), ("DocumentStatus", design.document_status, ""), ("EnclosurePartNumber", s.enclosure_part, ""),
         ("EnclosureDimensions", s.enclosure_size_mm, ""), ("TotalHeatDissipation", s.total_heat_loss_w, "W"),
         ("IEC60909_Ik3Main", s.ik3_main_ka, "kA"), ("IEC60909_PeakIp", s.ip_peak_ka, "kA"),
     ]
@@ -296,6 +314,7 @@ def export_plcopen_xml(design: ComputedDesign) -> str:
     written = _timestamp(p.updated_at)
     ET.SubElement(root, "fileHeader", {
         "companyName": design.tenant_name, "productName": "PanelCraft AI", "productVersion": get_app_version(), "creationDateTime": written,
+        "contentDescription": design.document_status,
     })
     content = ET.SubElement(root, "contentHeader", {"name": p.name, "modificationDateTime": written})
     coordinates = ET.SubElement(content, "coordinateInfo")
@@ -353,6 +372,8 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
         say(f"- **주 차단기**: `{main}` ({s.main_breaker_rating_a} A) | **SMPS**: `{supply}` ({s.smps_capacity_a:g} A)",
             f"- **Main breaker**: `{main}` ({s.main_breaker_rating_a} A) | **24 V supply**: `{supply}` ({s.smps_capacity_a:g} A)"),
         say(f"- **외함 / 냉각**: {enclosure}", f"- **Enclosure / cooling**: {enclosure}"),
+        "",
+        say(f"**문서 상태**: {_md(design.document_status)}", f"**Document status**: {_md(design.document_status)}"),
         "",
         say("검사 기준값은 IEC 60204-1 18장을 따르며, 적용 전 현장 책임자가 확인해야 합니다.",
             "The limits follow IEC 60204-1 clause 18. The person responsible on site has to confirm them before use."),
@@ -499,6 +520,7 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
     return f"""<!DOCTYPE html>
 <html lang="{p.settings.document_language}"><head><meta charset="utf-8"><title>{html.escape(p.name)} — {title}</title><style>{_REPORT_STYLE}</style></head><body>
 <h1>{title}</h1>
+<p><strong>{say("문서 상태", "Document status")}: {html.escape(design.document_status)}</strong></p>
 <p class="note">{note}</p>
 <h2>1. {say("기본 정보", "Panel data")}</h2>{_html_table([say("항목", "Item"), say("값", "Value")], facts)}
 {unresolved}
@@ -506,6 +528,21 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
 <h2>3. {say("부품표", "Bill of materials")} ({design.bom_total_krw:,} KRW)</h2>{_html_table(bom_header, bom, [0, 7, 8] if photos else [0, 6, 7])}{photo_note}
 <h2>4. {say("설계 검증", "Verification")}</h2>{_html_table(check_header, checks)}
 </body></html>"""
+
+
+# -- drawings and program ------------------------------------------------------------
+
+
+def _schematic_dxf(design: ComputedDesign) -> str:
+    return export_dxf(design.project, design.power_summary, design.load_calculations, design.document_status)
+
+
+def _plate_dxf(design: ComputedDesign) -> str:
+    return export_layout_dxf(design.project, design.panel_layout, design.document_status)
+
+
+def export_plc_st(design: ComputedDesign) -> str:
+    return f"(* {st_comment(design.document_status)} *)\n{design.plc_st_code}"
 
 
 # -- registry ----------------------------------------------------------------------
@@ -519,18 +556,18 @@ def export_full_package_zip(
     photos: Optional[Mapping[int, ReportPhoto]] = None,
 ) -> bytes:
     """Every deliverable of the project in one archive."""
-    pid = design.project.id
+    pid = _file_stem(design)
     files: dict[str, str | bytes] = {
         f"EPLAN/{pid}_EPLAN.aml": export_eplan_aml(design),
         f"EPLAN/{pid}_EPLAN_Parts.csv": export_eplan_parts_csv(design),
         f"PLC/{pid}_PLCopen.xml": export_plcopen_xml(design),
-        f"PLC/{pid}_MainControl.st": design.plc_st_code,
+        f"PLC/{pid}_MainControl.st": export_plc_st(design),
         f"PLC/{pid}_IO_Map.csv": export_io_csv(design),
-        f"CAD/{pid}_Schematic_MultiSheet.dxf": export_dxf(design.project, design.power_summary, design.load_calculations),
-        f"CAD/{pid}_MountingPlate_2D.dxf": export_layout_dxf(design.project, design.panel_layout),
-        f"CAD/SVG/{pid}_MountingPlate_2D.svg": design.panel_layout.svg,
-        f"CAD/SVG/{pid}_MountingPlate_Thermal.svg": design.panel_layout.svg_thermal,
-        **{f"CAD/SVG/{pid}_{sheet.code}.svg": sheet.svg for sheet in design.schematic_sheets},
+        f"CAD/{pid}_Schematic_MultiSheet.dxf": _schematic_dxf(design),
+        f"CAD/{pid}_MountingPlate_2D.dxf": _plate_dxf(design),
+        f"CAD/SVG/{pid}_MountingPlate_2D.svg": _with_status(design.panel_layout.svg, design),
+        f"CAD/SVG/{pid}_MountingPlate_Thermal.svg": _with_status(design.panel_layout.svg_thermal, design),
+        **{f"CAD/SVG/{pid}_{sheet.code}.svg": _with_status(sheet.svg, design) for sheet in design.schematic_sheets},
         f"BOM/{pid}_BOM.csv": export_bom_csv(design),
         f"BOM/{pid}_Schedules.xlsx": export_schedules_xlsx(design),
         f"BOM/{pid}_Terminals_Wires.csv": export_terminals_csv(design),
@@ -562,9 +599,9 @@ _FORMATS: dict[str, tuple[str, str, Callable[[ComputedDesign], str | bytes]]] = 
     "eplan_parts_csv": ("_EPLAN_Parts.csv", CSV_TYPE, export_eplan_parts_csv),
     "eplan_aml": ("_EPLAN.aml", XML_TYPE, export_eplan_aml),
     "plcopen_xml": ("_PLCopen.xml", XML_TYPE, export_plcopen_xml),
-    "plc_st": ("_MainControl.st", TEXT_TYPE, lambda d: d.plc_st_code),
-    "dxf": ("_Schematic.dxf", DXF_TYPE, lambda d: export_dxf(d.project, d.power_summary, d.load_calculations)),
-    "layout_dxf": ("_MountingPlate_2D.dxf", DXF_TYPE, lambda d: export_layout_dxf(d.project, d.panel_layout)),
+    "plc_st": ("_MainControl.st", TEXT_TYPE, export_plc_st),
+    "dxf": ("_Schematic.dxf", DXF_TYPE, _schematic_dxf),
+    "layout_dxf": ("_MountingPlate_2D.dxf", DXF_TYPE, _plate_dxf),
     "fat_md": ("_FAT_Checklist.md", "text/markdown; charset=utf-8", export_fat_checklist_md),
 }
 EXPORT_FORMATS = [*_FORMATS, "dossier_html", "layout_svg", "svg", "eplan_ema", "package_zip"]
@@ -582,7 +619,7 @@ def render_artifact(
     photos: Optional[Mapping[int, ReportPhoto]] = None,
 ) -> Artifact:
     """Create one downloadable file. ``sheet``, ``thermal`` and ``macro_file`` select a variant where one exists."""
-    pid = design.project.id
+    pid = _file_stem(design)
     if fmt == "dossier_html":
         report = export_engineering_dossier_html(design, photos)
         return Artifact(f"{pid}_Engineering_Report.html", "text/html; charset=utf-8", report, inline=True)
@@ -592,12 +629,12 @@ def render_artifact(
     if fmt == "layout_svg":
         layout = design.panel_layout
         name = "MountingPlate_Thermal" if thermal else "MountingPlate_2D"
-        return Artifact(f"{pid}_{name}.svg", SVG_TYPE, layout.svg_thermal if thermal else layout.svg)
+        return Artifact(f"{pid}_{name}.svg", SVG_TYPE, _with_status(layout.svg_thermal if thermal else layout.svg, design))
     if fmt == "svg":
         match = next((s for s in design.schematic_sheets if s.sheet_no == sheet), None)
         if match is None:
             raise UnknownFormatError(f"Sheet {sheet} does not exist. The project has {len(design.schematic_sheets)} sheets.")
-        return Artifact(f"{pid}_{match.code}.svg", SVG_TYPE, match.svg)
+        return Artifact(f"{pid}_{match.code}.svg", SVG_TYPE, _with_status(match.svg, design))
     if fmt == "eplan_ema":
         try:
             name, macro_xml = generate_eplan_ema_xml(design.project, design.load_calculations, custom_macros, macro_file)

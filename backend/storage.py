@@ -11,6 +11,7 @@ import secrets
 import threading
 import time
 import uuid
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +19,7 @@ from typing import Any, Optional
 from backend import config
 from backend.db import DatabaseSession, is_postgres_enabled, sqlite_path
 from backend.models import (
+    ComputedDesign,
     CustomCatalogItem,
     CustomEplanMacro,
     LlmConfig,
@@ -164,7 +166,7 @@ _TABLES = (
     CREATE TABLE IF NOT EXISTS part_photos (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL,
-        part_key TEXT NOT NULL,
+        part_key TEXT,
         manufacturer TEXT NOT NULL,
         part_number TEXT NOT NULL,
         media_type TEXT NOT NULL,
@@ -176,6 +178,20 @@ _TABLES = (
         UNIQUE (tenant_id, part_key)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS revision_documents (
+        revision_id TEXT PRIMARY KEY,
+        design {binary} NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS revision_photos (
+        revision_id TEXT NOT NULL,
+        line_no INTEGER NOT NULL,
+        photo_id TEXT NOT NULL,
+        PRIMARY KEY (revision_id, line_no)
+    )
+    """,
 )
 
 # Columns added after the first release: (table, column, definition).
@@ -184,11 +200,15 @@ _ADDED_COLUMNS = (
     ("custom_catalog", "tenant_id", "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"),
     ("users", "is_active", "INTEGER NOT NULL DEFAULT 1"),
     ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("revisions", "release_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("revisions", "released_by", "TEXT NOT NULL DEFAULT ''"),
+    ("revisions", "released_at", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects (tenant_id, updated_at)",
     "CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions (project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_revision_photos ON revision_photos (photo_id)",
     "CREATE INDEX IF NOT EXISTS idx_catalog_tenant ON custom_catalog (tenant_id, category)",
     "CREATE INDEX IF NOT EXISTS idx_macros_tenant ON custom_macros (tenant_id, updated_at)",
     "CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs (tenant_id, created_at)",
@@ -413,7 +433,10 @@ def new_project_id() -> str:
 
 def delete_project(project_id: str, db_path: Optional[Path] = None) -> bool:
     with _connect(db_path) as conn:
+        for table in ("revision_documents", "revision_photos"):
+            conn.execute(f"DELETE FROM {table} WHERE revision_id IN (SELECT id FROM revisions WHERE project_id = ?)", (project_id,))
         conn.execute("DELETE FROM revisions WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM part_photos WHERE part_key IS NULL AND id NOT IN (SELECT photo_id FROM revision_photos)")
         return conn.execute("DELETE FROM projects WHERE id = ?", (project_id,)).rowcount > 0
 
 
@@ -493,16 +516,16 @@ def part_key(manufacturer: str, part_number: str) -> str:
 def list_part_photos(tenant_id: str, db_path: Optional[Path] = None) -> dict[str, PartPhoto]:
     """``part_key`` -> photo, without the pictures themselves."""
     with _connect(db_path) as conn:
-        rows = conn.fetchall(f"SELECT part_key, {_PHOTO_COLUMNS} FROM part_photos WHERE tenant_id = ?", (tenant_id,))
+        rows = conn.fetchall(f"SELECT part_key, {_PHOTO_COLUMNS} FROM part_photos WHERE tenant_id = ? AND part_key IS NOT NULL", (tenant_id,))
     return {row.pop("part_key"): PartPhoto(**row) for row in rows}
 
 
-def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> Optional[tuple[str, bytes]]:
-    """Media type and picture."""
+def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> Optional[tuple[PartPhoto, str, bytes]]:
+    """Description, media type and picture. Also finds a replaced photo that a stored revision still shows."""
     where, params = ("id = ? AND tenant_id = ?", (photo_id, tenant_id)) if tenant_id else ("id = ?", (photo_id,))
     with _connect(db_path) as conn:
-        row = conn.fetchone(f"SELECT media_type, content FROM part_photos WHERE {where}", params)
-    return (row["media_type"], bytes(row["content"])) if row else None
+        row = conn.fetchone(f"SELECT media_type, content, {_PHOTO_COLUMNS} FROM part_photos WHERE {where}", params)
+    return (PartPhoto(**row), row["media_type"], bytes(row["content"])) if row else None
 
 
 def save_part_photo(
@@ -524,7 +547,10 @@ def save_part_photo(
     )
     columns = ("id", "manufacturer", "part_number", "media_type", "content", "shows", "source_page", "added_by", "created_at")
     on_conflict = "UPDATE SET " + ", ".join(f"{c} = excluded.{c}" for c in columns) if replace else "NOTHING"
+    key = part_key(manufacturer, part_number)
     with _connect(db_path) as conn:
+        if replace:
+            _retire_photos(conn, "tenant_id = ? AND part_key = ?", (tenant_id, key))
         cur = conn.execute(
             f"""
             INSERT INTO part_photos (tenant_id, part_key, {", ".join(columns)})
@@ -532,7 +558,7 @@ def save_part_photo(
             ON CONFLICT (tenant_id, part_key) DO {on_conflict}
             """,
             (
-                tenant_id, part_key(manufacturer, part_number), photo.id, photo.manufacturer, photo.part_number, media_type, content,
+                tenant_id, key, photo.id, photo.manufacturer, photo.part_number, media_type, content,
                 shows, source_page, added_by, photo.created_at,
             ),
         )
@@ -540,7 +566,16 @@ def save_part_photo(
 
 
 def delete_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> bool:
-    return _delete_scoped("part_photos", photo_id, tenant_id, db_path)
+    where, params = ("id = ? AND tenant_id = ?", (photo_id, tenant_id)) if tenant_id else ("id = ?", (photo_id,))
+    with _connect(db_path) as conn:
+        return _retire_photos(conn, f"part_key IS NOT NULL AND {where}", params) > 0
+
+
+def _retire_photos(conn: DatabaseSession, where: str, params: tuple[str, ...]) -> int:
+    """Photos that a stored revision shows only lose their part, so that its documents never change."""
+    used = "SELECT photo_id FROM revision_photos"
+    deleted = conn.execute(f"DELETE FROM part_photos WHERE {where} AND id NOT IN ({used})", params).rowcount
+    return deleted + conn.execute(f"UPDATE part_photos SET part_key = NULL WHERE {where}", params).rowcount
 
 
 # --- Settings ---
@@ -608,14 +643,18 @@ def _revision_from_row(row: dict[str, Any]) -> RevisionRecord:
     return RevisionRecord(**{**row, "snapshot_json": json.loads(row.get("snapshot_json") or "{}")})
 
 
+_REVISION_FIELDS = (
+    "id", "project_id", "version_tag", "status", "author", "summary", "created_at", "bom_total_krw", "total_io_points", "error_count",
+    "release_reason", "released_by", "released_at",
+)
 _REVISION_COLUMNS = (
-    "id, project_id, version_tag, status, author, summary, created_at, bom_total_krw, total_io_points, error_count"
+    ", ".join(_REVISION_FIELDS) + ", (SELECT COUNT(*) FROM revision_documents d WHERE d.revision_id = revisions.id) AS has_documents"
 )
 
 
 def get_revision(revision_id: str, db_path: Optional[Path] = None) -> Optional[RevisionRecord]:
     with _connect(db_path) as conn:
-        row = conn.fetchone("SELECT * FROM revisions WHERE id = ?", (revision_id,))
+        row = conn.fetchone(f"SELECT {_REVISION_COLUMNS}, snapshot_json FROM revisions WHERE id = ?", (revision_id,))
     return _revision_from_row(row) if row else None
 
 
@@ -623,7 +662,7 @@ def list_revisions(
     project_id: str, db_path: Optional[Path] = None, include_snapshot: bool = True
 ) -> list[RevisionRecord]:
     """Newest first. Snapshots hold the whole BOM, so leave them out when only listing."""
-    columns = "*" if include_snapshot else _REVISION_COLUMNS
+    columns = f"{_REVISION_COLUMNS}, snapshot_json" if include_snapshot else _REVISION_COLUMNS
     with _connect(db_path) as conn:
         rows = conn.fetchall(
             f"SELECT {columns} FROM revisions WHERE project_id = ? ORDER BY created_at DESC, id", (project_id,)
@@ -631,10 +670,27 @@ def list_revisions(
     return [_revision_from_row(r) for r in rows]
 
 
-def update_revision_status(revision_id: str, status: str, db_path: Optional[Path] = None) -> Optional[RevisionRecord]:
+def update_revision_status(
+    revision_id: str, status: str, db_path: Optional[Path] = None, released_by: str = "", release_reason: str = ""
+) -> Optional[RevisionRecord]:
+    """Withdrawing a release also removes who released it and why."""
+    release = (release_reason, released_by, utc_now()) if status == "Released" else ("", "", "")
     with _connect(db_path) as conn:
-        conn.execute("UPDATE revisions SET status = ? WHERE id = ?", (status, revision_id))
+        conn.execute(
+            "UPDATE revisions SET status = ?, release_reason = ?, released_by = ?, released_at = ? WHERE id = ?",
+            (status, *release, revision_id),
+        )
     return get_revision(revision_id, db_path)
+
+
+def read_revision_documents(revision_id: str, db_path: Optional[Path] = None) -> Optional[tuple[ComputedDesign, dict[int, str]]]:
+    """The design as it was computed for the revision, and the photo id of each BOM line."""
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT design FROM revision_documents WHERE revision_id = ?", (revision_id,))
+        photos = conn.fetchall("SELECT line_no, photo_id FROM revision_photos WHERE revision_id = ?", (revision_id,))
+    if not row:
+        return None
+    return ComputedDesign.model_validate_json(zlib.decompress(bytes(row["design"]))), {p["line_no"]: p["photo_id"] for p in photos}
 
 
 def create_revision(
@@ -648,7 +704,14 @@ def create_revision(
     error_count: int,
     snapshot_json: dict[str, Any],
     db_path: Optional[Path] = None,
+    released_by: str = "",
+    release_reason: str = "",
+    design: Optional[ComputedDesign] = None,
+    photos: Optional[dict[int, str]] = None,
 ) -> RevisionRecord:
+    """``design`` and the photo ids of its BOM lines are stored, so that the documents can be exported unchanged later."""
+    now = utc_now()
+    released = status == "Released"
     rev = RevisionRecord(
         id=_new_id("REV"),
         project_id=project_id,
@@ -656,10 +719,14 @@ def create_revision(
         status=status,  # type: ignore[arg-type]
         author=author,
         summary=summary,
-        created_at=utc_now(),
+        created_at=now,
         bom_total_krw=bom_total_krw,
         total_io_points=total_io_points,
         error_count=error_count,
+        release_reason=release_reason if released else "",
+        released_by=released_by if released else "",
+        released_at=now if released else "",
+        has_documents=design is not None,
         snapshot_json=snapshot_json,
     )
     with _connect(db_path) as conn:
@@ -668,13 +735,16 @@ def create_revision(
         ):
             raise ConflictError(f"Revision '{version_tag}' already exists for this project.")
         conn.execute(
-            f"INSERT INTO revisions ({_REVISION_COLUMNS}, snapshot_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                rev.id, rev.project_id, rev.version_tag, rev.status, rev.author, rev.summary, rev.created_at,
-                rev.bom_total_krw, rev.total_io_points, rev.error_count,
-                json.dumps(rev.snapshot_json, ensure_ascii=False),
-            ),
+            f"INSERT INTO revisions ({', '.join(_REVISION_FIELDS)}, snapshot_json) VALUES ({'?, ' * len(_REVISION_FIELDS)}?)",
+            (*(getattr(rev, name) for name in _REVISION_FIELDS), json.dumps(rev.snapshot_json, ensure_ascii=False)),
         )
+        if design:
+            conn.execute(
+                "INSERT INTO revision_documents (revision_id, design) VALUES (?, ?)",
+                (rev.id, zlib.compress(design.model_dump_json().encode("utf-8"))),
+            )
+            for line_no, photo_id in (photos or {}).items():
+                conn.execute("INSERT INTO revision_photos (revision_id, line_no, photo_id) VALUES (?, ?, ?)", (rev.id, line_no, photo_id))
     return rev
 
 

@@ -43,11 +43,13 @@ from backend.catalog import (
 )
 from backend.engine.devices import PanelDevice, field_conductors, strip_blocks, tag_range
 from backend.engine.fault import (
+    RHO_80C,
     Impedance,
     cable_impedance,
     earth_fault_current_ka,
     fault_current_ka,
     peak_current_ka,
+    protective_conductor_sq,
     transformer_impedance,
 )
 from backend.engine.layout import Placement, place_devices
@@ -707,8 +709,12 @@ class _Sizing:
 
     # -- network -------------------------------------------------------------
 
-    def check_selectivity(self, main: BreakerSpec, source: Impedance, transformer_kva: float) -> list[SelectivityBranchItem]:
+    def check_selectivity(
+        self, main: BreakerSpec, source: Impedance, earth_loop: Impedance, transformer_kva: float
+    ) -> list[SelectivityBranchItem]:
+        """``source`` is the path of a short circuit up to the panel, ``earth_loop`` that of an earth fault."""
         internal: dict[float, Impedance] = {}
+        lengths = {load.id: load.cable_length_m for load in self.project.loads}
         items = []
         for calc in self.calcs:
             if calc.load_type not in POWER_LOADS:
@@ -720,10 +726,14 @@ class _Sizing:
                 ratio = SECONDARY_V / self.sys_v
                 upstream = source.scaled(ratio**2 * (1.0 if self.secondary_three_phase else 2.0))
                 upstream += transformer_impedance(transformer_kva, TRANSFORMER_IMPEDANCE_PCT, SECONDARY_V, 0.8)
-                fault_ka = fault_current_ka(SECONDARY_V, 3 if self.secondary_three_phase else 1, upstream, wiring)
+                volts, phases = SECONDARY_V, 3 if self.secondary_three_phase else 1
+                fault_ka = fault_current_ka(volts, phases, upstream, wiring)
+                loop = upstream  # the secondary side is earthed in the panel
                 upstream_a = main.rated_a / ratio
             else:
-                fault_ka = fault_current_ka(self.sys_v, self.sys_p, source, wiring)
+                volts, phases = self.sys_v, self.sys_p
+                fault_ka = fault_current_ka(volts, phases, source, wiring)
+                loop = earth_loop
                 upstream_a = float(main.rated_a)
             rating_ratio = round(upstream_a / calc.breaker_rating_a, 2)
             status: Literal["TOTAL", "PARTIAL", "NON_SELECTIVE"]
@@ -744,6 +754,10 @@ class _Sizing:
                     downstream_rating_a=calc.breaker_rating_a,
                     downstream_icu_ka=calc.breaker_icu_ka,
                     ik3_branch_ka=fault_ka,
+                    # Behind a drive its electronics switch off, not the breaker.
+                    ik1_end_a=None if calc.drive_part else round(
+                        earth_fault_current_ka(volts, phases, loop, lengths[calc.unit_id], area) * 1000.0
+                    ),
                     selectivity_ratio=rating_ratio,
                     coordination_status=status,
                     breaking_ok=calc.breaker_icu_ka >= fault_ka,
@@ -807,7 +821,9 @@ class _Sizing:
         feeder = cable_impedance(feeder_m, main_wire.sq * main_wire.parallel)
         at_panel = transformer + (feeder if self.sys_p == 3 else feeder.scaled(2.0))
         ik_main = fault_current_ka(self.sys_v, self.sys_p, transformer, feeder)
-        checks = self.check_selectivity(main, at_panel, transformer_kva)
+        area = main_wire.sq * main_wire.parallel
+        earth_loop = transformer + cable_impedance(feeder_m, area, RHO_80C) + cable_impedance(feeder_m, protective_conductor_sq(area), RHO_80C)
+        checks = self.check_selectivity(main, at_panel, earth_loop, transformer_kva)
         counts = {status: sum(1 for c in checks if c.coordination_status == status) for status in ("TOTAL", "PARTIAL", "NON_SELECTIVE")}
         on_mains = [c.breaker_icu_ka for c in self.calcs if c.load_type in POWER_LOADS and not (self.sys_v >= 380 and c.voltage_v <= SECONDARY_V * 1.1)]
 

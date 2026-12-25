@@ -64,6 +64,7 @@ LoadType = Literal[
     "safety_circuit",
 ]
 SafetyLevel = Literal["PLc", "PLd", "PLe"]
+AssumedField = Literal["power_kw", "quantity", "cable_length_m"]
 RevisionStatus = Literal["Draft", "In Review", "Released"]
 DocumentLanguage = Literal["ko", "en"]
 LlmProvider = Literal["builtin", "ollama", "openai_compat"]
@@ -102,6 +103,9 @@ class LoadUnit(FiniteModel):
     safety_level: Optional[SafetyLevel] = None
     has_surge_suppressor: bool = True
     has_emi_filter: bool = True
+    assumed: list[AssumedField] = Field(
+        default_factory=list, max_length=3, description="Values the source did not state, until a person confirms them"
+    )
     notes: str = Field(default="", max_length=2000)
 
 
@@ -221,6 +225,7 @@ class SelectivityBranchItem(BaseModel):
     downstream_rating_a: int
     downstream_icu_ka: int
     ik3_branch_ka: float = Field(description="Prospective fault current at the branch breaker")
+    ik1_end_a: Optional[float] = Field(default=None, description="Lowest earth fault current at the load; empty behind a drive")
     selectivity_ratio: float
     coordination_status: Literal["TOTAL", "PARTIAL", "NON_SELECTIVE"]
     breaking_ok: bool
@@ -438,6 +443,8 @@ class PanelLayout(BaseModel):
 class ComputedDesign(BaseModel):
     project: Project
     tenant_name: str = "PanelCraft Organization"
+    revision_tag: str = Field(default="", description="Part of the file names of a stored revision")
+    document_status: str = Field(default="", description="Printed on the exported documents")
     power_summary: PowerSummary
     load_calculations: list[LoadCalculationResult]
     bom: list[BomItem]
@@ -462,6 +469,10 @@ class RevisionRecord(BaseModel):
     bom_total_krw: int
     total_io_points: int
     error_count: int
+    release_reason: str = Field(default="", description="Why it was released although checks failed")
+    released_by: str = ""
+    released_at: str = ""
+    has_documents: bool = Field(default=False, description="The computed design is stored and can be exported unchanged")
     snapshot_json: dict[str, Any]
 
 
@@ -664,10 +675,12 @@ class CreateRevisionRequest(BaseModel):
     status: RevisionStatus = "Draft"
     author: Label = ""
     summary: str = Field(default="", max_length=2000)
+    release_reason: str = Field(default="", max_length=1000)
 
 
 class RevisionStatusRequest(BaseModel):
     status: RevisionStatus
+    release_reason: str = Field(default="", max_length=1000)
 
 
 class CustomEplanMacro(BaseModel):

@@ -130,8 +130,8 @@ export const api = {
 
   revisions: (id) => request(project(id, "/revisions")),
   createRevision: (id, revision) => request(project(id, "/revisions"), post(revision)),
-  setRevisionStatus: (id, revision, status) =>
-    request(project(id, `/revisions/${encodeURIComponent(revision)}/status`), { method: "PATCH", json: { status } }),
+  setRevisionStatus: (id, revision, status, release_reason = "") =>
+    request(project(id, `/revisions/${encodeURIComponent(revision)}/status`), { method: "PATCH", json: { status, release_reason } }),
   restoreRevision: (id, revision) => request(project(id, `/revisions/${encodeURIComponent(revision)}/restore`), { method: "POST" }),
   compareRevisions: (id, base_id, target_id) => request(url(project(id, "/revisions/diff"), { base_id, target_id })),
 

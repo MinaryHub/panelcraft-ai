@@ -33,8 +33,8 @@ from backend.models import (
     RevisionRecord,
     RevisionStatusRequest,
 )
-from backend.pipeline import compute_full_design, report_photos
-from backend.revisions import diff_revisions, snapshot_of
+from backend.pipeline import compute_full_design, photo_ids, report_photos
+from backend.revisions import MIN_REASON_LENGTH, diff_revisions, document_status, snapshot_of
 from backend.storage import (
     create_revision,
     delete_project,
@@ -45,6 +45,7 @@ from backend.storage import (
     list_custom_macros,
     list_projects,
     list_revisions,
+    read_revision_documents,
     record_audit_log,
     save_project,
     update_revision_status,
@@ -217,9 +218,20 @@ def _revision_of(project: Project, rev_id: str) -> RevisionRecord:
     return revision
 
 
-def _require_releasable(error_count: int) -> None:
-    if error_count:
-        raise HTTPException(409, f"This revision has {error_count} verification errors and cannot be released.")
+def _release_reason(error_count: int, reason: str) -> str:
+    """A design with open errors can only be released with a written reason, which every document then shows."""
+    if not error_count:
+        return ""
+    reason = " ".join(reason.split())
+    if len(reason) < MIN_REASON_LENGTH:
+        raise HTTPException(
+            409, f"This revision has {error_count} verification errors. Enter a reason of at least {MIN_REASON_LENGTH} characters to release it anyway."
+        )
+    return reason
+
+
+def _with_reason(error_count: int, reason: str) -> str:
+    return f", {error_count} open errors: {reason}" if reason else ""
 
 
 @router.get("/projects/{project_id}/revisions", response_model=list[RevisionRecord])
@@ -233,22 +245,31 @@ def add_revision(body: CreateRevisionRequest, project: AccessibleProject, princi
     actor = principal.require("create_revision")
     design = compute_full_design(project)
     errors = sum(1 for r in design.rule_checks if r.severity == "ERROR")
+    reason = ""
     if body.status == "Released":
         principal.require("release_revision")
-        _require_releasable(errors)
+        reason = _release_reason(errors, body.release_reason)
+    # A signed-in author cannot be overridden. The local workspace has no accounts to go by.
+    author = principal.name if principal.user_id else (body.author or principal.name)
     revision = create_revision(
         project_id=project.id,
         version_tag=body.version_tag,
         status=body.status,
-        # A signed-in author cannot be overridden. The local workspace has no accounts to go by.
-        author=principal.name if principal.user_id else (body.author or principal.name),
+        author=author,
         summary=body.summary,
         bom_total_krw=design.bom_total_krw,
         total_io_points=len(design.plc_channels),
         error_count=errors,
         snapshot_json=snapshot_of(design),
+        released_by=author,
+        release_reason=reason,
+        design=design,
+        photos=photo_ids(design),
     )
-    record_audit_log(project.tenant_id, project.id, "REVISION_CREATED", f"Created {revision.version_tag} ({revision.status})", actor=actor)
+    record_audit_log(
+        project.tenant_id, project.id, "REVISION_CREATED",
+        f"Created {revision.version_tag} ({revision.status}){_with_reason(errors, reason)}", actor=actor,
+    )
     return revision.model_copy(update={"snapshot_json": {}})
 
 
@@ -260,13 +281,12 @@ def change_revision_status(
     revision = _revision_of(project, rev_id)
     involves_release = "Released" in (body.status, revision.status)
     actor = principal.require("release_revision" if involves_release else "create_revision")
-    if body.status == "Released":
-        _require_releasable(revision.error_count)
-    updated = update_revision_status(rev_id, body.status)
+    reason = _release_reason(revision.error_count, body.release_reason) if body.status == "Released" else ""
+    updated = update_revision_status(rev_id, body.status, released_by=principal.name, release_reason=reason)
     assert updated is not None
     record_audit_log(
         project.tenant_id, project.id, "REVISION_STATUS",
-        f"Changed {updated.version_tag} from {revision.status} to {body.status}", actor=actor,
+        f"Changed {updated.version_tag} from {revision.status} to {body.status}{_with_reason(revision.error_count, reason)}", actor=actor,
     )
     return updated.model_copy(update={"snapshot_json": {}})
 
@@ -302,10 +322,22 @@ def export_artifact(
     sheet: int = 1,
     thermal: bool = False,
     macro_file: Optional[str] = None,
+    revision_id: Optional[str] = None,
 ) -> Response:
+    """The current design, or with ``revision_id`` the documents as they were when that revision was created."""
     custom_macros = list_custom_macros(tenant_id=project.tenant_id)
-    design = compute_full_design(project, custom_macros=custom_macros)
-    photos = report_photos(design) if fmt in ("dossier_html", "package_zip") else None
+    if revision_id:
+        revision = _revision_of(project, revision_id)
+        stored = read_revision_documents(revision.id)
+        if not stored:
+            raise HTTPException(409, "The documents of this revision were not stored. Restore it and create a new revision.")
+        design, photo_of_line = stored
+        design.revision_tag = revision.version_tag
+        design.document_status = document_status(design.project.settings.document_language, revision)
+    else:
+        design = compute_full_design(project, custom_macros=custom_macros)
+        photo_of_line = photo_ids(design) if fmt in ("dossier_html", "package_zip") else {}
+    photos = report_photos(design, photo_of_line) if fmt in ("dossier_html", "package_zip") else None
     try:
         artifact = render_artifact(design, fmt, custom_macros, sheet=sheet, thermal=thermal, macro_file=macro_file, photos=photos)
     except UnknownFormatError as exc:
@@ -313,7 +345,7 @@ def export_artifact(
     if fmt == "package_zip":
         record_audit_log(
             project.tenant_id, project.id, "PACKAGE_EXPORTED",
-            f"Downloaded the engineering package ({len(design.schematic_sheets)} sheets, {len(design.bom)} BOM items)",
+            f"Downloaded the engineering package{f' of {design.revision_tag}' if design.revision_tag else ''} ({len(design.schematic_sheets)} sheets, {len(design.bom)} BOM items)",
             actor=principal.label,
         )
     return file_response(artifact.content, artifact.media_type, artifact.filename, inline=artifact.inline)

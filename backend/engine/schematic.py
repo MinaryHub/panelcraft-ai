@@ -145,7 +145,7 @@ class _Frame:
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 720" class="schematic-svg" role="img" aria-label="{esc(code)} {esc(title)}">'
             '<rect x="20" y="20" width="1120" height="680" fill="#ffffff" stroke="#1e293b" stroke-width="1.5"/>'
             '<rect x="40" y="38" width="1080" height="596" fill="#fcfdff" stroke="#94a3b8" stroke-width="0.9"/>'
-            f'{columns}{"".join(parts)}{block}</svg>'
+            f'{columns}{"".join(parts)}{block}<!--status 50 697--></svg>'
         )
         self.sheets.append(SchematicSheet(sheet_no=number, code=code, title=title, svg=svg))
 
@@ -449,7 +449,7 @@ def synthesize_schematics(
 # -- DXF -------------------------------------------------------------------------
 
 
-def export_dxf(project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult]) -> str:
+def export_dxf(project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult], status: str = "") -> str:
     """Power circuits as A3 frames side by side in model space (AutoCAD R12)."""
     dxf = DxfDrawing()
     power = [c for c in calcs if c.load_type in POWER_LOADS]
@@ -460,6 +460,7 @@ def export_dxf(project: Project, summary: PowerSummary, calcs: list[LoadCalculat
         dxf.rect(left + 10, 10, 400, 277, "BORDER")
         dxf.rect(left + 10, 10, 400, 22, "TITLEBLOCK")
         dxf.text(left + 15, 24, f"{project.id} {project.name} | {page + 1:02d}/{len(pages):02d} | {project.settings.standard_profile} | {project.settings.power_system}", 3.5)
+        dxf.text(left + 15, 4, status, 2.8)
         dxf.text(left + 15, 15, f"-Q0 {summary.main_breaker_part} | -G1 {summary.smps_selected_part} | -T1 {summary.transformer_part or 'none'}", 2.8)
         dxf.line(left + 25, 245, left + 395, 245, "POWER_BUS")
         dxf.text(left + 25, 248, "/".join(_line_names(summary.phases)) + f" {summary.system_voltage_v} V", 3.0)

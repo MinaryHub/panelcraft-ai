@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
 
-from backend.models import ComputedDesign, RevisionRecord
+from backend.models import ComputedDesign, DocumentLanguage, RevisionRecord
 
 _LOAD_FIELDS = {
     "name": "Name",
@@ -22,6 +22,25 @@ _LOAD_FIELDS = {
     "has_surge_suppressor": "Surge suppressor",
     "has_emi_filter": "EMI filter",
 }
+
+
+_STATUS_KO = {"Draft": "작성 중", "In Review": "검토 중", "Released": "승인"}
+MIN_REASON_LENGTH = 10
+
+
+def document_status(language: DocumentLanguage, revision: Optional[RevisionRecord] = None) -> str:
+    """One line about what a document is worth, printed on each of them."""
+    korean = language == "ko"
+    if revision is None:
+        return "작업본, 승인되지 않음" if korean else "Working copy, not released"
+    status = _STATUS_KO[revision.status] if korean else revision.status
+    parts = [revision.version_tag, status]
+    if revision.released_at:
+        parts.append(f"{revision.released_by} {revision.released_at[:10]}".strip())
+    if revision.release_reason:
+        count, reason = revision.error_count, revision.release_reason
+        parts.append(f"검증 오류 {count}건 예외 승인: {reason}" if korean else f"Released with {count} open errors: {reason}")
+    return " · ".join(parts)
 
 
 def snapshot_of(design: ComputedDesign) -> dict[str, Any]:

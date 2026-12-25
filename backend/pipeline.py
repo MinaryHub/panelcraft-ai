@@ -25,6 +25,7 @@ from backend.models import (
     PowerSummary,
     Project,
 )
+from backend.revisions import document_status
 from backend.storage import get_tenant, list_custom_catalog, list_custom_macros, list_part_photos, part_key, read_part_photo
 
 
@@ -87,11 +88,12 @@ def compute_full_design(
     layout = build_panel_layout(project, summary, calcs, plc_modules, electrical.placement)
     bom = electrical.bom + _wire_bom(project, layout, len(electrical.bom) + 1)
     _translate(project.settings.document_language, bom, summary, calcs, layout)
-    rule_checks = run_design_verification(project, summary, calcs, plc_modules, plc_channels, layout.layout_issues)
+    rule_checks = run_design_verification(project, summary, calcs, plc_modules, plc_channels, layout.layout_issues, bom)
 
     return ComputedDesign(
         project=project,
         tenant_name=tenant_name,
+        document_status=document_status(project.settings.document_language),
         power_summary=summary,
         load_calculations=calcs,
         bom=bom,
@@ -106,15 +108,20 @@ def compute_full_design(
     )
 
 
-def report_photos(design: ComputedDesign) -> dict[int, ReportPhoto]:
-    """BOM line number -> photo, for the printed report."""
-    tenant_id = design.project.tenant_id
-    registered = list_part_photos(tenant_id)
+def photo_ids(design: ComputedDesign) -> dict[int, str]:
+    """BOM line number -> id of the registered photo."""
+    registered = list_part_photos(design.project.tenant_id)
+    keys = {item.line_no: part_key(item.manufacturer, item.part_number) for item in design.bom}
+    return {line_no: registered[key].id for line_no, key in keys.items() if key in registered}
+
+
+def report_photos(design: ComputedDesign, ids: dict[int, str]) -> dict[int, ReportPhoto]:
+    """The pictures for the printed report, which has to work as a single file."""
     photos: dict[int, ReportPhoto] = {}
     for item in design.bom:
-        photo = registered.get(part_key(item.manufacturer, item.part_number))
-        found = photo and read_part_photo(photo.id, tenant_id)
-        if photo and found:
-            data = base64.b64encode(found[1]).decode("ascii")
-            photos[item.line_no] = ReportPhoto(f"data:{found[0]};base64,{data}", photo.shows, item.manufacturer if photo.source_page else "")
+        found = item.line_no in ids and read_part_photo(ids[item.line_no], design.project.tenant_id)
+        if found:
+            photo, media_type, content = found
+            data = base64.b64encode(content).decode("ascii")
+            photos[item.line_no] = ReportPhoto(f"data:{media_type};base64,{data}", photo.shows, item.manufacturer if photo.source_page else "")
     return photos
