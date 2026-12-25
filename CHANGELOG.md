@@ -3,7 +3,17 @@
 All notable changes to **PanelCraft AI** are documented in this file.
 
 ## [0.10.0] - 2026-12-25
-The user interface was rebuilt to be simpler, and the parts list shows product photos. Calculations are the same as in 0.9.0.
+The user interface was rebuilt to be simpler, the parts list shows product photos, and the built-in part numbers were corrected. **Recalculate existing designs before ordering**: parts, breaking capacities, prices and warnings can change.
+### Changed — built-in part numbers
+Most breaker and drive numbers, and some contactor and PLC numbers, were generated from a pattern and did not exist or belonged to another rating. They are now written out one by one from the manufacturers' catalogues, with the rating printed there.
+- **Breakers**: all six ranges replaced (LS Metasol ABS, Schneider ComPacT NSX, Siemens 3VA, Mitsubishi NF-SV/SW, ABB Tmax XT, Fuji G-TWIN). Omron makes no moulded-case breakers, so LS Electric ones are listed under their own name.
+- **Breaking capacity depends on the voltage**: Icu is the catalogue value for the mains voltage of the circuit. Before, one value was used for all voltages, which was too high at 440 V and 480 V and for some types at 380 V. `ERC-005` can appear on designs that passed before.
+- **Contactors**: Siemens `3RT2046` is 95 A, not 150 A. Mitsubishi parts are the DC-operated `SD-T` (the `S-T` listed before has an AC coil). Omron is `J7KN`, up to 40 A with a 24 V DC coil.
+- **Drives**: every number replaced or checked, rated for 150 % overload. Schneider ATV320 and Omron MX2 end at 15 kW, the other inverters at 22 kW.
+- **Nothing is selected beyond what is listed**: the BOM shows `미선정`. This includes ABB servo drives, which ABB rates in amperes only.
+- **PLC**: Beckhoff CX5240 and Omron NX102 have no power supply module; their 24 V DC input is now part of the 24 V load. Slot and wire numbers of these two start one lower. Omron analog input is `NX-AD3208` (4-20 mA), LS analog output is `XGF-DV4S` (voltage).
+- Control transformers and circuit protectors no longer show an invented type or a manufacturer; the BOM asks for both.
+- Prices, lead times and heat losses are still estimates.
 ### Added
 - **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.
 - **Fill in makers' photos**: one button fetches the photos of all parts without one from the manufacturers' own sites (LS Electric, Mitsubishi Electric, Omron, Schneider Electric, Fuji Electric, Beckhoff, Rittal). A photo of another size of the same series is marked as a series photo and names the product shown; the photo dialog and the report give the source. Photos you added yourself are never replaced, and parts for which no checked photo is known are listed.

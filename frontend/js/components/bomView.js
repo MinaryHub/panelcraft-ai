@@ -23,14 +23,15 @@ export function renderBomView(container, design, ctx) {
   const hot = thm && thm.predicted_uncooled_temp_c > settings.max_internal_temp_c;
 
   const photoCtx = { ...ctx, tenantId: project.tenant_id };
-  const withPart = bom.filter((b) => b.source !== "unselected");
+  const isPart = (b) => b.source !== "unselected" && b.manufacturer !== "-"; // "-": type still to be specified
+  const withPart = bom.filter(isPart);
   const photos = withPart.filter((b) => b.photo_id).length;
 
   const bomRows = bom.map((b, index) => {
     const own = b.lifecycle_status.includes("사내표준");
     return html`
       <tr>
-        ${b.source === "unselected" ? html`<td></td>` : photoCell(b, index, ctx.canEdit)}
+        ${isPart(b) ? photoCell(b, index, ctx.canEdit) : html`<td></td>`}
         <td><b>${b.category}</b></td>
         <td class="mono" style="font-size:12px">${b.iec_tags.map((tag, i) => html`${i ? ", " : ""}<span class="nowrap">${tag}</span>`)}</td>
         <td>${b.manufacturer}</td>

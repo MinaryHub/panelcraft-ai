@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, get_args
 
-from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES
+from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES, PLC_CATALOG, max_available, select_breaker
 from backend.engine.copilot import generate_interlock_code, parse_nl_spec
 from backend.exporters import export_plc_st, export_plcopen_xml
 from backend.importers import ImportFileError, parse_catalog_file, parse_kw, parse_loads_file, parse_safety_level
@@ -40,6 +40,85 @@ def design(*loads: LoadUnit, **settings: Any) -> Any:
 
 def rules(d: Any, severity: str) -> set[str]:
     return {r.rule_id for r in d.rule_checks if r.severity == severity}
+
+
+class CatalogTest(unittest.TestCase):
+    """Spot checks against the manufacturers' catalogues; the numbers used to be generated from a pattern."""
+
+    def test_part_numbers_and_ratings(self) -> None:
+        breakers = {(v, b.part_number): b.rated_a for v, rows in BREAKERS_3P.items() for b in rows}
+        contactors = {(c.vendor, c.part_number): c.rated_a for rows in CONTACTORS.values() for c in rows}
+        drives = {(d.vendor, d.part_number): d.rated_kw for rows in DRIVES.values() for d in rows}
+        for table, vendor, part, rating in (
+            (breakers, "LS Electric", "ABS53c/50", 50), (breakers, "Schneider Electric", "C16F3TM125", 125),
+            (breakers, "Siemens", "3VA1112-4ED32-0AA0", 125), (breakers, "Mitsubishi Electric", "NF400-SW 3P 400A", 400),
+            (breakers, "Fuji Electric", "BW250JAG-3P250", 250), (contactors, "Siemens", "3RT2046-1NB30", 95),
+            (contactors, "Mitsubishi Electric", "SD-T50 DC24V", 48), (contactors, "Omron", "J7KN-40 24D", 40),
+            (drives, "LS Electric", "LSLV0220G100-4EOFN", 22), (drives, "LS Electric", "L7NHA075U", 7.5),
+            (drives, "Siemens", "6SL3210-1KE26-0UF1", 22), (drives, "ABB", "ACS380-040S-17A0-4", 5.5),
+            (drives, "Schneider Electric", "ATV320D15N4B", 15), (drives, "Omron", "R88D-1SN08H-ECT", 0.75),
+        ):
+            self.assertEqual(table.get((vendor, part)), rating, part)
+
+    def test_one_part_number_has_one_rating(self) -> None:
+        rows = [{(b.part_number, b.rated_a) for t in BREAKERS_3P.values() for b in t}, {(c.part_number, c.rated_a) for t in CONTACTORS.values() for c in t}]
+        rows.append({(d.part_number, d.rated_kw) for t in DRIVES.values() for d in t})
+        for table in rows:
+            self.assertEqual(len({part for part, _ in table}), len(table))
+        for table in (*BREAKERS_3P.values(), *CONTACTORS.values()):
+            ratings = [x.rated_a for x in table]
+            self.assertEqual(ratings, sorted(set(ratings)))  # the first match must be the smallest
+
+    def test_part_numbers_that_do_not_exist_are_gone(self) -> None:
+        parts = [x.part_number for t in (BREAKERS_3P, CONTACTORS, DRIVES) for rows in t.values() for x in rows]
+        parts += [i.part_number for modules in PLC_CATALOG.values() for i in modules.values()]
+        wrong = re.compile(r"LV4296|^S-T|OM-MCCB|J7KC|NF400-SV|NF63-SV|C250F|C400F|L7NHB|ATV320U0\d{3}|SC-N|CX2100|NX-PA9001|NX-AD4608|R88D-1SN20H|MX2-A40\d{3}-E$")
+        self.assertEqual([p for p in parts if wrong.search(p)], [])
+
+    def test_breaking_capacity_follows_the_voltage(self) -> None:
+        for vendor, req_a, volts, icu in (
+            ("LS Electric", 25, 220, 35), ("LS Electric", 25, 380, 22), ("LS Electric", 25, 440, 18), ("LS Electric", 25, 480, 10),
+            ("Siemens", 90, 480, 7), ("Mitsubishi Electric", 300, 440, 42), ("Schneider Electric", 390, 220, 40), ("ABB", 200, 440, 25),
+            ("Fuji Electric", 40, 480, 8), ("LS Electric", 25, 690, 0),
+        ):
+            breaker = select_breaker(vendor, req_a, volts)
+            assert breaker is not None
+            self.assertEqual(breaker.icu_ka, icu, f"{vendor} {req_a}A {volts}V")
+        for rows in BREAKERS_3P.values():
+            for b in rows:
+                values = [ka for _, ka in b.icu_by_voltage]
+                self.assertEqual(values, sorted(values, reverse=True), b.part_number)
+        by_system = {s: design(load("M", "motor_dol", 5.5, voltage=v), SAFETY, power_system=s) for s, v in (("3P_380V_60Hz", 380), ("3P_480V_60Hz", 480))}
+        self.assertEqual({s: d.power_summary.main_breaker_icu_ka for s, d in by_system.items()}, {"3P_380V_60Hz": 22, "3P_480V_60Hz": 10})
+        self.assertEqual(by_system["3P_480V_60Hz"].load_calculations[0].breaker_icu_ka, 10)
+
+    def test_beyond_the_manufacturers_range_nothing_is_selected(self) -> None:
+        for vendor, load_type, kw in (
+            ("Omron", "motor_inv", 18.5), ("Schneider Electric", "motor_inv", 18.5), ("LS Electric", "motor_inv", 30), ("ABB", "servo", 0.4),
+            ("Schneider Electric", "servo", 2.0), ("Siemens", "servo", 3.0), ("Omron", "motor_dol", 22), ("Mitsubishi Electric", "motor_dol", 55),
+        ):
+            d = design(load("X", load_type, kw), SAFETY, preferred_vendor=vendor)
+            self.assertIn("X", {i.tag for i in d.power_summary.selection_issues}, f"{vendor} {load_type} {kw}kW")
+            self.assertIn("ERC-007", rules(d, "ERROR"))
+        self.assertEqual(max_available("SERVO", "ABB", "servo"), 0)
+        d = design(load("X", "servo", 0.4), SAFETY, preferred_vendor="ABB")
+        self.assertIn("형번을 확인한 ABB", d.power_summary.selection_issues[0].message)
+
+    def test_plc_without_power_supply_module(self) -> None:
+        for plc, parts in (("Beckhoff", {"CX5240-0175"}), ("Omron", {"NX102-1000"}), ("LS Electric", {"XGP-ACF2", "XGI-CPUUN"})):
+            d = design(load("M", "motor_inv", 2.2), SAFETY, plc_vendor=plc)
+            self.assertEqual({m.part_number for m in d.plc_modules if m.module_type in ("PSU", "CPU")}, parts)
+            self.assertEqual([m.slot for m in d.plc_modules], list(range(len(d.plc_modules))))
+            self.assertEqual(any(b.category == "PLC (PSU)" for b in d.bom), plc == "LS Electric")
+            self.assertEqual(PLC_CATALOG[plc]["CPU"].dc24v_a > 0.8, plc != "LS Electric")
+
+    def test_parts_without_a_type_name_no_manufacturer(self) -> None:
+        d = design(load("M", "motor_dol", 2.2), load("S", "sensor_group", qty=4), SAFETY)
+        generic = [b for b in d.bom if b.category.startswith(("서킷 프로텍터", "강압 변압기"))]
+        self.assertGreaterEqual(len(generic), 2)
+        for b in generic:
+            self.assertEqual(b.manufacturer, "-")
+            self.assertIn("형번 지정 필요", b.spec)
 
 
 class SizingTest(unittest.TestCase):

@@ -406,7 +406,7 @@ def _check_protection(project: Project, summary: PowerSummary, calcs: list[LoadC
             RuleCheckItem(
                 rule_id="ERC-008", severity="ERROR", category="ERC", standard_ref="IEC 60947-2", target_tag=", ".join(unknown_icu[:6]),
                 title="차단기 차단용량(Icu) 정보 없음",
-                detail=f"사내 부품 DB의 차단기에 Icu가 등록되지 않아 단락 차단 능력을 검증할 수 없습니다: {', '.join(unknown_icu)}",
+                detail=f"차단기의 사용 전압 기준 Icu를 알 수 없어 단락 차단 능력을 검증할 수 없습니다: {', '.join(unknown_icu)}",
                 recommendation="사내 부품 DB에 Icu(kA) 열을 추가해 다시 임포트하세요.",
             )
         )
@@ -502,7 +502,7 @@ def _check_procurement(bom: list[BomItem]) -> list[RuleCheckItem]:
             RuleCheckItem(
                 rule_id="BOM-001", severity="WARNING", category="DRC", standard_ref="구매 사양 확인", target_tag="BOM",
                 title=f"참고품목 {len(reference)}건: 형번·단가 미확인",
-                detail="내장 참고 카탈로그의 형번·단가·납기는 제조사 최신 자료와 대조되지 않았습니다. 견적·발주에 그대로 쓰면 안 됩니다.",
+                detail="내장 카탈로그의 차단기·접촉기·드라이브 형번과 정격은 제조사 카탈로그에서 옮겼지만 단종 여부와 최신판은 확인되지 않았고, 단가·납기는 추정값입니다. 견적·발주에 그대로 쓰면 안 됩니다.",
                 recommendation="사내 부품 DB에 확인된 형번과 단가를 등록하거나 발주 전에 제조사 자료로 확인하세요.",
             )
         )
@@ -510,7 +510,7 @@ def _check_procurement(bom: list[BomItem]) -> list[RuleCheckItem]:
         RuleCheckItem(
             rule_id="BOM-003", severity="INFO", category="DRC", standard_ref="구매 사양 확인", target_tag="BOM",
             title="자동 산출 범위 밖 자재: 별도 추가 필요",
-            detail="BOM과 배치도에 포함되지 않는 자재: PLC 베이스·확장·프런트 커넥터·통신/프로그래밍 케이블, HMI, 도어 기기(주 스위치 핸들, 램프, 누름버튼), DIN 레일, 배선 덕트, 접지바·부스바, 단자대 엔드/마킹, 명판, 압착단자, 외부 현장 케이블. 온도조절기는 도어 취부로 보고 중판 배치에서 제외합니다.",
+            detail="BOM과 배치도에 포함되지 않는 자재: PLC 베이스·확장·프런트 커넥터·통신/프로그래밍 케이블, 접촉기 보조접점 블록(안전 접촉기의 미러 b접점 포함), HMI, 도어 기기(주 스위치 핸들, 램프, 누름버튼), DIN 레일, 배선 덕트, 접지바·부스바, 단자대 엔드/마킹, 명판, 압착단자, 외부 현장 케이블. 온도조절기는 도어 취부로 보고 중판 배치에서 제외합니다.",
             recommendation="실제 PLC 구성과 외함 도면을 확정한 뒤 해당 자재를 견적·발주서에 추가하세요.",
         )
     )

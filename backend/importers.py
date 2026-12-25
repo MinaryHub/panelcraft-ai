@@ -641,7 +641,7 @@ def export_catalog_template_csv() -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["분류(Category)", "제조사(Manufacturer)", "파트넘버(PartNumber)", "정격값(A 또는 kW)", "규격(Spec)", "단가(KRW)", "납기(Days)", "차단용량 Icu(kA)"])
-    w.writerow(["MCCB", "LS Electric", "ABS50c-CUST-30A", "30", "사내표준 MCCB 3P 50AF/30AT", "49000", "2", "25"])
+    w.writerow(["MCCB", "LS Electric", "ABS53c-CUST-30A", "30", "사내표준 MCCB 3P 50AF/30AT", "49000", "2", "25"])
     w.writerow(["MC", "LS Electric", "MC-18b-STD-24V", "18", "사내표준 전자접촉기 18A DC24V", "26500", "1", ""])
     w.writerow(["INVERTER", "LS Electric", "LSLV0015G100-STD", "1.5", "사내표준 인버터 3P 380V 1.5kW", "295000", "3", ""])
     w.writerow(["SERVO", "Mitsubishi Electric", "MR-J5-70G-STD", "0.75", "사내표준 서보 드라이브 750W", "590000", "5", ""])

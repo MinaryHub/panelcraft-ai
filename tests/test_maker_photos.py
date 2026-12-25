@@ -38,14 +38,14 @@ class AddressTableTest(unittest.TestCase):
             return found.shows if found else None
 
         self.assertEqual(shows("ls electric", " xgi-cpuun "), "")
-        self.assertEqual(shows("LS Electric", "ABS50c 3P 30A"), "Metasol MCCB")
+        self.assertEqual(shows("LS Electric", "ABS53c/30"), "Metasol MCCB")
         self.assertEqual(shows("Schneider Electric", "TeSys LRD (설정 30.5A)"), "LRD16")
         self.assertEqual(shows("Schneider Electric", "TeSys LRD (설정 44.7A)"), "LRD3322")
-        self.assertEqual(shows("Omron", "J7TC (설정 11.2A)"), "J7TC")
-        # Larger than the series is made, another maker, another kind of product: no picture
+        self.assertEqual(shows("Omron", "J7KN-40 24D"), "J7KN-24")
+        # No such product, no picture of it, another maker, another kind of product: no picture
         for maker, part in (
-            ("Omron", "J7TC (설정 15.2A)"), ("Omron", "J7KC-50-11 DC24V"), ("Omron", "3G3MX2-A40220-E"),
-            ("Schneider Electric", "ATV320U0220N4C"), ("Mitsubishi Electric", "NF400-SV 3P 300A"),
+            ("Omron", "J7TKN (설정 15.2A)"), ("Omron", "J7KN-50 24D"), ("Omron", "3G3MX2-A40220-E"),
+            ("Schneider Electric", "ATV320U0220N4C"), ("Mitsubishi Electric", "NF400-SW 3P 300A"),
             ("Siemens", "XGI-CPUUN"), ("LS Electric", "XGI-D24A"), ("LS Electric", "XGI-CPUUN-2"),
         ):
             self.assertIsNone(find(maker, part), part)
@@ -82,8 +82,8 @@ class FillTest(unittest.TestCase):
             storage.init_db(db)
             tenant = storage.list_tenants(db_path=db)[0].id
             save, current = partial(storage.save_part_photo, db_path=db), partial(storage.current_photos, db_path=db)
-            own = save(tenant, "LS Electric", "ABS50c 3P 15A", "image/jpeg", b"own", uploaded_by="me")
-            parts = [("LS Electric", "ABS50c 3P 15A"), ("LS Electric", "ABS50c 3P 20A"), ("LS Electric", "XGI-CPUUN"), ("LS Electric", "XGP-ACF2")]
+            own = save(tenant, "LS Electric", "ABS53c/15", "image/jpeg", b"own", uploaded_by="me")
+            parts = [("LS Electric", "ABS53c/15"), ("LS Electric", "ABS53c/20"), ("LS Electric", "XGI-CPUUN"), ("LS Electric", "XGP-ACF2")]
             page = find("LS Electric", "XGP-ACF2").image
 
             def fetched(photos: object) -> dict[str, bytes]:
@@ -95,10 +95,10 @@ class FillTest(unittest.TestCase):
             ):
                 request = MakerPhotosRequest(tenant_id=tenant, parts=[PartName(manufacturer=m, part_number=p) for m, p in parts])
                 result = main.api_fetch_maker_photos(request, None)
-                self.assertEqual([(p.part_number, p.shows) for p in result.saved], [("ABS50c 3P 20A", "Metasol MCCB"), ("XGI-CPUUN", "")])
+                self.assertEqual([(p.part_number, p.shows) for p in result.saved], [("ABS53c/20", "Metasol MCCB"), ("XGI-CPUUN", "")])
                 self.assertEqual([p.part_number for p in result.failed], ["XGP-ACF2"])  # a web page is not a photo
                 photos = current(tenant)
-                self.assertEqual(photos[storage.part_key("LS Electric", "ABS50c 3P 15A")].id, own.id)
+                self.assertEqual(photos[storage.part_key("LS Electric", "ABS53c/15")].id, own.id)
 
                 motor = LoadUnit(id="m", tag="M", name="펌프", load_type="motor_dol", power_kw=5.5, voltage=380, phases=3, quantity=1)
                 design = main.compute_full_design(Project(id="P", name="시험", tenant_id=tenant, loads=[motor], settings=ProjectSettings(plc_vendor="LS Electric")), [], [])

@@ -174,7 +174,9 @@ def build_plc_and_io(project: Project) -> tuple[list[PlcModule], list[PlcChannel
     channels: list[PlcChannel] = []
     slot = 0
     for base_type in ("PSU", "CPU"):
-        item = plc_cat[base_type]
+        item = plc_cat.get(base_type)
+        if item is None:  # the CPU is fed with 24 V DC directly
+            continue
         modules.append(
             PlcModule(
                 slot=slot,

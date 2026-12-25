@@ -10,7 +10,6 @@ import math
 
 from backend.catalog import (
     MIN_POWER_WIRE_SQ,
-    OVERLOAD_RELAY_SERIES,
     PLC_CATALOG,
     SAFETY_RELAY_BY_VENDOR,
     BreakerSpec,
@@ -21,6 +20,7 @@ from backend.catalog import (
     WireChoice,
     max_available,
     next_standard_breaker_rating,
+    overload_relay_series,
     select_breaker,
     select_contactor,
     select_control_transformer,
@@ -284,6 +284,10 @@ class _Selector:
         builtin = max_available(category, self.vendor, kind)
         available = max([builtin, *[c.rated_value for c in self.custom if c.category == category]])
         label = LABEL_BY_CATEGORY[category]
+        if builtin:
+            looked_in = f"내장 카탈로그(최대 {builtin:g}{unit})"
+        else:
+            looked_in = f"내장 카탈로그(형번을 확인한 {self.vendor} {label} 없음)"
         self.issues.append(
             SelectionIssue(
                 tag=tag,
@@ -292,14 +296,14 @@ class _Selector:
                 available_max=available,
                 unit=unit,
                 message=(
-                    f"{label} 필요 정격 {required:.1f}{unit}에 맞는 품목이 내장 카탈로그(최대 {builtin:g}{unit})와 "
+                    f"{label} 필요 정격 {required:.1f}{unit}에 맞는 품목이 {looked_in}와 "
                     f"사내 부품 DB에 없습니다."
                 ),
             )
         )
         return f"{UNSELECTED} ({label} ≥{required:.1f}{unit})"
 
-    def breaker(self, req_a: float, tag: str) -> tuple[BreakerSpec, str, str]:
+    def breaker(self, req_a: float, tag: str, voltage: float) -> tuple[BreakerSpec, str, str]:
         cust = _match_custom(self.custom, "MCCB", req_a)
         if cust:
             spec = BreakerSpec(
@@ -307,7 +311,7 @@ class _Selector:
                 cust.spec, cust.unit_price_krw, cust.lead_time_days, heat_w=2.5 + cust.rated_value * 0.055,
             )
             return spec, cust.lifecycle_status, "company"
-        std = select_breaker(self.vendor, req_a)
+        std = select_breaker(self.vendor, req_a, voltage)
         if std:
             return std, STATUS_REFERENCE, "reference"
         rating = next_standard_breaker_rating(req_a)
@@ -522,7 +526,7 @@ def compute_electrical_and_bom(
                 start_a, breaker_req = unit_in * 1.5, unit_in * 1.45
 
             q_tags = tags.take("Q", qty)
-            brk, brk_status, brk_src = pick.breaker(breaker_req, load.tag)
+            brk, brk_status, brk_src = pick.breaker(breaker_req, load.tag, v)
             # Heaters have no other overload protection, so the breaker must protect the cable (In <= Iz).
             # Motor and drive circuits are overload-protected by the THR / drive electronics.
             wire = select_wire(
@@ -548,7 +552,7 @@ def compute_electrical_and_bom(
                 k_tags, f_tags = tags.take("K", qty), tags.take("F", qty)
                 dev_tags = tags.take("M", qty)
                 add_bom("전자접촉기 (MC)", mc.vendor, mc.part_number, mc.spec, qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
-                series = OVERLOAD_RELAY_SERIES.get(mc.vendor, "THR")
+                series = overload_relay_series(mc)
                 add_bom(
                     "열동계전기 (THR)", mc.vendor, f"{series} (설정 {unit_in:.1f}A)",
                     f"과부하 계전기, 조정범위에 {unit_in:.1f}A 포함할 것", qty, 24000, 3, tag_range(f_tags),
@@ -649,7 +653,7 @@ def compute_electrical_and_bom(
             cp_a = max(2 if is_sol else 4, int(math.ceil(design_a / 2.0) * 2))
             cp_part = f"CP-2P-{cp_a}A (DC24V)"
             f_tags = tags.take("F")
-            add_bom("서킷 프로텍터 (CP)", vendor, cp_part, f"DC24V 제어회로 보호용 {cp_a}A", 1, 26000, 3, f_tags[0])
+            add_bom("서킷 프로텍터 (CP)", "-", cp_part, f"DC24V 제어회로 보호용 2P {cp_a}A (제조사·형번 지정 필요)", 1, 26000, 3, f_tags[0])
             on_plate(f_tags, "circuit_protector", f"{load.name} DC24V CP", cp_part, cp_a)
             if is_sol:
                 relay_tags = [f"-KR{t[2:]}" for t in dev_tags]
@@ -718,7 +722,7 @@ def compute_electrical_and_bom(
             ", ".join(ks_tags), mc_status, mc_src,
         )
         f_tags = tags.take("F")
-        add_bom("서킷 프로텍터 (CP)", vendor, "CP-2P-4A (DC24V)", "DC24V 제어회로 보호용 4A", 1, 26000, 3, f_tags[0])
+        add_bom("서킷 프로텍터 (CP)", "-", "CP-2P-4A (DC24V)", "DC24V 제어회로 보호용 2P 4A (제조사·형번 지정 필요)", 1, 26000, 3, f_tags[0])
         on_plate(f_tags, "circuit_protector", "Safety Circuit DC24V CP", "CP-2P-4A (DC24V)", 4)
         heat_w = (8.0 if redundant else 6.0) + mc_saf.heat_w * mc_cnt
         dc24_a = 0.45 if redundant else 0.25
@@ -780,14 +784,14 @@ def compute_electrical_and_bom(
         on_plate(["-T1"], "transformer", "Step-Down Transformer", tr.part_number, tr.kva, tr.heat_w)
         total_heat_w += tr.heat_w
         t1_primary_a = tr_kva * 1000.0 / (math.sqrt(3) * sys_v if sys_p == 3 else sys_v)
-        t1_brk, t1_status, t1_src = pick.breaker(t1_primary_a * 1.25, "-T1")
+        t1_brk, t1_status, t1_src = pick.breaker(t1_primary_a * 1.25, "-T1", sys_v)
         add_bom("차단기 (MCCB)", t1_brk.vendor, t1_brk.part_number, t1_brk.spec, 1, t1_brk.price_krw, t1_brk.lead_days, "-Q_T1", t1_status, t1_src)
         on_plate(["-Q_T1"], "breaker", "Transformer -T1 primary MCCB", t1_brk.part_number, t1_brk.rated_a, t1_brk.heat_w)
         total_heat_w += t1_brk.heat_w
 
     smps_v = sys_v if smps_from_mains else 220
     smps_ac_branch_a = smps_input_va / (math.sqrt(3) * smps_v if smps.input_phases == 3 else smps_v)
-    g1_brk, g1_status, g1_src = pick.breaker(smps_ac_branch_a * 1.45, "-G1")
+    g1_brk, g1_status, g1_src = pick.breaker(smps_ac_branch_a * 1.45, "-G1", smps_v)
     add_bom("차단기 (MCCB)", g1_brk.vendor, g1_brk.part_number, g1_brk.spec, 1, g1_brk.price_krw, g1_brk.lead_days, "-Q_G1", g1_status, g1_src)
     on_plate(["-Q_G1"], "breaker", "SMPS -G1 supply MCCB", g1_brk.part_number, g1_brk.rated_a, g1_brk.heat_w)
     total_heat_w += g1_brk.heat_w
@@ -802,7 +806,7 @@ def compute_electrical_and_bom(
         total_rated_ac_a += extra
 
     main_req_a = max(total_demand_ac_a * 1.25, total_demand_ac_a + max_starting_delta_a * 0.35, 15.0)
-    main_brk, main_brk_status, main_src = pick.breaker(main_req_a, "-Q0")
+    main_brk, main_brk_status, main_src = pick.breaker(main_req_a, "-Q0", sys_v)
     main_wire = select_wire(
         max(total_demand_ac_a * 1.25, 10.0), sys_v, sys_p, st.feeder_length_m, ambient,
         max_vdrop_pct=2.0, protective_rating_a=float(main_brk.rated_a), min_sq=min_power_sq,
