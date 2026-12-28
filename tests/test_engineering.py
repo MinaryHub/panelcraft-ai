@@ -12,10 +12,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, get_args
 
-from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES, OVERLOAD_RELAYS, PLC_CATALOG, max_available, select_breaker, select_contactor, select_overload_relay
+from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES, OVERLOAD_RELAYS, PLC_CATALOG, allowable_ampacity, max_available, select_breaker, select_contactor, select_overload_relay
 from backend.engine.calculator import _compute_iec60890_thermal
 from backend.engine.copilot import generate_interlock_code, parse_nl_spec
-from backend.engine.placement import ENCLOSURES, bay_joints, plate_size
+from backend.engine.placement import ENCLOSURES, bay_joints, breaker_outline, plate_size
 from backend.exporters import export_plc_st, export_plcopen_xml
 from backend.importers import ImportFileError, parse_catalog_file, parse_kw, parse_loads_file, parse_safety_level
 from backend.main import compute_full_design
@@ -172,13 +172,111 @@ class CatalogTest(unittest.TestCase):
 
     def test_cooling_unit_output_follows_the_ambient_temperature(self) -> None:
         def cooling(heat_w: float, ambient: float) -> Any:
-            analysis, _, bom = _compute_iec60890_thermal(800, 1200, 400, "freestanding_all_open", ambient, 45.0, heat_w)
-            return analysis.cooling_mode, bom[2], bom[4], analysis.recommended_cooling_capacity_w
+            analysis, _, parts = _compute_iec60890_thermal(800, 1200, 400, "freestanding_all_open", ambient, 45.0, heat_w)
+            return analysis.cooling_mode, parts[0][2], parts[0][4], analysis.recommended_cooling_capacity_w
 
-        self.assertEqual(cooling(900, 35), ("PANEL_AC", "SK 3184.800", 1, 1000))
-        self.assertEqual(cooling(900, 50), ("PANEL_AC", "SK 3187.930", 1, 1700))
-        self.assertEqual(cooling(3000, 35), ("PANEL_AC", "SK 3187.930", 2, 5200))
-        self.assertEqual(cooling(450, 35)[:2], ("FILTER_FAN", "SK 3241.100"))
+        self.assertEqual(cooling(900, 35), ("PANEL_AC", "SK 3484.800", 1, 920))
+        self.assertEqual(cooling(900, 50), ("PANEL_AC", "SK 3487.930", 1, 1700))
+        self.assertEqual(cooling(3000, 35), ("PANEL_AC", "SK 3487.930", 2, 5200))
+        self.assertEqual(cooling(450, 35)[:2], ("FILTER_FAN", "SK 3241.700"))
+
+    def test_coolers_and_fans_have_a_supply_circuit(self) -> None:
+        for system in ("3P_380V_60Hz", "3P_480V_60Hz", "3P_220V_60Hz", "1P_220V_60Hz"):
+            for ambient, qty in ((30, 1), (30, 3), (40, 1), (40, 6), (48, 12)):
+                volts = 220 if "220" in system else 380
+                one = load("M", "motor_inv", 1.5 if system.startswith("1P") else 5.5, qty, voltage=volts, phases=1 if system.startswith("1P") else 3)
+                d = design(one, SAFETY, power_system=system, ambient_temp_c=ambient)
+                s, thermal = d.power_summary, d.power_summary.thermal_analysis
+                coolers = [c for c in s.supply_circuits if c.field]
+                with self.subTest(system=system, ambient=ambient, qty=qty, mode=thermal.cooling_mode):
+                    self.assertEqual(len(coolers), 0 if thermal.cooling_mode == "NATURAL" else thermal.cooling_unit_count)
+                    on_plate = {c.tag for c in d.panel_layout.components}
+                    in_bom = {tag: b for b in d.bom for tag in b.iec_tags}
+                    if s.transformer_part:
+                        load_va = sum(c.current_a * c.voltage_v for c in s.supply_circuits if c.source_tag == "-T1")
+                        self.assertGreaterEqual(s.transformer_kva * 1000, load_va * 1.25)
+                    for c in s.supply_circuits:
+                        self.assertIn(c.breaker_tag, on_plate)
+                        self.assertGreater(c.breaker_rating_a, c.current_a)
+                        self.assertGreaterEqual(allowable_ampacity(c.wire_sq, ambient), c.breaker_rating_a)
+                    for c in coolers:
+                        self.assertEqual((c.source_tag, c.voltage_v), ("-T1" if s.transformer_part else "-Q0", 220))
+                        self.assertEqual(sum(t.to_device == c.device_tag for t in d.terminals), 3)
+                        self.assertIn(c.device_tag.rstrip("0123456789"), d.schematic_sheets[0].svg)
+                    if coolers:
+                        self.assertIn(coolers[0].breaker_part, {b.part_number for b in in_bom.values()})
+
+    def test_plc_racks_hold_every_module_and_have_a_supply(self) -> None:
+        for vendor in get_args(PlcVendor):
+            for points in (4, 60, 400, 900):
+                d = design(load("SEN", "sensor_group", qty=points), load("SOL", "solenoid_group", qty=points // 4), plc_vendor=vendor)
+                io = [m for m in d.plc_modules if m.channels]
+                parts = {b.part_number: b.quantity for b in d.bom if b.category.startswith("PLC")}
+                slots = {p: int(p.split("-A")[-1]) - 1 if p.startswith("1756-A") else int(re.sub(r"\D", "", p.split("-")[-1][1:] if p.startswith("XGB") else p)[1 if p.startswith("R") else 0:]) for p in parts if re.match(r"R[36]\d+B$|XGB-|1756-A", p)}
+                supplies = [c for c in d.power_summary.supply_circuits if c.breaker_tag.startswith("-Q_A")]
+                fits = "DRC-004" not in rules(d, "WARNING")
+                with self.subTest(vendor=vendor, modules=len(io)):
+                    if vendor in ("Mitsubishi Electric", "LS Electric", "Rockwell Automation") and fits:
+                        self.assertGreaterEqual(sum(slots[p] * parts[p] for p in slots), len(io))
+                    if fits:
+                        self.assertEqual(len(supplies), sum(b.quantity for b in d.bom if b.category == "PLC (PSU)"))
+                    digital = sum(m.module_type in ("DI", "DO") for m in io)
+                    for part, count in {"Mitsubishi Electric": [("A6CON1", digital)], "LS Electric": [("1473381-1", digital)], "Siemens": [("6ES7592-1AM00-0XB0", len(io))]}.get(vendor, []):
+                        self.assertEqual(parts[part], count)
+
+    def test_contactor_coils_load_the_24v_supply(self) -> None:
+        small = design(load("M", "motor_dol", 2.2, 6), preferred_vendor="Schneider Electric").power_summary
+        large = design(load("M", "motor_dol", 30, 6), preferred_vendor="Schneider Electric").power_summary
+        self.assertGreater(large.total_dc24v_current_a, 6 * 22 / 24)  # LC1D80BD: 22 W each
+        self.assertGreater(large.smps_capacity_a, small.smps_capacity_a)
+        for vendor in get_args(VendorProfile):
+            d = design(load("M", "motor_dol", 45), SAFETY, preferred_vendor=vendor)
+            for c in d.load_calculations:
+                if c.coil_pull_in_a:
+                    closing = c.coil_pull_in_a * (len(c.contactor_tags) if c.load_type == "safety_circuit" else 1)
+                    self.assertGreaterEqual(d.power_summary.smps_capacity_a or 1e9, closing, vendor)
+                    self.assertEqual("ERC-013" in rules(d, "WARNING"), any(x.coil_pull_in_a > (5 if x.load_type == "safety_circuit" else 10) for x in d.load_calculations))
+
+    def test_plc_outputs_drive_coils_through_a_relay(self) -> None:
+        d = design(load("PUMP", "motor_dol", 2.2, 2), load("FAN", "motor_dol", 0.75), load("SOL", "solenoid_group", qty=3), load("INV", "motor_inv", 1.5), SAFETY)
+        relays = {ch.unit_tag: ch.relay_tag for ch in d.plc_channels if ch.relay_tag}
+        self.assertEqual(relays, {"PUMP_01": "-KA1", "PUMP_02": "-KA2", "FAN": "-KA3", "SOL_01": "-KR1", "SOL_02": "-KR2", "SOL_03": "-KR3"})
+        on_plate = {c.tag for c in d.panel_layout.components}
+        drawn = "".join(s.svg for s in d.schematic_sheets)
+        for tag in relays.values():
+            self.assertIn(tag, on_plate)
+            self.assertIn(f">{tag}<", drawn)
+        self.assertEqual(next(b.quantity for b in d.bom if b.category == "릴레이 보드"), 6)
+
+    def test_transformer_carries_uneven_single_phase_loads(self) -> None:
+        for loads in ([("H", 7.0, 1)], [("H", 2.0, 3)], [("H", 1.0, 5)], [("H", 2.0, 2)]):
+            servo = load("SRV", "servo", 0.4, voltage=220, phases=3)
+            for extra in ([], [servo]):
+                d = design(*[load(t, "heater", kw, qty, voltage=220, phases=1) for t, kw, qty in loads], *extra)
+                s = d.power_summary
+                t1 = next(c for c in s.supply_circuits if c.device_tag == "-T1")
+                heater = next(c for c in d.load_calculations if c.tag == "H")
+                rated_a = s.transformer_kva * 1000 / 220 / (3 ** 0.5 if t1.phases == 3 else 1)
+                with self.subTest(loads=loads, three_phase_load=bool(extra)):
+                    if extra:
+                        self.assertEqual(t1.phases, 3)
+                    if t1.phases == 1:
+                        self.assertGreaterEqual(rated_a, heater.rated_current_a * heater.quantity)
+                    else:
+                        per_line = {1: 1.0, 2: 3 ** 0.5, 3: 3 ** 0.5, 5: 7 ** 0.5}[heater.quantity] if heater.quantity != 2 else 3 ** 0.5
+                        self.assertGreaterEqual(rated_a, heater.rated_current_a * per_line)
+
+    def test_wires_are_sized_for_the_temperature_in_the_panel(self) -> None:
+        d = design(load("H", "heater", 25), load("INV", "motor_inv", 11, 4), ambient_temp_c=25, max_internal_temp_c=50)
+        h = next(c for c in d.load_calculations if c.tag == "H")
+        self.assertGreaterEqual(allowable_ampacity(h.wire_sq, 50), h.breaker_rating_a)
+
+    def test_breaking_capacity_is_checked_at_the_busbar(self) -> None:
+        d = design(load("H", "heater", 5.5), load("INV", "motor_inv", 22), SAFETY, supply_transformer_kva=1000, feeder_length_m=5)
+        s = d.power_summary
+        self.assertGreater(s.ik3_main_ka, 18)
+        self.assertTrue(all(b.ik3_branch_ka == s.ik3_main_ka for b in s.selectivity_checks))
+        self.assertIn("-Q_T1", {r.target_tag for r in d.rule_checks if r.rule_id == "ERC-005"})
 
     def test_parts_without_a_type_name_no_manufacturer(self) -> None:
         d = design(load("M", "motor_dol", 2.2), load("S", "sensor_group", qty=4), SAFETY)
@@ -255,6 +353,20 @@ class ConsistencyTest(unittest.TestCase):
         d = design(load("CONV", "motor_inv", 2.2, 2), load("Y", "solenoid_group", qty=8), SAFETY)
         self.assertEqual([], d.panel_layout.layout_issues)
         self.assertLessEqual({"-T1", "-Z1", "-Z2", "-KR1", "-KR8", "-K_SAF1"}, {c.tag for c in d.panel_layout.components})
+
+    def test_breakers_have_the_size_of_the_catalogue(self) -> None:
+        for vendor, width in (("LS Electric", 75), ("Schneider Electric", 105), ("Mitsubishi Electric", 90), ("Siemens", 77)):
+            d = design(load("P", "motor_dol", 1.5), preferred_vendor=vendor)
+            self.assertEqual(width, next(c.w_mm for c in d.panel_layout.components if c.tag == "-Q1"), vendor)
+        d = design(load("INV", "motor_inv", 5.5), preferred_vendor="Mitsubishi Electric")
+        self.assertEqual((220, 150), next((c.w_mm, c.h_mm) for c in d.panel_layout.components if c.tag == "-U1"))
+        # A type that is not in the table takes the largest size of its rating
+        self.assertEqual((105.0, 165.0), breaker_outline(100, "own part")[:2])
+
+    def test_small_panel_stays_in_the_small_enclosure(self) -> None:
+        d = design(load("A", "motor_dol", 1.5), load("B", "motor_dol", 2.2), power_system="3P_440V_60Hz")
+        self.assertEqual("Rittal AX 1281.000", d.power_summary.enclosure_part)
+        self.assertNotIn("LAY-004", rules(d, "ERROR"))
 
     def test_layout_drawing_is_to_scale(self) -> None:
         layout = design(load("SOL_01", "solenoid_group", qty=16), SAFETY).panel_layout
@@ -333,6 +445,25 @@ class InputTest(unittest.TestCase):
         self.assertAlmostEqual(loads["motor_dol"].power_kw, 11.19, 1)
         self.assertEqual((loads["motor_dol"].quantity, loads["heater"].power_kw, loads["heater"].quantity, loads["heater"].voltage), (3, 1.5, 6, 220))
         self.assertTrue(res.extracted_notes)
+
+    def test_specification_figures_are_not_misread(self) -> None:
+        def read(text: str) -> tuple[Any, Any]:
+            p = parse_nl_spec(CopilotParseRequest(prompt=text)).suggested_project
+            return p.settings, next(x for x in p.loads if "추가" not in x.name)
+
+        for text, kind, kw, qty in (
+            ("펌프 1/2 HP 2대", "motor_dol", 0.373, 2), ("펌프 7 1/2 HP 1대", "motor_dol", 5.593, 1), ("모터 2 x 1.5kW", "motor_dol", 1.5, 2),
+            ("교반기 모터 1.5~2.2kW 2대", "motor_dol", 2.2, 2), ("밸브 구동 모터 0.4kW 3대", "motor_dol", 0.4, 3), ("안전 도어 모터 1.5kW 1대", "motor_dol", 1.5, 1),
+            ("냉각팬 0.75kW 2대", "motor_dol", 0.75, 2), ("호이스트 1.5kW 1대", "motor_dol", 1.5, 1), ("No. 2 pump 7.5 kW", "motor_dol", 7.5, 1),
+        ):
+            x = read(text)[1]
+            self.assertEqual((x.load_type, round(x.power_kw, 3), x.quantity), (kind, kw, qty), text)
+        self.assertEqual(read("컨베이어 인버터 1.5kW 속도 30 m/min")[1].cable_length_m, 15)
+        self.assertEqual(read("펌프 2.2kW 1대 케이블 12.5m")[1].cable_length_m, 12.5)
+        settings, pump = read("펌프 2.2kW 380V 2대, 제어전원 220V")
+        self.assertEqual((settings.power_system, pump.voltage), ("3P_380V_60Hz", 380))
+        self.assertEqual(read("펌프 5.5kW 1대, 주위온도 0~45℃")[0].ambient_temp_c, 45)
+        self.assertEqual(read("Ambient temperature -10 to +40°C, pump 5.5 kW x 1")[0].ambient_temp_c, 40)
 
     def test_text_without_loads_creates_no_loads(self) -> None:
         res = parse_nl_spec(CopilotParseRequest(prompt="모터는 신뢰성 있는 제품을 사용한다."))

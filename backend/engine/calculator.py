@@ -10,8 +10,8 @@ import math
 
 from backend.catalog import (
     MIN_POWER_WIRE_SQ,
-    PLC_ACCESSORIES,
     PLC_CATALOG,
+    RELAY_COIL_A,
     SAFETY_RELAY_BY_VENDOR,
     SPD_BY_PHASES,
     BreakerSpec,
@@ -19,7 +19,9 @@ from backend.catalog import (
     DriveSpec,
     SmpsSpec,
     TransformerSpec,
+    CoilPower,
     WireChoice,
+    coil_power,
     max_available,
     next_standard_breaker_rating,
     overload_relay_series,
@@ -34,6 +36,7 @@ from backend.catalog import (
     sq_to_awg,
 )
 from backend.engine.placement import ENCLOSURES, choose_enclosure
+from backend.engine.plc_rack import plan_rack
 from backend.models import (
     BomItem,
     CustomCatalogItem,
@@ -45,6 +48,7 @@ from backend.models import (
     Project,
     SelectionIssue,
     SelectivityBranchItem,
+    SupplyCircuit,
     ThermalAnalysis,
 )
 
@@ -169,18 +173,30 @@ def _min_earth_fault_a(
     return c_min * u0 / max(math.hypot(r, x), 1e-6)
 
 
-# Rittal TopTherm fan, its outlet filter, air flow in m³/h at 60 Hz with this one filter, price
+# Rittal Blue e+ filter fans (230 V single-phase): part, matching outlet filter, m³/h with that outlet filter (lower of
+# 50 and 60 Hz, pleated filters), price including the outlet filter, rated current in A.
 FILTER_FANS = (
-    ("SK 3241.100", "SK 3240.200", 182, 185000),
-    ("SK 3243.100", "SK 3243.200", 460, 320000),
+    ("SK 3241.700", "SK 3240.300", 242, 185000, 0.32),
+    ("SK 3243.700", "SK 3243.300", 565, 320000, 0.47),
 )
-# Rittal Blue e+ wall-mounted units (110-240 V single-phase): total cooling output in W at L35/L35 and L35/L50, price
+# Rittal Blue e+ wall-mounted units with refrigerant R-1234yf (110-240 V single-phase): total cooling output in W at
+# L35/L35 and L35/L50, price, input current in A at 220 V (half of the maker's figure for 110 V).
 COOLING_UNITS = (
-    ("SK 3179.800", 520, 320, 1180000),
-    ("SK 3184.800", 1000, 600, 1650000),
-    ("SK 3185.830", 1600, 1200, 2250000),
-    ("SK 3187.930", 2600, 1700, 2980000),
+    ("SK 3479.800", 500, 230, 1180000, 3.3),
+    ("SK 3484.800", 920, 550, 1650000, 3.7),
+    ("SK 3485.830", 1600, 1100, 2250000, 3.7),
+    ("SK 3487.930", 2600, 1700, 2980000, 5.5),
 )
+# The coolers need at least 16 A (15 A for UL); these are the maker's own 3-pole breakers: part, spec, breaking capacity in kA.
+COOLER_BREAKERS = {
+    "IEC": ("SK 3235.610", "냉각기 전원용 차단기 3P 16A (Siemens 3RV2021-4AA10)", 55),
+    "UL": ("SK 3235.620", "냉각기 전원용 차단기 3P (UL/CSA, Siemens 3RV2711-4AD10)", 65),
+}
+COOLING_VOLTAGE = 220
+
+# (manufacturer, part number, spec, price, lead days)
+INTERPOSING_RELAY = ("Omron", "G2R-1-SN DC24(S)", "중간 릴레이 1c 10A + DIN 소켓 P2RF-05-E 포함 (PLC 출력과 코일 사이)", 9500, 2)
+SAFETY_RELAY_A = 0.2  # electronics of a safety relay and its monitoring circuit at 24 V DC
 
 
 def _compute_iec60890_thermal(
@@ -191,10 +207,10 @@ def _compute_iec60890_thermal(
     ambient_c: float,
     max_internal_c: float,
     total_heat_w: float,
-) -> tuple[ThermalAnalysis, str, tuple[str, str, str, str, int, int, int, str]]:
+) -> tuple[ThermalAnalysis, str, list[tuple[str, str, str, str, int, int, int, str]]]:
     """IEC 60890 effective enclosure surface & cooling unit selection.
 
-    Returns (ThermalAnalysis, cooling_solution_summary, bom_tuple).
+    Returns (ThermalAnalysis, cooling_solution_summary, parts for the BOM).
     """
     w, h, d = enc_w_mm / 1000.0, enc_h_mm / 1000.0, enc_d_mm / 1000.0
 
@@ -213,36 +229,40 @@ def _compute_iec60890_thermal(
     net_cool_w = max(0.0, total_heat_w - natural_w) + wall_gain_w
     uncooled_temp = ambient_c + total_heat_w / max(k_wall, 0.1)
     req_airflow = round(3.1 * net_cool_w / delta_t * 1.2, 1) if net_cool_w > 0 and delta_t >= 1.0 else 0.0
-    units = 1
+    units, input_a = 1, 0.0
 
     if net_cool_w <= 0.0 and uncooled_temp <= max_internal_c - 2.0:
         mode, part, cap_w = "NATURAL", "SK 3237.200", int(round(natural_w))
         cooled_temp = round(uncooled_temp, 1)
         sol = f"IEC 60890 자연 대류 방열 충분 (유효면적 {ae:.2f}m², 자연방열 {natural_w:.0f}W ≥ {total_heat_w:.0f}W)"
-        bom_item = ("방열 액세서리", "Rittal", part, "배기 필터 116.5×116.5 mm (자연대류 통기, IP54)", 2, 32000, 3, "-E_VENT")
+        parts = [("방열 액세서리", "Rittal", part, "배기 필터 116.5×116.5 mm (자연대류 통기, IP54)", 2, 32000, 3, "-E_VENT")]
     elif delta_t >= 7.0 and net_cool_w <= 550.0 and req_airflow <= FILTER_FANS[-1][2]:
         mode = "FILTER_FAN"
-        part, outlet, fan_flow, price = next(f for f in FILTER_FANS if req_airflow <= f[2])
+        part, outlet, fan_flow, price, input_a = next(f for f in FILTER_FANS if req_airflow <= f[2])
         cap_w = int(round(fan_flow * delta_t / 3.1))
         # Steady state: walls and air stream (80% of the flow: filters clog in service) carry the heat away.
         cooled_temp = round(ambient_c + total_heat_w / (k_wall + 0.8 * fan_flow / 3.1), 1)
         sol = f"IEC 60890 강제 필터 팬 ({part}, {fan_flow} m³/h | 필요풍량 {req_airflow} m³/h, 순냉각 {net_cool_w:.0f}W)"
-        bom_item = ("냉각 팬", "Rittal", part, f"TopTherm 필터팬 {fan_flow} m³/h (배기필터 {outlet} 1개 포함, 230V 1상, 장착 시 IP54)", 1, price, 4, "-M_FAN1")
+        parts = [
+            ("냉각 팬", "Rittal", part, f"Blue e+ 필터팬 {fan_flow} m³/h (단상 230V {input_a}A, 장착 시 IP54, 단가는 배기 필터 포함)", 1, price, 4, "-M_FAN1"),
+            ("냉각 팬 배기 필터", "Rittal", outlet, f"{part}용 배기 필터 (주름 필터 포함, 단가는 팬에 포함)", 1, 0, 4, "-E_VENT"),
+        ]
     else:
         mode = "PANEL_AC"
         req_ac_w = max(500.0, net_cool_w * 1.25)
         # Listed at 35 °C and 50 °C ambient (35 °C inside); in between the output falls about linearly.
         hot = min(max((ambient_c - 35.0) / 15.0, 0.0), 1.0)
-        ac_units = [(name, int(w35 + (w50 - w35) * hot), cost) for name, w35, w50, cost in COOLING_UNITS]
+        ac_units = [(name, int(w35 + (w50 - w35) * hot), cost, amps) for name, w35, w50, cost, amps in COOLING_UNITS]
         units = max(1, math.ceil(req_ac_w / ac_units[-1][1]))
-        part, unit_w, price = next(u for u in ac_units if u[1] * units >= req_ac_w)
+        part, unit_w, price, input_a = next(u for u in ac_units if u[1] * units >= req_ac_w)
         cap_w = unit_w * units
         balance = ambient_c + (total_heat_w - cap_w) / max(k_wall, 0.1)
         cooled_temp = round(max(min(35.0, max_internal_c), balance), 1)
         cnt = f"{units}대 × " if units > 1 else ""
         sol = f"IEC 60890 밀폐형 판넬 에어컨 ({cnt}{part}, 냉각능력 합계 {cap_w}W ≥ 필요 {req_ac_w:.0f}W | 미냉각 시 {uncooled_temp:.1f}°C)"
-        tag = "-A_COOL1" if units == 1 else f"-A_COOL1..{units}"
-        bom_item = ("판넬 쿨러", "Rittal", part, f"Blue e+ 제어반 냉각기 {unit_w}W (주위 {ambient_c:g}°C 기준, 단상 110-240V 전원 회로 별도)", units, price, 10, tag)
+        parts = [
+            ("판넬 쿨러", "Rittal", part, f"Blue e+ 제어반 냉각기 {unit_w}W (주위 {ambient_c:g}°C 기준, 단상 110-240V, 냉매 R-1234yf)", units, price, 10, tag_range(cooling_tags(mode, units))),
+        ]
 
     analysis = ThermalAnalysis(
         enclosure_w_mm=enc_w_mm,
@@ -259,9 +279,14 @@ def _compute_iec60890_thermal(
         recommended_cooling_part=part,
         recommended_cooling_capacity_w=cap_w,
         cooling_unit_count=units,
+        cooling_input_a=input_a,
         thermal_margin_c=round(max_internal_c - cooled_temp, 1),
     )
-    return analysis, sol, bom_item
+    return analysis, sol, parts
+
+
+def cooling_tags(mode: str, units: int) -> list[str]:
+    return ["-M_FAN1"] if mode == "FILTER_FAN" else [f"-A_COOL{i}" for i in range(1, units + 1)]
 
 
 def tag_range(tags: list[str]) -> str:
@@ -425,13 +450,32 @@ def is_transformer_fed(load_voltage: int, sys_v: int) -> bool:
     return sys_v >= 340 and 200 <= load_voltage <= 240
 
 
+def _three_phase_kva_for(single_phase_kva: list[float]) -> float:
+    """Rating a three-phase transformer needs for single-phase loads between its lines.
+
+    The loads are spread over the three line pairs, largest first; the most loaded line decides.
+    """
+    pairs = [0.0, 0.0, 0.0]
+    for kva in sorted(single_phase_kva, reverse=True):
+        pairs[pairs.index(min(pairs))] += kva
+    line = max(math.sqrt(a * a + b * b + a * b) for a, b in ((pairs[0], pairs[1]), (pairs[1], pairs[2]), (pairs[2], pairs[0])))
+    return math.sqrt(3) * line
+
+
 def compute_electrical_and_bom(
     project: Project,
     plc_modules: list[PlcModule],
     custom_catalog: list[CustomCatalogItem] | None = None,
     custom_macros: list[CustomEplanMacro] | None = None,
+    _cooling: ThermalAnalysis | None = None,
+    _min_enclosure: int = 0,
+    _pass: int = 0,
 ) -> tuple[PowerSummary, list[LoadCalculationResult], list[BomItem], int]:
-    """Run deterministic electrical formulas, IEC 60909/60890 analysis, select components, and compile SSOT BOM."""
+    """Run deterministic electrical formulas, IEC 60909/60890 analysis, select components, and compile SSOT BOM.
+
+    Coolers and fans are chosen last, from the heat of everything else, but they also load the supply. The design is
+    therefore repeated with the ``_cooling`` found by the previous pass until the result no longer changes.
+    """
 
     macro_by_type: dict[str, CustomEplanMacro] = {m.target_load_type: m for m in (custom_macros or [])}
 
@@ -445,6 +489,8 @@ def compute_electrical_and_bom(
     sys_v, sys_p = POWER_SYSTEM_SPECS.get(st.power_system, (380, 3))
     vendor = st.preferred_vendor
     ambient = st.ambient_temp_c
+    # Every outgoing circuit also runs inside the panel, where it may get as warm as the limit the cooling is designed for.
+    wire_temp = max(ambient, st.max_internal_temp_c)
     min_power_sq = MIN_POWER_WIRE_SQ.get(st.standard_profile, 1.5)
     pick = _Selector(vendor, custom_catalog or [])
     tags = _Tags()
@@ -498,7 +544,9 @@ def compute_electrical_and_bom(
     max_starting_delta_a = 0.0
     total_dc24v_a = 0.0
     total_heat_w = 0.0
-    lv220_kva = 0.0
+    t1_three_phase_kva = 0.0
+    t1_single_phase_kva: list[float] = []
+    coil_peak_a = 0.0
     single_phase_units = 0
     max_single_phase_a = 0.0
     estop_idx = 1
@@ -541,7 +589,7 @@ def compute_electrical_and_bom(
             # Heaters have no other overload protection, so the breaker must protect the cable (In <= Iz).
             # Motor and drive circuits are overload-protected by the THR / drive electronics.
             wire = select_wire(
-                design_a, v, ph, load.cable_length_m, ambient,
+                design_a, v, ph, load.cable_length_m, wire_temp,
                 protective_rating_a=float(brk.rated_a) if is_heater else 0.0,
                 min_sq=min_power_sq,
             )
@@ -554,6 +602,8 @@ def compute_electrical_and_bom(
             f_tags: list[str] = []
             u_tags: list[str] = []
             z_tags: list[str] = []
+            relay_tags: list[str] = []
+            coil: CoilPower | None = None
             heat_w = brk.heat_w * qty
             dc24_a = 0.0
 
@@ -562,7 +612,9 @@ def compute_electrical_and_bom(
                 mc_part = mc.part_number
                 k_tags, f_tags = tags.take("K", qty), tags.take("F", qty)
                 dev_tags = tags.take("M", qty)
-                add_bom("전자접촉기 (MC)", mc.vendor, mc.part_number, mc.spec, qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
+                coil = coil_power(mc.part_number, mc.rated_a)
+                coil_peak_a = max(coil_peak_a, coil.pull_in_a - coil.holding_a)
+                add_bom("전자접촉기 (MC)", mc.vendor, mc.part_number, f"{mc.spec}, {coil.label}", qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
                 relay = select_overload_relay(mc, unit_in)
                 if relay:
                     thr_part, note = relay.part_number, f"과부하 계전기 조정범위 {relay.min_a:g}~{relay.max_a:g}A"
@@ -572,7 +624,11 @@ def compute_electrical_and_bom(
                 if relay:
                     row = bom_acc[("열동계전기 (THR)", mc.vendor, thr_part)]
                     row["spec"] += f"{', ' if ' 설정 ' in row['spec'] else ' · 설정 '}{tag_range(f_tags)} {unit_in:.1f}A"
-                dc24_a = 0.12 * qty
+                # A coil takes more than most PLC outputs may switch (often 0.1 to 0.5 A per point)
+                relay_tags = [f"-KA{t[2:]}" for t in k_tags]
+                on_plate(relay_tags, "relay", f"{load.name} Relay", INTERPOSING_RELAY[1], heat=0.5)
+                add_bom("릴레이 보드", *INTERPOSING_RELAY[:2], INTERPOSING_RELAY[2], qty, *INTERPOSING_RELAY[3:], tag_range(relay_tags))
+                dc24_a = (coil.holding_a + RELAY_COIL_A) * qty
                 heat_w += (mc.heat_w + 3.0) * qty
 
             elif load.load_type in ("motor_inv", "servo"):
@@ -604,9 +660,11 @@ def compute_electrical_and_bom(
                 k_tags = tags.take("K", qty)
                 dev_tags = tags.take("E", qty)
                 b_tags = tags.take("B", qty)
-                add_bom("SSR / 접촉기", mc.vendor, mc.part_number, f"히터 제어용 {mc.spec}", qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
+                coil = coil_power(mc.part_number, mc.rated_a)
+                coil_peak_a = max(coil_peak_a, coil.pull_in_a - coil.holding_a)
+                add_bom("SSR / 접촉기", mc.vendor, mc.part_number, f"히터 제어용 {mc.spec}, {coil.label}", qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
                 add_bom("온도조절기", "Autonics", "TK4S-14RN", "PID 디지털 온도조절기 48x48", qty, 58000, 2, tag_range(b_tags))
-                dc24_a = 0.10 * qty
+                dc24_a = coil.holding_a * qty
                 heat_w += mc.heat_w * qty
 
             via_t1 = is_transformer_fed(v, sys_v)
@@ -618,14 +676,16 @@ def compute_electrical_and_bom(
             total_demand_ac_a += unit_in * qty * load.demand_factor * bus_scale
             if load.load_type in MOTION_LOAD_TYPES:
                 motion_rated_a += unit_in * qty * bus_scale
-            if sys_p == 3 and ph == 1:
+            if sys_p == 3 and ph == 1 and not via_t1:
                 single_phase_units += qty
                 max_single_phase_a = max(max_single_phase_a, unit_in * v / sys_v)
             max_starting_delta_a = max(max_starting_delta_a, (start_a - unit_in) * bus_scale)
             total_dc24v_a += dc24_a
             total_heat_w += heat_w
-            if via_t1:
-                lv220_kva += unit_kw / (pf * eff) * qty
+            if via_t1 and ph == 3:
+                t1_three_phase_kva += unit_kw / (pf * eff) * qty
+            elif via_t1:
+                t1_single_phase_kva += [unit_kw / (pf * eff)] * qty
 
             results.append(
                 LoadCalculationResult(
@@ -638,6 +698,8 @@ def compute_electrical_and_bom(
                     overload_tags=f_tags,
                     drive_tags=u_tags,
                     filter_tags=z_tags,
+                    relay_tags=relay_tags,
+                    coil_pull_in_a=round(coil.pull_in_a, 2) if coil else 0.0,
                     rated_current_a=round(unit_in, 2),
                     design_current_a=round(design_a, 2),
                     starting_current_a=round(start_a, 2),
@@ -662,9 +724,10 @@ def compute_electrical_and_bom(
             grp_a = per_point_a * qty
             design_a = grp_a * 1.25
             # Each point has its own conductor; the group feeder carries the sum.
-            wire = select_wire(max(design_a, 0.5), 24, 0, load.cable_length_m, ambient, max_vdrop_pct=5.0)
+            wire = select_wire(max(design_a, 0.5), 24, 0, load.cable_length_m, wire_temp, max_vdrop_pct=5.0)
             pick.wire(wire, load.tag, design_a)
             dev_tags = tags.take("Y" if is_sol else "B", qty)
+            relay_tags: list[str] = []
             cp_a = max(2 if is_sol else 4, int(math.ceil(design_a / 2.0) * 2))
             cp_part = f"CP-2P-{cp_a}A (DC24V)"
             f_tags = tags.take("F")
@@ -672,14 +735,15 @@ def compute_electrical_and_bom(
             on_plate(f_tags, "circuit_protector", f"{load.name} DC24V CP", cp_part, cp_a)
             if is_sol:
                 relay_tags = [f"-KR{t[2:]}" for t in dev_tags]
-                on_plate(relay_tags, "relay", f"{load.name} Relay", "G2R-1-SN DC24(S)", heat=0.5)
-                add_bom("릴레이 보드", "Omron", "G2R-1-SN DC24(S)", "중간 릴레이 1c 10A + DIN 소켓 P2RF-05-E 포함 (솔레노이드 구동)", qty, 9500, 2, tag_range(relay_tags))
+                on_plate(relay_tags, "relay", f"{load.name} Relay", INTERPOSING_RELAY[1], heat=0.5)
+                add_bom("릴레이 보드", *INTERPOSING_RELAY[:2], INTERPOSING_RELAY[2], qty, *INTERPOSING_RELAY[3:], tag_range(relay_tags))
                 if load.has_surge_suppressor:
                     add_bom("서지 억제기", "-", "플라이백 다이오드 DC24V", "솔레노이드 코일 병렬 서지 억제 (제조사·형번 지정 필요)", qty, 4500, 2, tag_range(dev_tags))
             else:
                 add_bom("센서 분배 단자대", "Phoenix Contact", "PT 2.5-3L", "3단 센서용 푸시인 단자대", qty, 3200, 2, tag_range(dev_tags))
             heat_w = qty * (1.2 if is_sol else 0.25)
-            total_dc24v_a += grp_a
+            relay_a = RELAY_COIL_A * len(relay_tags)
+            total_dc24v_a += grp_a + relay_a
             total_heat_w += heat_w
             results.append(
                 LoadCalculationResult(
@@ -688,6 +752,7 @@ def compute_electrical_and_bom(
                     phases=0,
                     source_tag="-G1",
                     breaker_tags=f_tags,
+                    relay_tags=relay_tags,
                     rated_current_a=round(grp_a, 2),
                     design_current_a=round(design_a, 2),
                     starting_current_a=round(grp_a * (1.1 if is_sol else 1.0), 2),
@@ -698,7 +763,7 @@ def compute_electrical_and_bom(
                     breaker_rating_a=cp_a,
                     breaker_icu_ka=0,
                     breaker_part=cp_part,
-                    dc24v_current_a=round(grp_a, 2),
+                    dc24v_current_a=round(grp_a + relay_a, 2),
                     heat_loss_w=round(heat_w, 1),
                     formula_trace=f"I_dc24 = {qty}ea × {per_point_a}A = {grp_a:.2f}A (동시율 100% 기준)",
                 )
@@ -730,20 +795,24 @@ def compute_electrical_and_bom(
         add_bom("비상정지 스위치", "IDEC", "XW1E-BV402M-R", "Ø22 2NC 강제개리 비상정지", qty, 28000, 3, tag_range(estops))
         mc_saf, mc_status, mc_src = pick.contactor(max(18.0, motion_rated_a), dev_tag)
         safety_part = mc_saf.part_number
+        coil = coil_power(mc_saf.part_number, mc_saf.rated_a)
+        coil_peak_a = max(coil_peak_a, (coil.pull_in_a - coil.holding_a) * mc_cnt)  # both close together
+        dc24_a = SAFETY_RELAY_A + coil.holding_a * mc_cnt
+        cp_a = next(r for r in (4, 6, 10, 16, 20) if r >= dc24_a * 1.25)
+        cp_part = f"CP-2P-{cp_a}A (DC24V)"
         on_plate(ks_tags, "contactor", "Safety Contactor", mc_saf.part_number, max(18.0, motion_rated_a), mc_saf.heat_w)
         add_bom(
             "안전 이중화 접촉기" if redundant else "안전 접촉기", mc_saf.vendor, mc_saf.part_number,
-            f"동력 차단용 {mc_saf.spec} (미러접점 EDM 피드백)", mc_cnt, mc_saf.price_krw, mc_saf.lead_days,
+            f"동력 차단용 {mc_saf.spec} (미러접점 EDM 피드백), {coil.label}", mc_cnt, mc_saf.price_krw, mc_saf.lead_days,
             ", ".join(ks_tags), mc_status, mc_src,
         )
         f_tags = tags.take("F")
-        add_bom("서킷 프로텍터 (CP)", "-", "CP-2P-4A (DC24V)", "DC24V 제어회로 보호용 2P 4A (제조사·형번 지정 필요)", 1, 26000, 3, f_tags[0])
-        on_plate(f_tags, "circuit_protector", "Safety Circuit DC24V CP", "CP-2P-4A (DC24V)", 4)
+        add_bom("서킷 프로텍터 (CP)", "-", cp_part, f"DC24V 제어회로 보호용 2P {cp_a}A (제조사·형번 지정 필요)", 1, 26000, 3, f_tags[0])
+        on_plate(f_tags, "circuit_protector", "Safety Circuit DC24V CP", cp_part, cp_a)
         heat_w = (8.0 if redundant else 6.0) + mc_saf.heat_w * mc_cnt
-        dc24_a = 0.45 if redundant else 0.25
         total_dc24v_a += dc24_a
         total_heat_w += heat_w
-        wire = select_wire(max(dc24_a * 1.25, 0.5), 24, 0, load.cable_length_m, ambient, max_vdrop_pct=5.0)
+        wire = select_wire(max(dc24_a * 1.25, 0.5), 24, 0, load.cable_length_m, wire_temp, max_vdrop_pct=5.0)
         pick.wire(wire, load.tag, dc24_a)
         results.append(
             LoadCalculationResult(
@@ -755,14 +824,15 @@ def compute_electrical_and_bom(
                 contactor_tags=ks_tags,
                 rated_current_a=round(dc24_a, 2),
                 design_current_a=round(dc24_a * 1.25, 2),
-                starting_current_a=round(dc24_a, 2),
+                starting_current_a=round(SAFETY_RELAY_A + coil.pull_in_a * mc_cnt, 2),
+                coil_pull_in_a=round(coil.pull_in_a, 2),
                 wire_sq=wire.sq,
                 wire_awg=sq_to_awg(wire.sq),
                 wire_iz_a=wire.iz_a,
                 voltage_drop_pct=wire.vdrop_pct,
-                breaker_rating_a=4,
+                breaker_rating_a=cp_a,
                 breaker_icu_ka=0,
-                breaker_part="CP-2P-4A (DC24V)",
+                breaker_part=cp_part,
                 contactor_part=mc_saf.part_number,
                 dc24v_current_a=round(dc24_a, 2),
                 heat_loss_w=round(heat_w, 1),
@@ -779,36 +849,73 @@ def compute_electrical_and_bom(
             total_dc24v_a += cat_item.dc24v_a
             total_heat_w += cat_item.heat_w
 
-    if plc_modules:
-        add_bom(
-            "PLC 베이스·부속", "-", f"{st.plc_vendor} 베이스·부속",
-            f"별도 주문 부품: {PLC_ACCESSORIES[st.plc_vendor]} (모듈 {len(plc_modules)}개 기준, 형번 지정 필요)", 1, 0, 0, "-A1",
-        )
+    rack = plan_rack(st.plc_vendor, plc_modules)
+    for part in rack.parts:
+        add_bom(part.category, part.manufacturer, part.part_number, part.spec, part.quantity, 0, 0, part.tag)
+    for n in range(2, rack.supplies + 1):  # the first one is among the modules
+        psu = plc_cat["PSU"]
+        add_bom("PLC (PSU)", psu.vendor, psu.part_number, psu.spec, 1, psu.price_krw, psu.lead_days, f"-A{n}.0")
+        on_plate([f"-A{n}.0"], "plc_supply", f"PLC PSU (Rack {n})", psu.part_number, heat=psu.heat_w)
+        total_heat_w += psu.heat_w
 
-    smps_req_a = max(total_dc24v_a * 1.25, 2.0)
+    # Contactors are taken to close one after the other, only the pair of a safety circuit closes together.
+    smps_req_a = max(total_dc24v_a * 1.25, total_dc24v_a + coil_peak_a, 2.0)
     smps, smps_status, smps_src = pick.smps(smps_req_a, sys_v, sys_p)
     add_bom("SMPS (DC24V)", smps.vendor, smps.part_number, smps.spec, 1, smps.price_krw, smps.lead_days, "-G1", smps_status, smps_src)
     total_heat_w += (total_dc24v_a * 24.0) * 0.14
     smps_input_va = smps.output_w / SMPS_EFFICIENCY
+    cooled = _cooling if _cooling and _cooling.cooling_input_a > 0 else None
+    cooling_units = cooled.cooling_unit_count if cooled else 0
+    cooling_va = cooling_units * cooled.cooling_input_a * COOLING_VOLTAGE if cooled else 0.0
+    plc_va = rack.supply.va if rack.supply else 0.0
+    supply_circuits: list[SupplyCircuit] = []
+
+    def add_supply(device: str, name: str, source: str, volts: int, phases: int, amps: float, breaker: str, part: str, rating: int, length_m: float, icu_ka: int = 0, field: bool = False, min_sq: float = min_power_sq) -> None:
+        wire = select_wire(amps, volts, phases, length_m, wire_temp, protective_rating_a=float(rating), min_sq=min_sq)
+        pick.wire(wire, device, max(amps, rating))
+        supply_circuits.append(
+            SupplyCircuit(
+                device_tag=device, name=name, source_tag=source, voltage_v=volts, phases=phases, current_a=round(amps, 2),
+                breaker_tag=breaker, breaker_part=part, breaker_rating_a=rating, breaker_icu_ka=icu_ka, wire_sq=wire.sq, wire_awg=sq_to_awg(wire.sq), field=field,
+            )
+        )
+
     smps_from_mains = sys_v < 340 or smps.input_phases == 3
 
     # Step-down transformer -T1: 220V loads plus the 220V control supply (SMPS, PLC PSU) on 380V+ mains.
     # The mains neutral is not part of the project data, so an L-N control supply is never assumed.
     tr_part: str | None = None
     tr_kva = 0.0
+    t1_phases = 1
     if sys_v >= 340:
-        control_kva = (0.0 if smps_from_mains else smps_input_va / 1000.0) + 0.1
-        req_kva = max(1.0, (lv220_kva + control_kva) * 1.25)
+        single = [
+            *t1_single_phase_kva, 0.1, 0.0 if smps_from_mains else smps_input_va / 1000.0,
+            *([cooled.cooling_input_a * COOLING_VOLTAGE / 1000.0] * cooling_units if cooled else []), *[plc_va / 1000.0] * rack.supplies,
+        ]
+        spread_kva = _three_phase_kva_for(single)
+        # Without three-phase loads a three-phase unit is only worth it when the loads fill its phases evenly
+        t1_phases = 3 if sys_p == 3 and (t1_three_phase_kva > 0 or (sum(single) > 3.0 and spread_kva < 1.2 * sum(single))) else 1
+        load_kva = t1_three_phase_kva + spread_kva if t1_phases == 3 else sum(single)
+        req_kva = max(1.0, load_kva * 1.25)
         tr, tr_status, tr_src = pick.transformer(req_kva)
         tr_part, tr_kva = tr.part_number, tr.kva
-        add_bom("강압 변압기 (Transformer)", tr.vendor, tr.part_number, tr.spec, 1, tr.price_krw, tr.lead_days, "-T1", tr_status, tr_src)
+        add_bom("강압 변압기 (Transformer)", tr.vendor, tr.part_number, f"{tr.spec}, {'3상' if t1_phases == 3 else '단상'}, 부하 {load_kva:.1f}kVA", 1, tr.price_krw, tr.lead_days, "-T1", tr_status, tr_src)
         on_plate(["-T1"], "transformer", "Step-Down Transformer", tr.part_number, tr.kva, tr.heat_w)
         total_heat_w += tr.heat_w
-        t1_primary_a = tr_kva * 1000.0 / (math.sqrt(3) * sys_v if sys_p == 3 else sys_v)
+        t1_primary_a = tr_kva * 1000.0 / (math.sqrt(3) * sys_v if t1_phases == 3 else sys_v)
         t1_brk, t1_status, t1_src = pick.breaker(t1_primary_a * 1.25, "-T1", sys_v)
         add_bom("차단기 (MCCB)", t1_brk.vendor, t1_brk.part_number, t1_brk.spec, 1, t1_brk.price_krw, t1_brk.lead_days, "-Q_T1", t1_status, t1_src)
         on_plate(["-Q_T1"], "breaker", "Transformer -T1 primary MCCB", t1_brk.part_number, t1_brk.rated_a, t1_brk.heat_w)
         total_heat_w += t1_brk.heat_w
+        add_supply("-T1", "강압 변압기", "-Q0", sys_v, t1_phases, t1_primary_a, "-Q_T1", t1_brk.part_number, t1_brk.rated_a, 3.0, t1_brk.icu_ka)
+        if sys_p == 3 and t1_phases == 1:
+            # The whole transformer hangs on two mains phases, while its loads were added as balanced ones
+            uneven_a = sum(single) * 1000.0 / sys_v * (1.0 - 1.0 / math.sqrt(3))
+            total_demand_ac_a += uneven_a
+            total_rated_ac_a += uneven_a
+        elif t1_phases == 3:
+            single_phase_units += len(t1_single_phase_kva)
+            max_single_phase_a = max([max_single_phase_a, *(k * 1000.0 / sys_v for k in t1_single_phase_kva)])
 
     smps_v = sys_v if smps_from_mains else 220
     smps_ac_branch_a = smps_input_va / (math.sqrt(3) * smps_v if smps.input_phases == 3 else smps_v)
@@ -816,10 +923,37 @@ def compute_electrical_and_bom(
     add_bom("차단기 (MCCB)", g1_brk.vendor, g1_brk.part_number, g1_brk.spec, 1, g1_brk.price_krw, g1_brk.lead_days, "-Q_G1", g1_status, g1_src)
     on_plate(["-Q_G1"], "breaker", "SMPS -G1 supply MCCB", g1_brk.part_number, g1_brk.rated_a, g1_brk.heat_w)
     total_heat_w += g1_brk.heat_w
+    feed_220 = "-T1" if sys_v >= 340 else "-Q0"
+    add_supply("-G1", "DC24V 전원", "-Q0" if smps_from_mains else "-T1", smps_v, smps.input_phases if smps_from_mains else 1, smps_ac_branch_a, "-Q_G1", g1_brk.part_number, g1_brk.rated_a, 3.0, g1_brk.icu_ka)
 
-    smps_ac_a = smps_input_va / (math.sqrt(3) * sys_v if sys_p == 3 else sys_v)
-    total_demand_ac_a += smps_ac_a
-    total_rated_ac_a += smps_ac_a
+    if cooled:
+        fan = cooled.cooling_mode == "FILTER_FAN"
+        for n, device in enumerate(cooling_tags(cooled.cooling_mode, cooling_units), start=1):
+            q_tag = f"-Q_C{n}"
+            if fan:
+                part, rating, icu = "MCB-2P-4A (AC230V)", 4, 0
+                add_bom("소형 차단기 (MCB)", "-", part, "필터팬 전원용 2P 4A, 차단용량은 설치점 단락전류 이상 (제조사·형번 지정 필요)", 1, 0, 0, q_tag)
+            else:
+                (part, spec, icu), rating = COOLER_BREAKERS["UL" if st.standard_profile == "UL 508A" else "IEC"], 16
+                add_bom("냉각기 차단기", "Rittal", part, f"{spec}, 차단용량 {icu}kA", 1, 0, 10, q_tag)
+            on_plate([q_tag], "small_breaker", f"{device} supply", part, rating, 2.5)
+            total_heat_w += 2.5
+            add_supply(device, "필터팬" if fan else "제어반 냉각기", feed_220, COOLING_VOLTAGE, 1, cooled.cooling_input_a, q_tag, part, rating, 5.0, icu, field=True)
+        if sys_v < 340:
+            single_phase_units += cooling_units
+            max_single_phase_a = max(max_single_phase_a, cooled.cooling_input_a * COOLING_VOLTAGE / sys_v)
+
+    for n in range(1, rack.supplies + 1):
+        part = "MCB-2P-10A (AC230V)"
+        add_bom("소형 차단기 (MCB)", "-", part, "PLC 전원용 2P 10A, 차단용량은 설치점 단락전류 이상 (제조사·형번 지정 필요)", 1, 0, 0, f"-Q_A{n}")
+        on_plate([f"-Q_A{n}"], "small_breaker", f"PLC power supply (Rack {n})", part, 10, 2.0)
+        total_heat_w += 2.0
+        # XGT terminals take 0.75 to 2 mm², so the minimum of field wiring is not applied here
+        add_supply(f"-A{n}.0", "PLC 전원", feed_220, 220, 1, plc_va / 220.0, f"-Q_A{n}", part, 10, 3.0, min_sq=1.5)
+
+    supply_ac_a = (smps_input_va + cooling_va + plc_va * rack.supplies) / (math.sqrt(3) * sys_v if sys_p == 3 else sys_v)
+    total_demand_ac_a += supply_ac_a
+    total_rated_ac_a += supply_ac_a
     if single_phase_units % 3:
         # One or two single-phase units cannot be balanced over three phases: use the worst line current.
         extra = 0.58 * max_single_phase_a
@@ -829,7 +963,7 @@ def compute_electrical_and_bom(
     main_req_a = max(total_demand_ac_a * 1.25, total_demand_ac_a + max_starting_delta_a * 0.35, 15.0)
     main_brk, main_brk_status, main_src = pick.breaker(main_req_a, "-Q0", sys_v)
     main_wire = select_wire(
-        max(total_demand_ac_a * 1.25, 10.0), sys_v, sys_p, st.feeder_length_m, ambient,
+        max(total_demand_ac_a * 1.25, 10.0), sys_v, sys_p, st.feeder_length_m, ambient,  # outside the panel up to -Q0
         max_vdrop_pct=2.0, protective_rating_a=float(main_brk.rated_a), min_sq=min_power_sq,
     )
     pick.wire(main_wire, "-Q0", max(total_demand_ac_a * 1.25, main_brk.rated_a))
@@ -849,14 +983,17 @@ def compute_electrical_and_bom(
     else:
         start_idx = 2
     terminal_points = sum(m.used_channels for m in plc_modules)
-    enc = ENCLOSURES[choose_enclosure(start_idx, results, plc_modules, main_brk.rated_a, plate_devices, terminal_points)]
+    enc_idx = choose_enclosure(max(start_idx, _min_enclosure), results, plc_modules, main_brk.rated_a, main_brk.part_number, smps.output_a, plate_devices, terminal_points, supply_circuits)
+    enc = ENCLOSURES[enc_idx]
     add_bom("제어반 외함", enc.manufacturer, enc.part_number, f"{enc.protection} 분체도장 외함 {enc.label}", enc.bays, enc.unit_price_krw, 7, "=A1+P1")
     if "VX" in enc.part_number:
-        joining = ", 연립 키트" if enc.bays > 1 else ""
-        add_bom("외함 측판·부속", "-", f"VX 외함용 측판{joining}", f"측판 1조{joining} (외함에 포함되지 않음, 형번 지정 필요)", 1, 0, 0, "=A1+P1")
+        side_panel = {500: "VX 8105.245", 600: "VX 8106.245"}[enc.d_mm]
+        add_bom("외함 측판", "Rittal", side_panel, f"VX용 나사 고정 측판 {enc.h_mm} × {enc.d_mm} mm (1조 2장, 외함에 포함되지 않음)", 1, 0, 7, "=A1+P1")
+        if enc.bays > 1:
+            add_bom("외함 연립 키트", "Rittal", "VX 8617.500", "내부 연립 브래킷·실 (이음부 1곳에 1조 6개)", enc.bays - 1, 0, 7, "=A1+P1")
 
     # IEC 60890 thermal & cooling analysis
-    thermal_analysis, cooling_sol, cool_bom = _compute_iec60890_thermal(
+    thermal_analysis, cooling_sol, cooling_parts = _compute_iec60890_thermal(
         enc_w_mm=enc.w_mm,
         enc_h_mm=enc.h_mm,
         enc_d_mm=enc.d_mm,
@@ -865,7 +1002,12 @@ def compute_electrical_and_bom(
         max_internal_c=st.max_internal_temp_c,
         total_heat_w=total_heat_w,
     )
-    add_bom(*cool_bom)
+    chosen = (thermal_analysis.recommended_cooling_part, thermal_analysis.cooling_unit_count) if thermal_analysis.cooling_input_a else None
+    supplied = (cooled.recommended_cooling_part, cooled.cooling_unit_count) if cooled else None
+    if chosen != supplied and _pass < 12:
+        return compute_electrical_and_bom(project, plc_modules, custom_catalog, custom_macros, thermal_analysis, enc_idx, _pass + 1)
+    for cooling_part in cooling_parts:
+        add_bom(*cooling_part)
 
     # IEC 60909 short-circuit current & breaker selectivity
     feeder_assumed = st.feeder_sq_mm2 is None
@@ -890,14 +1032,11 @@ def compute_electrical_and_bom(
             # Drives switch off output faults electronically; only directly fed circuits rely on the breaker.
             cables = [(st.feeder_length_m, feeder_sq), (length_by_id.get(res.unit_id, 15.0), res.wire_sq)]
             ik1_end = round(_min_earth_fault_a(sys_v, sys_p, r_tr, x_tr, cables), 1)
-        # Fault level at the outgoing breaker terminals (2 m of internal wiring).
-        r_br = r_main + RHO_CU_20 * 2.0 / max(res.wire_sq, 1.5)
-        x_br = x_main + X_CABLE * 2.0
-        divisor = math.sqrt(3.0) if sys_p == 3 else 2.0
-        ik3_br = (1.05 * sys_v) / (divisor * max(math.hypot(r_br, x_br), 1e-6)) / 1000.0
+        # The breakers sit next to each other, so the short wires ahead of a branch breaker are not counted on.
+        ik3_br = ik3_main
         if res.source_tag == "-T1" and tr_kva > 0:
             # Behind the step-down transformer its own impedance (assumed 4%) limits the fault current.
-            ik3_br = min(ik3_br * sys_v / 220.0, tr_kva / 0.04 / (math.sqrt(3.0) * 220.0) if sys_p == 3 else tr_kva / 0.04 / 220.0)
+            ik3_br = min(ik3_br * sys_v / 220.0, tr_kva / 0.04 / (math.sqrt(3.0) * 220.0) if t1_phases == 3 else tr_kva / 0.04 / 220.0)
         ik3_br = round(ik3_br, 2)
 
         ratio = round(main_brk.rated_a / max(res.breaker_rating_a, 1), 2)
@@ -935,7 +1074,7 @@ def compute_electrical_and_bom(
     bom_items, bom_total = _compile_bom(bom_acc)
 
     branch_icus = [r.breaker_icu_ka for r in results if r.load_type in POWER_LOAD_TYPES]
-    breaker_min = min([main_brk.icu_ka, *branch_icus])
+    breaker_min = min([main_brk.icu_ka, *branch_icus, *(s.breaker_icu_ka for s in supply_circuits if s.source_tag == "-Q0" and s.breaker_icu_ka)])
     if st.declared_sccr_ka is not None:
         panel_sccr, sccr_basis = int(st.declared_sccr_ka), "시험/인증 조합 SCCR (사용자 입력)"
     elif st.standard_profile == "UL 508A":
@@ -971,6 +1110,7 @@ def compute_electrical_and_bom(
         selectivity_checks=selectivity_checks,
         selection_issues=pick.issues,
         plate_devices=plate_devices,
+        supply_circuits=supply_circuits,
         thermal_analysis=thermal_analysis,
         transformer_part=tr_part,
         transformer_kva=tr_kva,

@@ -40,6 +40,7 @@ from backend.auth import (
     is_platform_admin,
     jwt_secret,
     login_throttle,
+    protect_platform_admin,
     tenant_filter,
     verify_password,
 )
@@ -52,7 +53,7 @@ from backend.engine.layout import build_panel_layout
 from backend.engine.llm_gateway import test_llm_connection
 from backend.engine.macros import STANDARD_MACROS, generate_eplan_ema_xml, instantiate_macro_units
 from backend.engine.rules import run_design_verification
-from backend.engine.schematic import build_terminals, synthesize_schematics
+from backend.engine.schematic import assign_relays, build_terminals, synthesize_schematics
 from backend.exporters import (
     export_bom_csv,
     export_engineering_dossier_html,
@@ -263,7 +264,8 @@ def compute_full_design(
     macros = custom_macros if custom_macros is not None else list_custom_macros(tenant_id=project.tenant_id)
     plc_modules, plc_channels, st_code = build_plc_and_io(project)
     power_summary, load_calcs, bom, bom_total = compute_electrical_and_bom(project, plc_modules, catalog, macros)
-    terminals = build_terminals(load_calcs, plc_channels)
+    assign_relays(plc_channels, load_calcs)
+    terminals = build_terminals(load_calcs, plc_channels, power_summary.supply_circuits)
     panel_layout = build_panel_layout(project, power_summary, load_calcs, plc_modules)
 
     # Terminal blocks follow the generated terminal strips (+10% spare)
@@ -441,6 +443,7 @@ def api_list_users(tenant_id: Optional[str] = None, user: CurrentUser = None) ->
 def api_create_user(body: AuthRegisterRequest, user: CurrentUser = None) -> UserPublic:
     actor = enforce_permission(user, "manage_org")
     enforce_tenant(user, body.tenant_id)
+    protect_platform_admin(user, body.email)
     row = _create_account(body)
     record_audit_log(body.tenant_id, "USER", "USER_CREATED", f"{row['email']} ({row['role']})", actor=actor)
     return _to_user_public(row)
@@ -450,6 +453,7 @@ def _managed_account(user_id: str, user: Optional[dict]) -> dict:
     row = get_user_by_id(user_id)
     if not row or not can_access_tenant(user, row["tenant_id"]):
         raise HTTPException(status_code=404, detail="User not found.")
+    protect_platform_admin(user, row["email"])
     return row
 
 
@@ -708,6 +712,9 @@ def api_save_and_compute_project(project: Project, create: bool = False, user: C
         saved = save_project(project, expected_updated_at=seen)
     else:
         enforce_tenant(user, project.tenant_id)
+        if not create and "updated_at" in project.model_fields_set:
+            # It was loaded from here before, so it has been deleted since; saving must not bring it back unnoticed
+            raise HTTPException(status_code=410, detail="다른 사용자가 이 프로젝트를 삭제했습니다.")
         if not get_tenant(project.tenant_id):
             raise HTTPException(status_code=422, detail="존재하지 않는 조직입니다.")
         saved = save_project(project, create=create)
@@ -1002,8 +1009,8 @@ def api_test_llm(cfg: LlmConfig, user: CurrentUser = None) -> dict:
     return test_llm_connection(_with_stored_key(cfg))
 
 
-def _parse_spec_or_422(req: CopilotParseRequest) -> CopilotParseResponse:
-    res = parse_nl_spec(req, llm_cfg=get_llm_config())
+def _parse_spec_or_422(req: CopilotParseRequest, into: Optional[Project] = None) -> CopilotParseResponse:
+    res = parse_nl_spec(req, llm_cfg=get_llm_config(), entered=into.settings if into else None)
     if not res.suggested_project.loads:
         raise HTTPException(status_code=422, detail="부하를 찾지 못했습니다. '컨베이어 인버터 1.5kW 4대'처럼 용량과 수량을 적거나 부하표(엑셀)를 가져오세요.")
     return res
@@ -1013,7 +1020,7 @@ def _parse_spec_or_422(req: CopilotParseRequest) -> CopilotParseResponse:
 def api_copilot_parse(req: CopilotParseRequest, user: CurrentUser = None) -> CopilotParseResponse:
     enforce_permission(user, "edit_project")
     enforce_tenant(user, req.tenant_id)
-    return _parse_spec_or_422(req)
+    return _parse_spec_or_422(req, _load_project(req.project_id, user) if req.project_id else None)
 
 
 @app.post("/api/copilot/parse-pdf", response_model=CopilotParseResponse)
@@ -1021,10 +1028,12 @@ def api_copilot_parse_pdf(
     file: UploadFile = File(...),
     project_name: Optional[str] = Form(None),
     tenant_id: str = Form(...),
+    project_id: Optional[str] = Form(None),
     user: CurrentUser = None,
 ) -> CopilotParseResponse:
     enforce_permission(user, "edit_project")
     enforce_tenant(user, tenant_id)
+    into = _load_project(project_id, user) if project_id else None
     raw = security.read_upload(file)
     extracted = extract_pdf_text(raw)
     if not extracted or len(extracted.strip()) < 4:
@@ -1034,7 +1043,7 @@ def api_copilot_parse_pdf(
         tenant_id=tenant_id,
         project_name=project_name or (Path(file.filename or "RFP_ControlPanel").stem + " Panel"),
     )
-    res = _parse_spec_or_422(req)
+    res = _parse_spec_or_422(req, into)
     res.extracted_notes.insert(0, f"Extracted {len(extracted)} chars from '{file.filename}'")
     return res
 
@@ -1058,6 +1067,7 @@ class CreateRevisionRequest(BaseModel):
     author: str = ""
     summary: str = ""
     waiver_reason: str = ""
+    updated_at: Optional[str] = Field(default=None, description="Version of the project the user has seen; a newer one is refused")
 
 
 class RevisionStatusRequest(BaseModel):
@@ -1088,6 +1098,8 @@ def api_create_revision(project_id: str, body: CreateRevisionRequest, user: Curr
     if body.status == "Released":
         enforce_permission(user, "release_revision")
     prj = _load_project(project_id, user)
+    if body.updated_at is not None and body.updated_at != prj.updated_at:
+        raise HTTPException(status_code=409, detail="다른 사용자가 먼저 저장해 화면의 설계와 다릅니다. 최신 내용을 확인한 뒤 다시 저장하세요.")
     design = compute_full_design(prj)
     err_cnt = sum(1 for r in design.rule_checks if r.severity == "ERROR")
     waiver = _check_release(err_cnt, body.waiver_reason) if body.status == "Released" else ""

@@ -8,7 +8,8 @@ import { bindZoom, fold, won, zoomButtons } from "../ui.js";
 let thermalMode = false;
 let zoom = 1;
 
-export function renderLayoutView(container, design, onReloadDesign, showToast) {
+export function renderLayoutView(container, design, ctx) {
+  const { onServerChange, onReload, showToast, canEdit } = ctx;
   const { project, panel_layout: layout } = design;
   const moved = Object.keys(project.layout_overrides || {}).length;
   const issues = layout.layout_issues;
@@ -34,7 +35,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
               ${mode("btnModeThermal", thermalMode, tr("Heat", "발열"))}
             </div>
             ${zoomButtons(zoom)}
-            ${moved ? html`<button id="btnResetLayout" class="btn btn-secondary btn-sm" type="button">${tr("Back to automatic", "자동 배치로 되돌리기")}</button>` : ""}
+            ${moved && canEdit ? html`<button id="btnResetLayout" class="btn btn-secondary btn-sm" type="button">${tr("Back to automatic", "자동 배치로 되돌리기")}</button>` : ""}
             <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "layout_svg", { thermal: thermalMode ? "true" : null })}">SVG</a>
             <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "layout_dxf")}">DXF 1:1</a>
           </div>
@@ -45,7 +46,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
           )}
           <div class="info-box" id="layoutInspector">${
             issues.length ? "" : html`<b class="text-ok">${tr("No collisions.", "겹치는 부품 없음.")}</b> `
-          }${tr("Drag a part to move it. Click it to see what it is.", "부품을 끌어서 옮기고, 누르면 설명이 나옵니다.")}</div>
+          }${canEdit ? tr("Drag a part to move it. Click it to see what it is.", "부품을 끌어서 옮기고, 누르면 설명이 나옵니다.") : tr("Click a part to see what it is.", "부품을 누르면 설명이 나옵니다.")}</div>
           <div class="schematic-stage">${raw(thermalMode ? layout.svg_thermal : layout.svg)}</div>
         </div>
       </div>
@@ -133,13 +134,13 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
   for (const [id, on] of [["btnModeStandard", false], ["btnModeThermal", true]]) {
     container.querySelector(`#${id}`).addEventListener("click", () => {
       thermalMode = on;
-      renderLayoutView(container, design, onReloadDesign, showToast);
+      renderLayoutView(container, design, ctx);
     });
   }
 
   container.querySelector("#btnResetLayout")?.addEventListener("click", async () => {
     try {
-      await onReloadDesign(await api.resetLayoutPositions(project.id));
+      await onServerChange(() => api.resetLayoutPositions(project.id));
       showToast(tr("Back to the automatic layout.", "자동 배치로 되돌렸습니다."));
     } catch (err) {
       showToast(err.message);
@@ -168,13 +169,13 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
     };
 
     svg.querySelectorAll(".layout-comp").forEach((el) => {
-      el.style.cursor = "grab";
+      el.style.cursor = canEdit ? "grab" : "pointer";
 
       el.addEventListener("pointerdown", (evt) => {
         if (evt.button !== 0) return;
         evt.preventDefault();
         el.setPointerCapture(evt.pointerId);
-        el.style.cursor = "grabbing";
+        if (canEdit) el.style.cursor = "grabbing";
         const startPt = clientToSvgPt(evt);
         const origX = parseFloat(el.dataset.xMm || "0");
         const origY = parseFloat(el.dataset.yMm || "0");
@@ -197,7 +198,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
       });
 
       el.addEventListener("pointermove", (evt) => {
-        if (!dragState || dragState.el !== el) return;
+        if (!canEdit || !dragState || dragState.el !== el) return;
         const pt = clientToSvgPt(evt);
         const dxMm = (pt.x - dragState.startSvgX) / scale;
         const dyMm = (pt.y - dragState.startSvgY) / scale;
@@ -217,7 +218,7 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
 
       el.addEventListener("pointerup", async (evt) => {
         if (!dragState || dragState.el !== el) return;
-        el.style.cursor = "grab";
+        el.style.cursor = canEdit ? "grab" : "pointer";
         try {
           el.releasePointerCapture(evt.pointerId);
         } catch {
@@ -232,9 +233,9 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
         }
 
         try {
-          const updated = await api.saveLayoutPositions(project.id, {
-            [finished.tag]: { x_mm: finished.curX, y_mm: finished.curY },
-          });
+          const updated = await onServerChange(() =>
+            api.saveLayoutPositions(project.id, { [finished.tag]: { x_mm: finished.curX, y_mm: finished.curY } })
+          );
           const { layout_issues: found, total_panel_wire_m: wire } = updated.panel_layout;
           const collisions = found.filter((x) => x.severity === "ERROR").length;
           showToast(
@@ -242,10 +243,9 @@ export function renderLayoutView(container, design, onReloadDesign, showToast) {
               ? tr(`${finished.tag} moved, but ${collisions} parts collide.`, `${finished.tag} 이동함. 부품이 ${collisions}곳에서 겹칩니다.`)
               : tr(`${finished.tag} moved. Wire length ${wire} m.`, `${finished.tag} 이동함. 전선 길이 ${wire} m.`)
           );
-          await onReloadDesign(updated);
         } catch (err) {
           showToast(err.message);
-          await onReloadDesign();
+          await onReload();
         }
       });
     });

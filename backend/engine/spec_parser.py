@@ -14,7 +14,7 @@ from typing import Optional
 from backend.importers import ASSUMED, DC_LOAD_TYPES, HP_TO_KW, parse_safety_level
 from backend.models import LoadUnit, ProjectSettings
 
-_MOTOR = r"모터|전동기|펌프|블로[워어]|송풍기|(?<![가-힣])팬|배기팬|압축기|컴프레[서샤]|교반기|믹서|motors?\b|pumps?\b|blowers?\b|\bfans?\b|compressors?\b|agitators?\b|mixers?\b"
+_MOTOR = r"모터|전동기|펌프|블로[워어]|송풍기|(?:냉각|배기|급기|환기|송풍|순환|흡입|집진)\s*팬|(?<![가-힣])팬|환풍기|압축기|컴프레[서샤]|교반기|믹서|호이스트|크레인|리프트|승강기|hoists?\b|cranes?\b|motors?\b|pumps?\b|blowers?\b|\bfans?\b|compressors?\b|agitators?\b|mixers?\b"
 _KEYWORDS: list[tuple[str, str]] = [
     ("safety_circuit", r"비상\s*정지|e-?\s?stop|emergency stop|\bemo\b|안전\s*(?:회로|도어|릴레이|스위치|매트|커튼|센서|인터록)|라이트\s*커튼|light curtain|safety|도어\s*(?:스위치|인터록|락)"),
     ("servo", r"서보|servo"),
@@ -34,8 +34,13 @@ _QTY = re.compile(
     r"|(?:(?<=[\s\dwW)])[x×*]|수량\s*:?|qty\.?\s*:?)\s*(\d+)(?!\s*(?:\d|[.,]\d|kw|w\b|v\b|mm|sq))",
     re.IGNORECASE,
 )
+# "1/2 HP", "7 1/2 HP": written out as a decimal number before anything else is read
+_FRACTION = re.compile(r"(?<![\d./])(?:(\d+)[\s-]+)?(\d{1,2})\s*/\s*(\d{1,2})(?=\s*(?:hp|마력|kw))", re.IGNORECASE)
+# "2 x 1.5 kW": the first figure counts the items
+_COUNT_FIRST = re.compile(r"(?<![\d.,])(\d{1,3})\s*[x×*]\s*(?=\d+(?:[.,]\d+)?\s*(?:kw|㎾|w|hp|마력)(?![a-z]))", re.IGNORECASE)
+_AMBIENT = re.compile(r"(?:주위|주변|외기|사용|설치|ambient|operating|surrounding)[^,;\n]{0,24}?(-?\d+(?:\.\d+)?)\s*(?:℃|°\s*c|도)?\s*(?:(?:~|–|-|to|에서)\s*\+?(\d+(?:\.\d+)?)\s*)?(?:℃|°\s*c|도(?![가-힣]))", re.IGNORECASE)
 _VOLT = re.compile(r"(\d{3})\s*V(?:AC)?\b", re.IGNORECASE)
-_LENGTH = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m|미터)(?![a-z0-9㎡²])", re.IGNORECASE)
+_LENGTH = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m|미터)(?![a-z0-9㎡²]|\s*(?:/|per\b))", re.IGNORECASE)
 _FIGURE_ONLY = re.compile(rf"(?:(?:{_POWER.pattern}|{_QTY.pattern}|{_LENGTH.pattern}|수량|용량|각|케이블|cable|length)[\s:]*)+", re.IGNORECASE)
 _THREE_PHASE = re.compile(r"3\s*상|삼상|(?<!\d)3\s*(?:ph(?:ase)?|p|φ|Φ|ø)(?![a-z])|three[- ]phase", re.IGNORECASE)
 _ONE_PHASE = re.compile(r"단상|(?<!\d)1\s*상|(?<!\d)1\s*(?:ph(?:ase)?|p|φ|Φ|ø)(?![a-z])|single[- ]phase", re.IGNORECASE)
@@ -127,17 +132,47 @@ def numbers_in(text: str) -> tuple[list[float], set[float]]:
 
 def _quantity(text: str) -> Optional[int]:
     m = _QTY.search(text)
-    return int(m.group(1) or m.group(2)) if m else None
+    if m:
+        return int(m.group(1) or m.group(2))
+    m = _COUNT_FIRST.search(text)
+    return int(m.group(1)) if m else None
+
+
+def _decimal_fractions(text: str) -> str:
+    def value(m: re.Match[str]) -> str:
+        return f"{int(m.group(1) or 0) + int(m.group(2)) / int(m.group(3)):g}" if int(m.group(3)) else m.group(0)
+
+    return _FRACTION.sub(value, text)
+
+
+def _ambient(text: str, result: SpecResult, entered: Optional[ProjectSettings]) -> float:
+    """Highest ambient temperature the text states; the default stays and is listed as assumed otherwise."""
+    stated = [float(high or low) for low, high in _AMBIENT.findall(text)]
+    default = ProjectSettings().ambient_temp_c
+    if not stated and entered:
+        return entered.ambient_temp_c
+    if not stated:
+        result.assumptions.append(f"주위온도 {default:g}°C")
+        return default
+    value = min(max(max(stated), 10.0), 55.0)
+    if value != max(stated):
+        result.assumptions.append(f"원문 주위온도 {max(stated):g}°C를 지원 범위 {value:g}°C로 계산")
+    result.notes.append(f"주위온도: {value:g}°C")
+    return value
 
 
 def _clean_name(text: str) -> str:
-    for pattern in (_POWER, _QTY, _VOLT, _LENGTH, _THREE_PHASE, _ONE_PHASE, re.compile(r"케이블(?:\s*길이)?|\d+\s*Hz|\bcable\b", re.IGNORECASE)):
+    for pattern in (re.compile(r"\d+(?:[.,]\d+)?\s*[~–]\s*(?=\d+(?:[.,]\d+)?\s*(?:kw|㎾|w|hp|마력)(?![a-z]))|\d+(?:\.\d+)?\s*(?:m/min|m/s|mpm|rpm|kva)\b|속도(?=\s*:?\s*\d)", re.IGNORECASE), _COUNT_FIRST, _POWER, _QTY, _VOLT, _LENGTH, _THREE_PHASE, _ONE_PHASE, re.compile(r"케이블(?:\s*길이)?|\d+\s*Hz|\bcable\b", re.IGNORECASE)):
         text = pattern.sub(" ", text)
     return re.sub(r"\s+", " ", re.sub(r"^\s*\d+[.)]\s*", "", text)).strip(" ()-×x,.:")
 
 
 def _load_type(text: str) -> Optional[str]:
+    powered = bool(_power_kw(text))
     for load_type, pattern in _KEYWORDS:
+        # "Valve actuator motor 0.4 kW", "Safety door motor 1.5 kW": with a power it is the motor that is meant
+        if powered and load_type in DC_LOAD_TYPES and re.search("|".join(p for t, p in _KEYWORDS if t not in DC_LOAD_TYPES), text, re.IGNORECASE):
+            continue
         if re.search(pattern, text, re.IGNORECASE):
             # "Conveyor motor 2.2kW, direct on line" is not inverter driven
             if load_type == "motor_inv" and re.search(r"직입|\bdol\b|direct[- ]on", text, re.IGNORECASE):
@@ -170,18 +205,28 @@ def _segments(text: str) -> list[str]:
     return merged
 
 
-def _system(text: str, result: SpecResult) -> tuple[str, int, int]:
+def _system(text: str, result: SpecResult, entered: Optional[ProjectSettings]) -> tuple[str, int, int]:
     """Supply system from the first voltage stated outside a load item."""
+    kept = (entered.power_system, int(entered.power_system.split("_")[1][:-1]), int(entered.power_system[0])) if entered else None
     candidates = [s for s in _segments(text) if _VOLT.search(s) and not (_load_type(s) and (_power_kw(s) or _quantity(s)))]
+    # "Control voltage 220 V" says nothing about the mains
+    candidates = [s for s in candidates if not re.search(r"제어\s*(?:전원|전압)|조작\s*(?:전원|전압)|콘센트|조명|control\s*(?:power|voltage|supply|circuit)|outlet|socket|lighting", s, re.IGNORECASE)]
     candidates.sort(key=lambda s: not re.search(r"주\s*전원|수전|전원|supply|mains?|power", s, re.IGNORECASE))
     source = candidates[0] if candidates else ""
-    volts = [int(v) for v in _VOLT.findall(source)] or [int(v) for v in _VOLT.findall(text) if int(v) >= 340]
+    volts = [int(v) for v in _VOLT.findall(source)]
+    if not volts and kept:
+        return kept
+    if not volts and (loads := [int(v) for v in _VOLT.findall(text) if int(v) >= 340]):
+        volts = loads
+        result.assumptions.append(f"주전원을 부하 전압 {loads[0]}V와 같게 가정")
     ul = bool(re.search(r"\bUL\s?-?\s?508", text, re.IGNORECASE))
     if not volts:
         system = ("3P_480V_60Hz", 480, 3) if ul else ("3P_380V_60Hz", 380, 3)
         result.assumptions.append(f"주전원 3상 {system[1]}V 60Hz (원문에 없음)")
         return system
     volt = volts[0]
+    if kept and volt == kept[1] and not _ONE_PHASE.search(source) and not _THREE_PHASE.search(source):
+        return kept
     single = bool(_ONE_PHASE.search(source)) and not _THREE_PHASE.search(source)
     if volt <= 240:
         if not single and not _THREE_PHASE.search(source):
@@ -212,7 +257,7 @@ _PLC_BRANDS = [
 _PLC_WORDS = r"(?-i:PLC)|melsec|iq-?r\b|\bXG[TIK]\b|\bS7\b|S7-|controllogix|compactlogix|sysmac|twincat|rockwell|로크웰|beckhoff|백호프|allen[- ]?bradley"
 
 
-def _vendors(text: str, result: SpecResult, vendor: Optional[str], plc: Optional[str]) -> tuple[str, str]:
+def _vendors(text: str, result: SpecResult, vendor: Optional[str], plc: Optional[str], entered: Optional[ProjectSettings]) -> tuple[str, str]:
     segments = _segments(text)
     plc_parts = " / ".join(s for s in segments if re.search(_PLC_WORDS, s, re.IGNORECASE))
     other_parts = " / ".join(s for s in segments if not re.search(_PLC_WORDS, s, re.IGNORECASE))
@@ -221,24 +266,30 @@ def _vendors(text: str, result: SpecResult, vendor: Optional[str], plc: Optional
         return next((name for name, pattern in brands if re.search(pattern, where, re.IGNORECASE)), None)
 
     if not vendor:
-        vendor = find(_COMPONENT_BRANDS, other_parts)
+        vendor = find(_COMPONENT_BRANDS, other_parts) or (entered.preferred_vendor if entered else None)
         if not vendor:
             vendor = "LS Electric"
             result.assumptions.append("전장품 제조사 LS Electric")
     if not plc:
-        plc = find(_PLC_BRANDS, plc_parts)
+        plc = find(_PLC_BRANDS, plc_parts) or (entered.plc_vendor if entered else None)
         if not plc:
             plc = vendor if vendor in dict(_PLC_BRANDS) else "Mitsubishi Electric"
             result.assumptions.append(f"PLC 제조사 {plc}")
     return vendor, plc
 
 
-def parse_spec(text: str, vendor: Optional[str] = None, plc: Optional[str] = None) -> SpecResult:
+def parse_spec(text: str, vendor: Optional[str] = None, plc: Optional[str] = None, entered: Optional[ProjectSettings] = None) -> SpecResult:
+    """entered: conditions that stay as they are unless the text states others."""
+    text = _decimal_fractions(text)
     result = SpecResult(settings=ProjectSettings())
-    power_system, sys_v, sys_p = _system(text, result)
-    vendor, plc = _vendors(text, result, vendor, plc)
-    standard = "UL 508A" if re.search(r"\bUL\s?-?\s?508", text, re.IGNORECASE) or sys_v == 480 else "KS C IEC 60364" if re.search(r"KS\s?C", text) else "IEC 60204-1"
-    result.settings = ProjectSettings(standard_profile=standard, power_system=power_system, preferred_vendor=vendor, plc_vendor=plc)  # type: ignore[arg-type]
+    power_system, sys_v, sys_p = _system(text, result, entered)
+    vendor, plc = _vendors(text, result, vendor, plc, entered)
+    usual = entered.standard_profile if entered else "UL 508A" if sys_v == 480 else "IEC 60204-1"
+    standard = "UL 508A" if re.search(r"\bUL\s?-?\s?508", text, re.IGNORECASE) else "KS C IEC 60364" if re.search(r"KS\s?C", text) else usual
+    read = {"ambient_temp_c": _ambient(text, result, entered), "standard_profile": standard, "power_system": power_system, "preferred_vendor": vendor, "plc_vendor": plc}
+    result.settings = ProjectSettings.model_validate({**(entered.model_dump() if entered else {}), **read})
+    if entered:
+        result.notes.append("원문에 없는 설계 조건은 이 프로젝트에 입력된 값을 그대로 씁니다.")
 
     counters: dict[str, int] = {}
     ignored: list[str] = []

@@ -1228,6 +1228,16 @@ label.check-field:not(.field-group) {
   border-color: var(--accent-blue);
   outline: none;
 }
+.input:invalid:not(:focus),
+.input-inline:invalid:not(:focus) {
+  border-color: var(--err-red);
+}
+.input:disabled,
+.input-inline:disabled {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  opacity: 1;
+}
 table.load-table th,
 table.load-table td {
   padding: 7px 5px;
@@ -1336,9 +1346,15 @@ tr.flash td {
   .save-state {
     order: 2;
   }
-  #saveMenu {
-    left: auto;
-    right: 0;
+  .topbar .menu-wrap {
+    position: static; /* its menu opens across the top bar, never beyond the edge of the screen */
+  }
+  .topbar .dropdown-menu {
+    left: 12px;
+    right: 12px;
+    top: 100%;
+    width: auto;
+    max-width: 420px;
   }
   #syncText:not(.unsaved) {
     position: absolute;

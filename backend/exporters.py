@@ -83,7 +83,7 @@ def export_bom_csv(design: ComputedDesign) -> str:
             b.unit,
             b.unit_price_krw,
             b.total_price_krw,
-            b.lead_time_days,
+            b.lead_time_days or "",  # 0 = not known
         ])
     unpriced = sum(1 for b in design.bom if b.unit_price_krw == 0)
     total_label = f"TOTAL (단가 미확정 {unpriced}건 제외)" if unpriced else "TOTAL"
@@ -96,7 +96,7 @@ def export_bom_csv(design: ComputedDesign) -> str:
 
 def export_io_csv(design: ComputedDesign) -> str:
     writer = _CsvBuffer()
-    writer.writerow(["IO Type", "PLC Address", "Rack Slot", "Point", "Terminal", "Wire No", "Unit Tag", "Signal Name", "Voltage", "Symbol"])
+    writer.writerow(["IO Type", "PLC Address", "Rack Slot", "Point", "Terminal", "Wire No", "Unit Tag", "Signal Name", "Voltage", "Symbol", "Relay"])
     for ch in design.plc_channels:
         writer.writerow([
             ch.io_type,
@@ -109,6 +109,7 @@ def export_io_csv(design: ComputedDesign) -> str:
             ch.signal_name,
             ch.voltage,
             ch.symbol,
+            ch.relay_tag,
         ])
     return writer.text()
 
@@ -325,6 +326,10 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
         f"- [ ] 주 차단기 `-Q0 ({s.main_breaker_part})` 투입" + (" 및 상회전 방향 확인" if s.phases == 3 else " 및 L/N 극성 확인"),
         "- [ ] 절연저항 측정 전 SPD·인버터·서보·SMPS 분리 여부 확인",
         f"- [ ] SMPS `-G1 ({s.smps_selected_part})` 무부하/부하 출력 DC 24.0V ± 2% 확인",
+        *(
+            f"- [ ] {c.name} `{c.device_tag}` 전원 {c.voltage_v}V (`{c.breaker_tag}`) 인가 후 동작 확인" + ("·설정온도 확인" if s.thermal_analysis and s.thermal_analysis.cooling_mode == "PANEL_AC" else "·바람 방향 확인")
+            for c in s.supply_circuits if c.field
+        ),
         *_safety_fat_lines(design),
         "",
         "## 2. PLC I/O 포인트별 루프 테스트 (I/O Loop Check)",
@@ -413,6 +418,11 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Photos | Non
         f"<td><code>{_h.escape(c.eplan_macro)}</code></td></tr>"
         for c in design.load_calculations
     )
+    supply_rows = "".join(
+        f"<tr><td><code>{_h.escape(c.breaker_tag)}</code></td><td><code>{_h.escape(c.device_tag)}</code> {_h.escape(c.name)}</td><td>{_h.escape(c.source_tag)} {c.voltage_v}V {c.phases}P</td>"
+        f"<td>{c.current_a}A</td><td>{c.wire_sq} SQ ({c.wire_awg})</td><td><code>{_h.escape(c.breaker_part)}</code></td></tr>"
+        for c in s.supply_circuits
+    )
     notes = "".join(f"<li>{_h.escape(n)}</li>" for n in review_notes(design))
     rule_rows = "".join(
         f"<tr><td>{_h.escape(r.severity)}</td><td><code>{_h.escape(r.rule_id)}</code></td><td>{_h.escape(r.target_tag)}</td>"
@@ -442,6 +452,8 @@ th{{background:#f1f5f9}}code{{font-family:monospace;font-size:12px}}.meta{{backg
 <ul class="notes">{notes}</ul>
 <h2>1. Branch Circuit Calculations &amp; EPLAN Macros</h2>
 <table><thead><tr><th>Tag</th><th>Load</th><th>Rated A</th><th>Wire</th><th>ΔV</th><th>Breaker</th><th>EPLAN Macro</th></tr></thead><tbody>{calc_rows}</tbody></table>
+<h3>Control Supply &amp; Cooling Circuits</h3>
+<table><thead><tr><th>Breaker</th><th>Load</th><th>From</th><th>Current</th><th>Wire</th><th>Part Number</th></tr></thead><tbody>{supply_rows}</tbody></table>
 <h2>2. Unified Vendor BOM (Total: ₩{design.bom_total_krw:,}{unpriced_note})</h2>
 <table><thead><tr><th>#</th>{"<th>Photo</th>" if sources else ""}<th>Category</th><th>Part Number</th><th>Manufacturer</th><th>Spec</th><th>Source</th><th>Qty</th><th>Total</th></tr></thead><tbody>{bom_rows}</tbody></table>
 {photo_note}

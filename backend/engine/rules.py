@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 
-from backend.engine.io_plc import RACK_CAPACITY
+from backend.engine.plc_rack import plan_rack
 from backend.models import (
     BomItem,
     LoadCalculationResult,
@@ -146,8 +146,8 @@ def run_design_verification(
         )
 
     io_modules = [m for m in plc_modules if m.channels > 0]
-    capacity = RACK_CAPACITY.get(project.settings.plc_vendor)
-    if capacity and len(io_modules) > capacity:
+    rack = plan_rack(project.settings.plc_vendor, plc_modules)
+    if not rack.fits:
         checks.append(
             RuleCheckItem(
                 rule_id="DRC-004",
@@ -156,10 +156,58 @@ def run_design_verification(
                 standard_ref=f"{project.settings.plc_vendor} 랙 구성",
                 target_tag="PLC",
                 title="PLC 증설 베이스 필요",
-                detail=f"I/O 모듈 {len(io_modules)}대가 기본 랙 한 대에 들어가는 {capacity}대를 넘습니다. 증설 베이스·케이블·전원은 BOM에 없습니다.",
+                detail=f"I/O 모듈 {len(io_modules)}대는 이 도구가 구성할 수 있는 랙을 넘습니다. 나머지 랙·통신 모듈·전원은 BOM에 없습니다.",
                 recommendation="증설 랙 또는 리모트 I/O 구성을 정하고 전원 용량과 주소를 제조사 구성 도구로 확인하세요.",
             )
         )
+
+    if rack.fits and (rack.extension_bases or rack.note):
+        checks.append(
+            RuleCheckItem(
+                rule_id="DRC-004",
+                severity="INFO",
+                category="DRC",
+                standard_ref=f"{project.settings.plc_vendor} 랙 구성",
+                target_tag="PLC",
+                title="PLC 랙 전원 용량 확인",
+                detail=rack.note or f"I/O 모듈 {len(io_modules)}대를 기본 베이스와 증설 베이스 {rack.extension_bases}대로 구성했습니다.",
+                recommendation="제조사 구성 도구로 베이스별 DC5V(백플레인) 소비전류와 증설 케이블 길이를 확인하세요.",
+            )
+        )
+
+    # What switches a contactor coil must carry its closing current: contacts of a safety relay about 5 A,
+    # an interposing relay 10 A, the output of a temperature controller 3 A (24 V DC).
+    for c in calcs:
+        limit, switch = {"safety_circuit": (5.0, "안전 릴레이 접점"), "motor_dol": (10.0, "중간 릴레이 접점"), "heater": (3.0, "온도조절기 출력 접점")}.get(c.load_type, (0.0, ""))
+        if limit and c.coil_pull_in_a > limit:
+            checks.append(
+                RuleCheckItem(
+                    rule_id="ERC-013",
+                    severity="WARNING",
+                    category="ERC",
+                    standard_ref="IEC 60947-5-1",
+                    target_tag=c.tag,
+                    title="접촉기 코일 투입 전류가 구동 접점 용량보다 큼",
+                    detail=f"{c.contactor_part} 코일은 투입할 때 {c.coil_pull_in_a:.1f}A(DC24V)를 소비해 {switch}(약 {limit:g}A)으로 직접 구동할 수 없습니다.",
+                    recommendation="코일을 AC/DC 겸용 전자식으로 바꾸거나 보조 접촉기를 거쳐 구동하고, 안전 회로에서는 보조 접촉기도 이중화·감시하세요.",
+                )
+            )
+
+    # Breakers of the panel's own supply circuits (transformer, 24 V supply, coolers) on the mains busbar
+    for sc in summary.supply_circuits:
+        if sc.source_tag == "-Q0" and 0 < sc.breaker_icu_ka < summary.ik3_main_ka:
+            checks.append(
+                RuleCheckItem(
+                    rule_id="ERC-005",
+                    severity="ERROR",
+                    category="ERC",
+                    standard_ref="IEC 60909-0 / IEC 60947-2",
+                    target_tag=sc.breaker_tag,
+                    title=f"분기 차단기 차단용량 부족 ({sc.breaker_part})",
+                    detail=f"{sc.name} 분기점 단락전류 I''k3={summary.ik3_main_ka}kA > 차단기 Icu={sc.breaker_icu_ka}kA.",
+                    recommendation="분기 차단기를 상위 차단용량 모델로 교체하거나 상위 차단기와 캐스케이딩 인증 조합을 적용하세요.",
+                )
+            )
 
     for io_type in ("DI", "DO", "AI", "AO"):
         mods = [m for m in plc_modules if m.module_type == io_type]

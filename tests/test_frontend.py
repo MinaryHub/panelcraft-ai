@@ -4,7 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
-FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND = ROOT / "frontend"
 PAGE = (FRONTEND / "index.html").read_text(encoding="utf-8")
 SCRIPTS = {p.relative_to(FRONTEND).as_posix(): p.read_text(encoding="utf-8") for p in (FRONTEND / "js").rglob("*.js")}
 
@@ -35,6 +36,15 @@ class FrontendTest(unittest.TestCase):
         worker = (FRONTEND / "sw.js").read_text(encoding="utf-8")
         for name in SCRIPTS:
             self.assertIn(f'"/{name}"', worker)
+
+    def test_desktop_files_exist(self):
+        """electron-builder falls back to its own icon without an error when a file is missing."""
+        config = (ROOT / "desktop" / "electron-builder.yml").read_text(encoding="utf-8")
+        named = re.findall(r"^\s*(?:icon|- from): (\S+)$", config, re.M)
+        self.assertGreaterEqual(len(named), 4)
+        for name in named:
+            if name != "../dist/backend":  # made by PyInstaller
+                self.assertTrue((ROOT / "desktop" / name).is_file(), name)
 
 
 if __name__ == "__main__":

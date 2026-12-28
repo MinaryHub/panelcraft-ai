@@ -50,7 +50,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
                 <td class="num">${it.rated_value} ${RATING_UNIT[it.category] || "A"}${it.icu_ka ? ` · Icu ${it.icu_ka} kA` : ""}</td>
                 <td>${it.spec}</td>
                 <td class="num">${it.unit_price_krw > 0 ? won(it.unit_price_krw) : html`<span class="text-err">${tr("none", "없음")}</span>`}</td>
-                <td><button class="btn btn-danger-ghost" data-del-cat="${it.id}" type="button">${t("btnDelete")}</button></td>
+                <td>${canEdit ? html`<button class="btn btn-danger-ghost" data-del-cat="${it.id}" type="button">${t("btnDelete")}</button>` : ""}</td>
               </tr>`
             )}
           </tbody>
@@ -58,7 +58,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
       </div>`
     : html`
       <div class="panel-body">
-        ${startCards([
+        ${!canEdit ? html`<p class="lead">${tr("No company parts yet.", "등록한 사내 부품이 없습니다.")}</p>` : startCards([
           { action: ["act", "import"], title: tr("Import your parts list", "사내 부품 목록 가져오기"), text: tr("Excel or CSV with part numbers, ratings and prices", "형번·정격·단가가 있는 엑셀 또는 CSV") },
           { action: ["act", "template"], title: tr("Download the template", "양식 내려받기"), text: tr("Fill it in and import it here", "채운 뒤 여기서 가져오세요") },
         ])}
@@ -82,7 +82,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
                   <td>${m.name}</td>
                   <td style="white-space:nowrap">
                     ${project ? html`<a class="btn btn-secondary btn-sm" href="${api.exportEmaUrl(project.id, m.eplan_file)}">.ema</a>` : ""}
-                    <button class="btn btn-danger-ghost" data-del-macro="${m.id}" type="button">${t("btnDelete")}</button>
+                    ${canEdit ? html`<button class="btn btn-danger-ghost" data-del-macro="${m.id}" type="button">${t("btnDelete")}</button>` : ""}
                   </td>
                 </tr>`
               )}
@@ -91,7 +91,7 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
         </div>`
         : html`<p class="sub-text" style="margin:0">${tr("Without an entry the standard macro names are used in the EPLAN export.", "등록하지 않으면 EPLAN 출력에 기본 매크로 이름을 씁니다.")}</p>`
     }
-    <button class="btn btn-secondary btn-sm" data-act="add-macro" type="button" style="margin-top:14px">${tr("+ Assign a macro", "+ 매크로 연결")}</button>`;
+    ${canEdit ? html`<button class="btn btn-secondary btn-sm" data-act="add-macro" type="button" style="margin-top:14px">${tr("+ Assign a macro", "+ 매크로 연결")}</button>` : ""}`;
 
   container.innerHTML = html`
     <div class="stack-gap">
@@ -102,12 +102,12 @@ export async function renderLibraryView(container, { project, tenantId, canEdit,
             <p class="panel-subtitle">${tr("Selected before the built-in parts, in every project of the organization.", "조직의 모든 프로젝트에서 내장 부품보다 먼저 선정합니다.")}</p>
           </div>
           ${
-            parts.length
+            parts.length && canEdit
               ? html`
               <div class="btn-row">
                 <button class="btn btn-danger-ghost" data-act="clear" type="button">${tr("Delete all", "모두 삭제")}</button>
-                ${canEdit && parts.some((p) => !p.photo_id) ? html`<button class="btn btn-secondary btn-sm" data-act="maker-photos" type="button">${tr("Fill in makers' photos", "제조사 사진 채우기")}</button>` : ""}
-                ${canEdit ? html`<button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr("Add photos", "사진 여러 장 넣기")}</button>` : ""}
+                ${parts.some((p) => !p.photo_id) ? html`<button class="btn btn-secondary btn-sm" data-act="maker-photos" type="button">${tr("Fill in makers' photos", "제조사 사진 채우기")}</button>` : ""}
+                <button class="btn btn-secondary btn-sm" data-act="photos" type="button">${tr("Add photos", "사진 여러 장 넣기")}</button>
                 <a class="btn btn-secondary btn-sm" href="${api.templateUrl("catalog_csv")}">${tr("Template", "양식")}</a>
                 <button class="btn btn-primary btn-sm" data-act="import" type="button">${tr("Import Excel", "엑셀 가져오기")}</button>
               </div>`

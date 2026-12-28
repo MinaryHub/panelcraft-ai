@@ -47,6 +47,20 @@ export function startCards(cards) {
     </div>`;
 }
 
+/** What is wrong with the value of a field, in the language of the app; "" if nothing is. */
+export function fieldProblem({ validity: v, min, max }) {
+  if (v.valid) return "";
+  if (v.rangeUnderflow || v.rangeOverflow) return tr(`Enter a value from ${min} to ${max}.`, `${min}~${max} 사이로 입력하세요.`);
+  if (v.valueMissing) return tr("This field must not be empty.", "비워 둘 수 없는 항목입니다.");
+  return v.stepMismatch ? tr("Enter a whole number.", "정수로 입력하세요.") : tr("Enter a number.", "숫자로 입력하세요.");
+}
+
+/** Moves to a field, also inside folded sections. */
+export function showField(el) {
+  for (let box = el.closest("details"); box; box = box.parentElement.closest("details")) box.open = true;
+  el.focus();
+}
+
 export const won = (n) => `₩${Number(n || 0).toLocaleString()}`;
 
 /** Parts that could not be selected are marked by the server with this word. */

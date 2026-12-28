@@ -4,7 +4,7 @@ import { html } from "./html.js";
 import { tr } from "./i18n.js";
 
 /**
- * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint?, accept?, multiple? }]; a ticked checkbox gives "on".
+ * Ask for values. fields: [{ name, label, type?, value?, options?, required?, hint?, accept?, multiple?, min?, max?, step? }]; a ticked checkbox gives "on".
  * extra: more markup made with html`...`. onSubmit(values, form) may throw: the message is shown and the dialog stays open. Resolves to its result, or null if cancelled.
  */
 export function askForm({ title, message = "", extra = "", fields = [], submitLabel = "", danger = false, onSubmit = (v) => v }) {
@@ -30,7 +30,7 @@ export function askForm({ title, message = "", extra = "", fields = [], submitLa
                   ? html`<input name="${f.name}" type="checkbox" ${f.value ? "checked" : ""} />`
                   : f.type === "file"
                     ? html`<input class="input" name="${f.name}" type="file" accept="${f.accept}" ${f.multiple ? "multiple" : ""} ${f.required ? "required" : ""} />`
-                    : html`<input class="input" name="${f.name}" type="${f.type || "text"}" step="any" value="${f.value ?? ""}" ${f.required ? "required" : ""} />`
+                    : html`<input class="input" name="${f.name}" type="${f.type || "text"}" step="${f.step ?? "any"}" ${f.min === undefined ? "" : html`min="${f.min}"`} ${f.max === undefined ? "" : html`max="${f.max}"`} value="${f.value ?? ""}" ${f.required ? "required" : ""} />`
           }
           ${f.hint ? html`<span class="ask-hint">${f.hint}</span>` : ""}
         </label>`
@@ -47,23 +47,35 @@ export function askForm({ title, message = "", extra = "", fields = [], submitLa
 
   return new Promise((resolve) => {
     let result = null;
-    box.addEventListener("close", () => {
+    let running = null;
+    box.addEventListener("close", async () => {
+      await running; // closed by the system while it ran: the caller still learns what was done
       box.remove();
       resolve(result);
     });
-    box.querySelector("[data-cancel]").addEventListener("click", () => box.close());
+    // What is on its way to the server cannot be cancelled any more
+    box.addEventListener("cancel", (event) => running && event.preventDefault());
+    box.addEventListener("keydown", (event) => event.key === "Escape" && running && event.preventDefault());
+    const cancel = box.querySelector("[data-cancel]");
+    cancel.addEventListener("click", () => box.close());
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const button = form.querySelector("[type=submit]");
-      button.disabled = true;
+      let done;
+      running = new Promise((resolveRun) => (done = resolveRun));
+      button.disabled = cancel.disabled = true;
       error.hidden = true;
       try {
         result = (await onSubmit(Object.fromEntries(new FormData(form)), form)) ?? true;
+        running = null;
         box.close();
       } catch (err) {
         error.textContent = err.message;
         error.hidden = false;
-        button.disabled = false;
+        button.disabled = cancel.disabled = false;
+        running = null;
+      } finally {
+        done();
       }
     });
     box.showModal();

@@ -111,7 +111,7 @@ async function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     title: "PanelCraft AI",
-    icon: path.join(__dirname, "build", "icon.png"),
+    icon: app.isPackaged ? path.join(process.resourcesPath, "icon.png") : path.join(__dirname, "..", "assets", "icons", "icon-512.png"),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,

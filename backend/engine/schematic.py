@@ -15,6 +15,7 @@ from backend.models import (
     PowerSummary,
     Project,
     SchematicSheet,
+    SupplyCircuit,
     TerminalRow,
 )
 
@@ -89,9 +90,26 @@ def page_suffix(idx: int, total: int) -> str:
     return out
 
 
+def _tag_span(tags: list[str]) -> str:
+    return tags[0] if len(tags) == 1 else f"{tags[0]}..{tags[-1].lstrip('-')}"
+
+
+def assign_relays(channels: list[PlcChannel], calcs: list[LoadCalculationResult]) -> None:
+    """Name the interposing relay behind each PLC output that switches a contactor coil or a solenoid."""
+    relays: dict[tuple[str, str], str] = {}
+    for c in calcs:
+        role = {"motor_dol": "RUN", "solenoid_group": "VALVE"}.get(c.load_type)
+        for i, relay in enumerate(c.relay_tags if role else [], start=1):
+            unit = c.tag if role == "RUN" and c.quantity == 1 else f"{c.tag}_{i:02d}"
+            relays[unit, role or ""] = relay
+    for ch in channels:
+        ch.relay_tag = relays.get((ch.unit_tag, ch.role), "") if ch.io_type == "DO" else ""
+
+
 def build_terminals(
     calcs: list[LoadCalculationResult],
     plc_channels: list[PlcChannel],
+    supply: list[SupplyCircuit],
 ) -> list[TerminalRow]:
     """Build synchronized power (-X1) and control/IO (-X2) terminal strips."""
     rows: list[TerminalRow] = []
@@ -112,6 +130,24 @@ def build_terminals(
             )
             t1 += 1
 
+    for sc in supply:
+        if not sc.field:
+            continue
+        for core, color in (("L", "BK"), ("N", "BU"), ("PE", "GN/YE")):
+            rows.append(
+                TerminalRow(
+                    strip="-X1",
+                    terminal_no=t1,
+                    wire_number=f"P{t1:03d}-{core}",
+                    wire_sq=sc.wire_sq,
+                    wire_color=color,
+                    from_device="PE BAR" if core == "PE" else sc.breaker_tag,
+                    to_device=sc.device_tag,
+                    signal=f"{sc.name} {core}",
+                )
+            )
+            t1 += 1
+
     for idx, ch in enumerate(plc_channels, start=1):
         color = "BU" if ch.io_type in ("DI", "DO") else "WH/SHIELD"
         sq = 0.75 if ch.io_type in ("DI", "DO") else 0.5
@@ -122,7 +158,7 @@ def build_terminals(
                 wire_number=ch.wire_number,
                 wire_sq=sq,
                 wire_color=color,
-                from_device=f"PLC Slot {ch.slot} ({ch.plc_address})",
+                from_device=f"PLC Slot {ch.slot} ({ch.plc_address})" + (f" / {ch.relay_tag}" if ch.relay_tag else ""),
                 to_device=f"{ch.unit_tag}",
                 signal=ch.signal_name,
             )
@@ -164,7 +200,7 @@ def _svg_frame(
     <text x="662" y="17" font-size="8.5" fill="#64748b" font-family="sans-serif">STANDARD / POWER</text>
     <text x="662" y="38" font-size="10.5" fill="#0f172a" font-family="monospace">{esc(project.settings.standard_profile)} | {esc(project.settings.power_system)}</text>
     <text x="887" y="17" font-size="8.5" fill="#64748b" font-family="sans-serif">VENDOR / PLC</text>
-    <text x="887" y="37" font-size="9.5" fill="#0f172a" font-family="monospace">{esc(project.settings.preferred_vendor[:13])}</text>
+    <text x="887" y="37" font-size="9.5" fill="#0f172a" font-family="monospace">{esc(project.settings.preferred_vendor.split()[0])} / {esc(project.settings.plc_vendor.split()[0])}</text>
     <text x="998" y="17" font-size="8.5" fill="#64748b" font-family="sans-serif">SHEET</text>
     <text x="998" y="39" font-size="13.5" font-weight="700" fill="#0f172a" font-family="monospace">{sheet_no:02d} / {total_sheets:02d}</text>
   </g>
@@ -240,6 +276,9 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
 
     # Optional Step-Down Transformer -T1 (380/480V -> 220V for Servos/Control)
     if summary.transformer_part:
+        t1 = next((sc for sc in summary.supply_circuits if sc.device_tag == "-T1"), None)
+        if t1 and t1.phases == 3:
+            parts.append('<line x1="535" y1="386" x2="535" y2="465" stroke="#64748b" stroke-width="1.5"/>')
         parts.append(f'''
         <g class="sch-device" data-device="-T1" data-desc="Step-Down Transformer {esc(summary.transformer_part)} ({summary.transformer_kva}kVA, {summary.system_voltage_v}V→220V)">
           <line x1="450" y1="336" x2="450" y2="465" stroke="#1e293b" stroke-width="1.5"/>
@@ -276,6 +315,53 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
       <line x1="870" y1="530" x2="1030" y2="530" stroke="#2563eb" stroke-width="2"/>
       <text x="1036" y="534" font-size="9.5" font-weight="700" fill="#2563eb" font-family="monospace">0V (COM)</text>
     </g>''')
+
+    # Mains-fed power supply of the PLC racks
+    plc = [sc for sc in summary.supply_circuits if sc.breaker_tag.startswith("-Q_A")]
+    if plc:
+        sc = plc[0]
+        breakers, devices = _tag_span([c.breaker_tag for c in plc]), _tag_span([c.device_tag for c in plc])
+        top_l, top_n, colors = (555, 555, ("#7c3aed", "#7c3aed")) if sc.source_tag == "-T1" else (336, 361, ("#1e293b", "#92400e"))
+        parts.append(f'''
+        <line x1="440" y1="{top_l}" x2="440" y2="576" stroke="{colors[0]}" stroke-width="1.5"/>
+        <line x1="456" y1="{top_n}" x2="456" y2="576" stroke="{colors[1]}" stroke-width="1.5"/>
+        <g class="sch-device" data-device="{esc(breakers)}" data-desc="Supply of {esc(devices)}: {esc(sc.breaker_part)}">
+          <rect x="425" y="576" width="96" height="40" rx="4" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6"/>
+          <text x="473" y="593" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1d4ed8" font-family="monospace">{esc(breakers)}</text>
+          <text x="473" y="608" text-anchor="middle" font-size="8.5" fill="#475569" font-family="monospace">2P {sc.breaker_rating_a}A</text>
+        </g>
+        <line x1="405" y1="588" x2="425" y2="588" stroke="#1e293b" stroke-width="1.5"/>
+        <line x1="405" y1="604" x2="425" y2="604" stroke="#2563eb" stroke-width="1.5"/>
+        <g class="sch-device" data-device="{esc(devices)}" data-desc="PLC power supply {sc.voltage_v}V 1~ {sc.current_a}A ({sc.source_tag})">
+          <rect x="305" y="576" width="100" height="40" rx="4" fill="#f0fdf4" stroke="#059669" stroke-width="1.6"/>
+          <text x="355" y="593" text-anchor="middle" font-size="9.5" font-weight="700" fill="#047857" font-family="monospace">{esc(devices)}</text>
+          <text x="355" y="608" text-anchor="middle" font-size="8.5" fill="#475569" font-family="monospace">PLC PSU {sc.current_a}A</text>
+        </g>''')
+
+    # Coolers or filter fans: 220 V single-phase, wired through -X1
+    cooling = [sc for sc in summary.supply_circuits if sc.field]
+    if cooling and summary.thermal_analysis:
+        sc = cooling[0]
+        breakers, devices = _tag_span([c.breaker_tag for c in cooling]), _tag_span([c.device_tag for c in cooling])
+        if sc.source_tag == "-T1":
+            feed = '<path d="M 580 520 L 616 520 L 616 588 L 640 588" fill="none" stroke="#7c3aed" stroke-width="1.6"/><path d="M 580 536 L 606 536 L 606 604 L 640 604" fill="none" stroke="#7c3aed" stroke-width="1.6"/>'
+        else:
+            feed = '<path d="M 616 336 L 616 588 L 640 588" fill="none" stroke="#1e293b" stroke-width="1.5"/><path d="M 606 361 L 606 604 L 640 604" fill="none" stroke="#92400e" stroke-width="1.5"/>'
+        parts.append(f'''
+        {feed}
+        <g class="sch-device" data-device="{esc(breakers)}" data-desc="Supply of {esc(devices)}: {esc(sc.breaker_part)} ({sc.breaker_rating_a}A)">
+          <rect x="640" y="576" width="104" height="40" rx="4" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6"/>
+          <text x="692" y="593" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1d4ed8" font-family="monospace">{esc(breakers)}</text>
+          <text x="692" y="608" text-anchor="middle" font-size="8.5" fill="#475569" font-family="monospace">{esc(sc.breaker_part[:14])} {sc.breaker_rating_a}A</text>
+        </g>
+        <line x1="744" y1="588" x2="800" y2="588" stroke="#1e293b" stroke-width="1.5"/>
+        <line x1="744" y1="604" x2="800" y2="604" stroke="#2563eb" stroke-width="1.5"/>
+        <text x="772" y="583" text-anchor="middle" font-size="8" fill="#475569" font-family="monospace">-X1 {sc.wire_sq:g}SQ</text>
+        <g class="sch-device" data-device="{esc(devices)}" data-desc="{esc(summary.cooling_solution)}">
+          <rect x="800" y="576" width="250" height="40" rx="4" fill="#ecfeff" stroke="#0891b2" stroke-width="1.6"/>
+          <text x="925" y="593" text-anchor="middle" font-size="10" font-weight="700" fill="#0e7490" font-family="monospace">{esc(devices)} {esc(summary.thermal_analysis.recommended_cooling_part)}</text>
+          <text x="925" y="608" text-anchor="middle" font-size="8.5" fill="#475569" font-family="monospace">{sc.voltage_v}V 1~ {sc.current_a}A{f" x {len(cooling)}" if len(cooling) > 1 else ""} ({sc.source_tag})</text>
+        </g>''')
 
     parts.append(f'''
     <g transform="translate(695, 110)">
@@ -469,6 +555,16 @@ def _sheet_safety(
     return _svg_frame(project, tenant_name, sheet_no, total_sheets, code, "Safety Circuit (ISO 13849-1)", "\n".join(parts))
 
 
+def _relay_symbol(tag: str, y: int) -> str:
+    """Interposing relay in the line between a PLC output and its terminal."""
+    if not tag:
+        return ""
+    return (
+        f'<rect x="841" y="{y - 8}" width="48" height="16" rx="2" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>'
+        f'<text x="865" y="{y + 3}" text-anchor="middle" font-size="8" font-weight="700" fill="#b45309" font-family="monospace">{html.escape(tag)}</text>'
+    )
+
+
 def _sheet_plc_page(
     project: Project,
     tenant_name: str,
@@ -513,6 +609,7 @@ def _sheet_plc_page(
           <text x="612" y="{y + 4}" font-size="9.5" font-weight="700" fill="#0f172a" font-family="monospace">{esc(ch.plc_address[:16])}</text>
           <text x="760" y="{y + 4}" font-size="8.5" fill="#475569" font-family="monospace">{esc(ch.wire_number)}</text>
           <line x1="835" y1="{y}" x2="895" y2="{y}" stroke="#059669" stroke-width="1.4"/>
+          {_relay_symbol(ch.relay_tag, y)}
           <rect x="895" y="{y - 9}" width="62" height="18" fill="#f8fafc" stroke="#475569"/>
           <text x="926" y="{y + 3}" text-anchor="middle" font-size="8.5" font-family="monospace" fill="#0f172a">{esc(ch.terminal_tag)}</text>
           <text x="965" y="{y + 4}" font-size="8.5" fill="#334155" font-family="sans-serif">{esc(ch.signal_name[:18])}</text>
@@ -596,7 +693,9 @@ def export_dxf(
     pages = [circuits[i : i + 5] for i in range(0, max(len(circuits), 1), 5)]
     io = channels or []
     io_pages = [io[i : i + 60] for i in range(0, len(io), 60)]
-    total = len(pages) + len(io_pages)
+    supply = summary.supply_circuits
+    supply_pages = [supply[i : i + 30] for i in range(0, len(supply), 30)]
+    total = len(pages) + len(supply_pages) + len(io_pages)
 
     def frame(ox: float, no: int, title: str) -> None:
         dwg.rect(ox, 0, 420, 297, "BORDER")
@@ -640,9 +739,19 @@ def export_dxf(
             dwg.text(cx - 20, 61, f"{ct.device} {ct.tag}", 3.0)
             dwg.text(cx - 20, 55, ct.name[:24], 2.5)
 
+    for s_idx, circuits_on_page in enumerate(supply_pages):
+        ox = (len(pages) + s_idx) * 450.0
+        frame(ox, len(pages) + s_idx + 1, "CONTROL SUPPLY AND COOLING")
+        for i, sc in enumerate(circuits_on_page):
+            y = 270 - i * 7.8
+            dwg.text(ox + 15, y, f"{sc.source_tag} {sc.voltage_v}V {sc.phases}P", 2.4)
+            dwg.text(ox + 70, y, f"{sc.breaker_tag} {sc.breaker_part} {sc.breaker_rating_a}A", 2.4)
+            dwg.text(ox + 190, y, f"{sc.wire_sq:g}SQ ({sc.wire_awg})", 2.4)
+            dwg.text(ox + 250, y, f"{sc.device_tag}{' VIA -X1' if sc.field else ''} {sc.current_a}A", 2.4)
+
     for io_idx, rows in enumerate(io_pages):
-        ox = (len(pages) + io_idx) * 450.0
-        frame(ox, len(pages) + io_idx + 1, "PLC I/O LIST")
+        ox = (len(pages) + len(supply_pages) + io_idx) * 450.0
+        frame(ox, len(pages) + len(supply_pages) + io_idx + 1, "PLC I/O LIST")
         for i, ch in enumerate(rows):
             x = ox + 15 + (i // 30) * 200
             y = 275 - (i % 30) * 7.8

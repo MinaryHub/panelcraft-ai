@@ -18,6 +18,7 @@ from backend.models import (
     LlmConfig,
     PlcChannel,
     Project,
+    ProjectSettings,
 )
 
 MAX_PROMPT_CHARS = 24_000
@@ -29,10 +30,13 @@ LOAD_TYPES = ("motor_dol", "motor_inv", "servo", "heater", *DC_LOAD_TYPES)
 # Specification -> project draft
 # ---------------------------------------------------------------------------
 
-def parse_nl_spec(req: CopilotParseRequest, llm_cfg: LlmConfig | None = None) -> CopilotParseResponse:
-    """Draft a project from a specification. The electrical design is always calculated by the deterministic engine."""
+def parse_nl_spec(req: CopilotParseRequest, llm_cfg: LlmConfig | None = None, entered: Optional[ProjectSettings] = None) -> CopilotParseResponse:
+    """Draft a project from a specification. The electrical design is always calculated by the deterministic engine.
+
+    entered: conditions the user has entered already; the text only replaces those it states.
+    """
     text = req.prompt.strip()
-    base = parse_spec(text, req.preferred_vendor, req.plc_vendor)
+    base = parse_spec(text, req.preferred_vendor, req.plc_vendor, entered)
     result, engine = base, "Offline Deterministic Parser"
     if llm_cfg and llm_cfg.provider != "builtin":
         data, label = call_llm_json(llm_cfg, _SPEC_PROMPT, text[:MAX_PROMPT_CHARS])

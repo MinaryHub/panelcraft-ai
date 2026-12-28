@@ -48,7 +48,7 @@ _BK = "https://www.beckhoff.com/en-en/products/"
 _RT_IMG = "https://www.rittal.com/imf/x640/"
 _RT = "https://www.rittal.com/com-en/products/"
 _RT_FAN = "PG20231215KLI101/PG20231215KLI102/PG20240718KLI001/PRO0299"
-_RT_COOLER_S = "deep/{}"
+_RT_ANY = "deep/{}"
 _RT_COOLER = "PG20231215KLI101/PG20231215KLI103/PRO44840"
 
 MAKER_PHOTOS = tuple(
@@ -117,9 +117,16 @@ MAKER_PHOTOS = tuple(
             ("Rittal", rf"SK {number[:4]}\.{number[4:]}", "", f"{_RT_IMG}{image}/", _RT + (group.format(number) if "{}" in group else f"{group}?variantId={number}"))
             for number, image, group in (
                 ("3240100", "78_73", _RT_FAN), ("3241100", "2_35120", _RT_FAN), ("3243100", "78_78", _RT_FAN),
-                ("3179800", "2_53830", _RT_COOLER_S), ("3184800", "2_53840", _RT_COOLER_S), ("3187930", "2_53562", _RT_COOLER),
+                ("3179800", "2_53830", _RT_ANY), ("3184800", "2_53840", _RT_ANY), ("3187930", "2_53562", _RT_COOLER),
                 ("3185830", "2_53563", _RT_COOLER), ("3186930", "2_53562", _RT_COOLER), ("3188940", "2_53565", _RT_COOLER),
+                ("3241700", "2_54812", _RT_ANY), ("3243700", "2_54814", _RT_ANY), ("3240300", "2_54842", _RT_ANY), ("3243300", "2_54844", _RT_ANY),
+                ("3479800", "78_5925", _RT_ANY), ("3484800", "78_5933", _RT_ANY), ("3485830", "78_5932", _RT_ANY), ("3487930", "78_5929", _RT_ANY),
+                ("3235610", "78_3563", _RT_ANY), ("3235620", "78_3561", _RT_ANY),
             )
+        ),
+        *(
+            ("Rittal", rf"VX {number[:4]}\.{number[4:]}", "", f"{_RT_IMG}{image}/", _RT + _RT_ANY.format(number))
+            for number, image in (("8105245", "78_896"), ("8106245", "78_900"), ("8617500", "2_48441"))
         ),
         ("Rittal", r"SK 3237\.200", "Outlet filter", f"{_RT_IMG}2_35145/", f"{_RT}PG20231215KLI101/PG20231215KLI1008/PG20240123KLI201/PRO0301?variantId=3237200"),
     )

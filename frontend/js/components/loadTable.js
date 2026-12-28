@@ -4,11 +4,13 @@ import { api } from "../api.js";
 import { askConfirm, askForm } from "../dialog.js";
 import { html } from "../html.js";
 import { t, tr } from "../i18n.js";
-import { PLCS, POWER_SYSTEMS, STANDARDS, VENDORS, fold, isUnselected, optionTags, startCards, subFold } from "../ui.js";
+import { PLCS, POWER_SYSTEMS, STANDARDS, VENDORS, fieldProblem, fold, isUnselected, optionTags, startCards, subFold } from "../ui.js";
 
 const LOAD_TYPES = ["motor_inv", "motor_dol", "servo", "heater", "solenoid_group", "sensor_group", "safety_circuit"];
 const POWER_TYPES = ["motor_dol", "motor_inv", "servo", "heater"];
 const TAG_PREFIX = { motor_inv: "INV", motor_dol: "MTR", servo: "SRV", heater: "HTR", solenoid_group: "SOL", sensor_group: "SEN", safety_circuit: "SAFETY" };
+/** Limits of the load figures, the same as on the server. */
+const LIMITS = { power_kw: { min: 0, max: 5000 }, quantity: { min: 1, max: 1000, step: 1 }, cable_length_m: { min: 1, max: 5000 }, ratio: { min: 0.11, max: 1 } };
 const SAFETY_LEVELS = ["PLc", "PLd", "PLe"].map((x) => [x, x]);
 
 /** Number settings: input id → setting. */
@@ -19,6 +21,17 @@ const NUMBER_INPUTS = {
   inpTxZ: "supply_impedance_pct",
   inpFeederM: "feeder_length_m",
 };
+
+let macrosRead = null;
+/** Ready-made circuits. Read once; without a connection the list stays empty and the load list still works. */
+async function readyMadeCircuits() {
+  try {
+    macrosRead ??= await api.listMacros();
+  } catch {
+    return [];
+  }
+  return macrosRead;
+}
 
 const supplyOf = (settings) => {
   const [, phases, volts] = /^(\d)P_(\d+)V/.exec(settings.power_system) || [];
@@ -41,34 +54,37 @@ function optionText(load) {
   return "";
 }
 
-function loadRow(u, idx, calc, supply, isUL) {
+function loadRow(u, idx, calc, supply, isUL, canEdit) {
   const isPower = POWER_TYPES.includes(u.load_type);
   const own = `${u.voltage}/${u.phases}`;
   const volts = [...new Set([`${supply.voltage}/${supply.phases}`, `${supply.voltage}/1`, "220/3", "220/1", own])];
   return html`
     <tr>
-      <td><input class="input-inline mono" data-field="tag" data-idx="${idx}" value="${u.tag}" style="width:100px;font-weight:700" /></td>
+      <td><input class="input-inline mono" data-field="tag" data-idx="${idx}" value="${u.tag}" required style="width:100px;font-weight:700" /></td>
       <td>
-        <input class="input-inline" data-field="name" data-idx="${idx}" value="${u.name}" style="min-width:132px" />
+        <input class="input-inline" data-field="name" data-idx="${idx}" value="${u.name}" required style="min-width:132px" />
         ${optionText(u) ? html`<div class="load-note">${optionText(u)}</div>` : ""}
         ${u.notes ? html`<div class="load-note ${u.notes.includes("[가정]") ? "assumed" : ""}">${u.notes}</div>` : ""}
       </td>
       <td><select class="input-inline" data-field="load_type" data-idx="${idx}" style="width:136px">${optionTags(LOAD_TYPES.map((k) => [k, t(`lt_${k}`)]), u.load_type)}</select></td>
-      <td class="num">${isPower ? html`<input class="input-inline num" type="number" step="0.1" min="0" data-field="power_kw" data-idx="${idx}" value="${u.power_kw}" style="width:70px" />` : html`<span class="text-muted">-</span>`}</td>
+      <td class="num">${isPower ? html`<input class="input-inline num" type="number" step="any" min="0" max="5000" data-field="power_kw" data-idx="${idx}" value="${u.power_kw}" style="width:70px" />` : html`<span class="text-muted">-</span>`}</td>
       <td class="num"><input class="input-inline num" type="number" min="1" max="1000" data-field="quantity" data-idx="${idx}" value="${u.quantity}" style="width:56px" /></td>
       <td>${
         isPower
           ? html`<select class="input-inline" data-field="supply" data-idx="${idx}" style="width:98px">${optionTags(volts.map((v) => [v, `${v.replace("/", "V ")}Φ`]), own)}</select>`
           : html`<span class="text-muted">DC ${u.voltage}V</span>`
       }</td>
-      <td class="num"><input class="input-inline num" type="number" min="1" max="5000" data-field="cable_length_m" data-idx="${idx}" value="${u.cable_length_m}" style="width:60px" /></td>
+      <td class="num"><input class="input-inline num" type="number" step="any" min="1" max="5000" data-field="cable_length_m" data-idx="${idx}" value="${u.cable_length_m}" style="width:60px" /></td>
       <td class="num auto auto-first">${calc ? `${calc.rated_current_a} A` : "-"}</td>
       <td class="num auto">${calc ? `${calc.wire_sq} SQ${isUL ? ` / ${calc.wire_awg}` : ""}` : "-"}</td>
       <td class="num auto">${!calc ? "-" : isUnselected(calc.breaker_part) ? html`<b class="text-err">${tr("not selected", "미선정")}</b>` : `${calc.breaker_rating_a} A`}</td>
-      <td style="white-space:nowrap">
+      <td style="white-space:nowrap">${
+        canEdit
+          ? html`
         <button class="btn btn-secondary btn-sm" data-detail="${idx}" type="button">${tr("Details", "상세")}</button>
-        <button class="btn btn-danger-ghost" data-remove="${idx}" type="button">${t("btnDelete")}</button>
-      </td>
+        <button class="btn btn-danger-ghost" data-remove="${idx}" type="button">${t("btnDelete")}</button>`
+          : ""
+      }</td>
     </tr>`;
 }
 
@@ -78,8 +94,8 @@ function conditions(project) {
   const label = (options, value) => options.find(([v]) => v === value)?.[1] ?? value;
   const field = (id, text, control) => html`<label class="field-group" for="${id}"><span class="field-label">${text}</span>${control}</label>`;
   const select = (id, text, options, value) => field(id, text, html`<select id="${id}" class="input">${optionTags(options, value)}</select>`);
-  const number = (id, text, value, min, max, step, placeholder = "") =>
-    field(id, text, html`<input id="${id}" class="input" type="number" min="${min}" max="${max}" step="${step}" value="${value ?? ""}" placeholder="${placeholder}" />`);
+  const number = (id, text, value, min, max, placeholder = "") =>
+    field(id, text, html`<input id="${id}" class="input" type="number" min="${min}" max="${max}" step="any" value="${value ?? ""}" placeholder="${placeholder}" />`);
 
   return fold(
     "conditions",
@@ -100,29 +116,29 @@ function conditions(project) {
         s.feeder_sq_mm2 ? "" : html`<span class="text-warn">${tr("Supply cable size not entered", "인입 전선 굵기 미입력")}</span>`,
         html`
           <div class="settings-grid">
-            ${number("inpTxKva", tr("Supply transformer (kVA)", "수전 변압기 (kVA)"), s.supply_transformer_kva, 50, 5000, 50)}
-            ${number("inpTxZ", tr("Transformer impedance (%Z)", "변압기 임피던스 (%Z)"), s.supply_impedance_pct, 2, 12, 0.5)}
-            ${number("inpFeederM", tr("Supply cable length (m)", "인입 전선 길이 (m)"), s.feeder_length_m, 1, 500, 5)}
-            ${number("inpFeederSq", tr("Supply cable size (mm²)", "인입 전선 굵기 (SQ)"), s.feeder_sq_mm2, 1.5, 1000, "any", tr("empty: calculated size", "비우면 계산값으로 가정"))}
-            ${number("inpAmbient", tr("Ambient temperature (°C)", "주위 온도 (°C)"), s.ambient_temp_c, 10, 55, 1)}
-            ${number("inpMaxTemp", tr("Highest temperature inside (°C)", "반내 허용 온도 (°C)"), s.max_internal_temp_c, 25, 60, 1)}
+            ${number("inpTxKva", tr("Supply transformer (kVA)", "수전 변압기 (kVA)"), s.supply_transformer_kva, 50, 5000)}
+            ${number("inpTxZ", tr("Transformer impedance (%Z)", "변압기 임피던스 (%Z)"), s.supply_impedance_pct, 2, 12)}
+            ${number("inpFeederM", tr("Supply cable length (m)", "인입 전선 길이 (m)"), s.feeder_length_m, 1, 500)}
+            ${number("inpFeederSq", tr("Supply cable size (mm²)", "인입 전선 굵기 (SQ)"), s.feeder_sq_mm2, 1.5, 1000, tr("empty: calculated size", "비우면 계산값으로 가정"))}
+            ${number("inpAmbient", tr("Ambient temperature (°C)", "주위 온도 (°C)"), s.ambient_temp_c, 10, 55)}
+            ${number("inpMaxTemp", tr("Highest temperature inside (°C)", "반내 허용 온도 (°C)"), s.max_internal_temp_c, 25, 60)}
             ${select("selInstallType", tr("Enclosure position", "외함 설치 형태"), [
               ["freestanding_all_open", tr("Freestanding, all sides open", "자립형 (사방 개방)")],
               ["wall_mounted", tr("Against a wall", "벽부형 (뒷면 막힘)")],
               ["bayed_side_by_side", tr("Side by side with others", "열반형 (옆면 막힘)")],
             ], s.enclosure_install_type)}
-            ${number("inpSpare", tr("PLC spare points (%)", "PLC 예비 접점 (%)"), Math.round(s.io_spare_ratio * 100), 0, 50, 5)}
-            ${number("inpSccr", tr("Certified SCCR (kA, UL 508A)", "인증 SCCR (kA, UL 508A)"), s.declared_sccr_ka, 0.1, 200, "any", tr("only if tested or certified", "시험·인증값이 있을 때만"))}
+            ${number("inpSpare", tr("PLC spare points (%)", "PLC 예비 접점 (%)"), Math.round(s.io_spare_ratio * 100), 0, 50)}
+            ${number("inpSccr", tr("Certified SCCR (kA, UL 508A)", "인증 SCCR (kA, UL 508A)"), s.declared_sccr_ka, 0.1, 200, tr("only if tested or certified", "시험·인증값이 있을 때만"))}
           </div>`
       )}`
   );
 }
 
-export async function renderLoadsView(container, design, { onUpdateProject, onReload, onSpec, saveFirst, showToast, showNotice }) {
+export async function renderLoadsView(container, design, { onUpdateProject, onServerChange, onSpec, saveFirst, showToast, showNotice, canEdit }) {
   const { project, load_calculations } = design;
   const { loads, settings } = project;
   const calcOf = new Map(load_calculations.map((c) => [c.unit_id, c]));
-  const macros = await api.listMacros();
+  const macros = canEdit ? await readyMadeCircuits() : [];
   const supply = supplyOf(settings);
   const isUL = settings.standard_profile === "UL 508A";
 
@@ -146,10 +162,12 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
               <th></th>
             </tr>
           </thead>
-          <tbody>${loads.map((u, idx) => loadRow(u, idx, calcOf.get(u.id), supply, isUL))}</tbody>
+          <tbody>${loads.map((u, idx) => loadRow(u, idx, calcOf.get(u.id), supply, isUL, canEdit))}</tbody>
         </table>
       </div>`
-    : html`
+    : !canEdit
+      ? html`<div class="panel-body"><p class="lead">${tr("No loads yet.", "아직 부하가 없습니다.")}</p></div>`
+      : html`
       <div class="panel-body">
         <p class="lead">${tr("No loads yet. How do you want to enter them?", "아직 부하가 없습니다. 어떻게 입력할까요?")}</p>
         ${startCards([
@@ -165,14 +183,13 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
       <div class="panel has-menu">
         <div class="panel-header">
           <h2 class="panel-title">${tr("Loads", "부하 목록")} <span class="text-muted">${loads.length || ""}</span></h2>
-          <div class="btn-row">
+          <div class="btn-row" ${canEdit ? "" : "hidden"}>
             ${loads.length ? html`<button class="btn btn-secondary btn-sm" data-act="import" type="button">${tr("Import Excel", "엑셀 가져오기")}</button>` : ""}
             <div class="menu-wrap">
               <button id="btnAddLoad" class="btn btn-primary btn-sm" data-menu="addMenu" type="button" aria-expanded="false">${tr("+ Add load ▾", "+ 부하 추가 ▾")}</button>
               <div id="addMenu" class="dropdown-menu" hidden>
                 ${LOAD_TYPES.map((k) => html`<button type="button" data-add-load="${k}">${t(`lt_${k}`)}</button>`)}
-                <hr />
-                <h4>${tr("Ready-made circuits", "자주 쓰는 회로 묶음")}</h4>
+                ${macros.length ? html`<hr /><h4>${tr("Ready-made circuits", "자주 쓰는 회로 묶음")}</h4>` : ""}
                 ${macros.map((m) => html`<button type="button" data-apply-macro="${m.macro_id}" title="${tr(m.description_en, m.description_ko)}">${tr(m.name_en, m.name_ko)}</button>`)}
               </div>
             </div>
@@ -182,12 +199,25 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
       </div>
     </div>`;
 
+  if (!canEdit) container.querySelectorAll("input, select").forEach((el) => (el.disabled = true));
+
   const on = (selector, type, handler) => container.querySelectorAll(selector).forEach((el) => el.addEventListener(type, () => handler(el)));
 
   // --- Design conditions ---
 
-  const value = (id) => container.querySelector(`#${id}`).value.trim();
-  const commitSettings = () => {
+  /** A wrong value is not taken over: it could never be saved and would hold up everything after it. */
+  const accepted = (el) => {
+    const problem = fieldProblem(el);
+    if (problem) showToast(`${tr("Not saved.", "저장하지 않았습니다.")} ${problem}`);
+    return !problem;
+  };
+
+  const value = (id) => {
+    const el = container.querySelector(`#${id}`);
+    return el.validity.valid ? el.value.trim() : null;
+  };
+  const commitSettings = (changed) => {
+    if (!accepted(changed)) return;
     const form = {
       name: value("inpProjName"),
       client: value("inpClient"),
@@ -203,11 +233,11 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
       next.name = form.name || next.name;
       next.client = form.client;
       Object.assign(s, form.choices);
-      // Out-of-range numbers are refused by the server with a message instead of being changed silently
-      if (form.spare !== "") s.io_spare_ratio = Number(form.spare) / 100;
-      for (const [key, text] of form.numbers) if (text !== "") s[key] = Number(text);
-      s.feeder_sq_mm2 = form.feederSq === "" ? null : Number(form.feederSq);
-      s.declared_sccr_ka = form.sccr === "" ? null : Number(form.sccr);
+      // null: the field holds a wrong value, which the user has been told; the old one stays
+      if (form.spare) s.io_spare_ratio = Number(form.spare) / 100;
+      for (const [key, text] of form.numbers) if (text) s[key] = Number(text);
+      if (form.feederSq !== null) s.feeder_sq_mm2 = form.feederSq === "" ? null : Number(form.feederSq);
+      if (form.sccr !== null) s.declared_sccr_ka = form.sccr === "" ? null : Number(form.sccr);
       // Loads connected directly to the supply follow a change of the supply voltage
       const after = supplyOf(s);
       for (const load of next.loads) {
@@ -242,6 +272,7 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
   };
 
   on("[data-field]", "change", (el) => {
+    if (!accepted(el)) return;
     const { field } = el.dataset;
     const text = el.value.trim();
     editLoad(Number(el.dataset.idx), (load) => {
@@ -268,7 +299,7 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
     const v = await askForm({
       title: `${load.tag} · ${load.name}`,
       fields: [
-        ...numbers.map((name) => ({ name, label: labels[name], type: "number", value: load[name], required: true })),
+        ...numbers.map((name) => ({ name, label: labels[name], type: "number", ...LIMITS.ratio, value: load[name], required: true })),
         ...(type === "safety_circuit" ? [safetyField(load.safety_level || "PLd")] : []),
         ...(checkbox ? [{ name: checkbox, label: labels[checkbox], type: "checkbox", value: load[checkbox] }] : []),
         {
@@ -307,9 +338,9 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
       fields: [
         { name: "name", label: tr("Name", "이름"), required: true },
         { name: "tag", label: tr("Tag (used in every drawing)", "태그 (모든 도면에 쓰는 이름)"), value: uniqueTag(loads, TAG_PREFIX[type]), required: true },
-        ...(power ? [{ name: "power_kw", label: tr("Power of one unit (kW)", "1대 용량 (kW)"), type: "number", required: true }] : []),
-        { name: "quantity", label: tr("Quantity", "수량"), type: "number", value: 1, required: true },
-        { name: "cable_length_m", label: tr("Cable length to the machine (m)", "현장까지 케이블 길이 (m)"), type: "number", required: true },
+        ...(power ? [{ name: "power_kw", label: tr("Power of one unit (kW)", "1대 용량 (kW)"), type: "number", ...LIMITS.power_kw, required: true }] : []),
+        { name: "quantity", label: tr("Quantity", "수량"), type: "number", ...LIMITS.quantity, value: 1, required: true },
+        { name: "cable_length_m", label: tr("Cable length to the machine (m)", "현장까지 케이블 길이 (m)"), type: "number", ...LIMITS.cable_length_m, required: true },
         ...(type === "safety_circuit" ? [safetyField("PLd")] : []),
       ],
       submitLabel: tr("Add", "추가"),
@@ -342,7 +373,7 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
   on("[data-apply-macro]", "click", async (btn) => {
     if (!(await saveFirst())) return;
     try {
-      await onReload(await api.applyMacro(project.id, btn.dataset.applyMacro));
+      await onServerChange(() => api.applyMacro(project.id, btn.dataset.applyMacro));
       showToast(tr("Circuit added. Check its values.", "회로를 추가했습니다. 값을 확인하세요."));
     } catch (err) {
       showToast(err.message);
@@ -372,10 +403,9 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
           : []),
       ],
       submitLabel: tr("Import", "가져오기"),
-      onSubmit: (v) => api.importLoadsFile(project.id, v.file, v.mode || "replace"),
+      onSubmit: (v) => onServerChange(() => api.importLoadsFile(project.id, v.file, v.mode || "replace")),
     });
     if (!res) return;
-    await onReload(res.design);
     showToast(tr(`${res.imported_count} loads imported.`, `부하 ${res.imported_count}건을 가져왔습니다.`));
     showNotice(tr(`Check these items of the file (${res.skipped_rows} rows skipped)`, `파일에서 확인할 항목 (${res.skipped_rows}행 제외)`), res.warnings);
   });

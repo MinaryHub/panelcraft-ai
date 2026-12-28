@@ -20,15 +20,6 @@ from dataclasses import dataclass, field
 from backend.catalog import PLC_CATALOG
 from backend.models import PlcChannel, PlcModule, Project
 
-# I/O modules that fit next to the CPU before an expansion base / remote station is needed.
-RACK_CAPACITY: dict[str, int] = {
-    "Mitsubishi Electric": 12,
-    "LS Electric": 12,
-    "Siemens": 30,
-    "Rockwell Automation": 16,
-    "Omron": 32,
-}
-
 # Platforms whose address string can follow the IEC ``AT`` keyword. Others get it as a mapping comment.
 AT_VENDORS = {"Siemens", "Beckhoff", "LS Electric", "Mitsubishi Electric"}
 

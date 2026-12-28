@@ -4,26 +4,29 @@ copyright: Copyright © 2026 PanelCraft AI Contributors
 
 directories:
   output: ../dist/desktop
-  buildResources: build
 
 files:
   - main.js
   - preload.js
-  - build/**/*
 
 extraResources:
   - from: ../dist/backend
     to: backend
     filter:
       - "**/*"
+  - from: ../assets/icons/icon-512.png
+    to: icon.png
 
 publish:
   - provider: github
-    owner: knoxxr
+    owner: MinaryHub
     repo: panelcraft-ai
 
+# Without spaces: GitHub renames such files, and the updater would not find them.
+artifactName: PanelCraft-AI-${version}-${os}-${arch}.${ext}
+
 win:
-  icon: build/icon.ico
+  icon: ../assets/icons/icon.ico
   target:
     - target: nsis
       arch: [x64]
@@ -31,13 +34,17 @@ win:
       arch: [x64]
 
 nsis:
+  artifactName: PanelCraft-AI-${version}-win-${arch}-setup.${ext}
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
 
+portable:
+  artifactName: PanelCraft-AI-${version}-win-${arch}-portable.${ext}
+
 mac:
-  icon: build/icon.png
+  icon: ../assets/icons/icon-1024.png
   category: public.app-category.developer-tools
   target:
     - target: dmg
@@ -45,7 +52,7 @@ mac:
       arch: [arm64]
 
 linux:
-  icon: build/icon.png
+  icon: ../assets/icons/icon-512.png
   maintainer: PanelCraft AI Contributors <dev@panelcraft.ai>
   category: Development;Engineering
   target:

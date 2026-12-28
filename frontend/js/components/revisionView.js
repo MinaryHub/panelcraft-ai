@@ -61,16 +61,25 @@ function diffHtml(diff) {
     </div>`;
 }
 
-export async function renderRevisionsView(container, design, onReloadDesign, showToast, me) {
+let draft = null; // what is typed for the next revision; kept when the view is drawn again
+
+export async function renderRevisionsView(container, design, { showToast, me, can, redraw, currentDesign, saveFirst, onReload, onServerChange }) {
   const { project } = design;
+  const typed = draft?.projectId === project.id ? draft : {};
+  const mayRelease = can("release_revision");
   const [revisions, auditLogs] = await Promise.all([
     api.listRevisions(project.id),
     api.listAuditLogs(project.tenant_id).catch(() => null), // not every role may read the log
   ]);
-  const refresh = () => onReloadDesign(design);
   const errorCount = design.rule_checks.filter((c) => c.severity === "ERROR").length;
   const nextVer = nextVersionTag(revisions);
   const statuses = STATUSES();
+  const choices = statuses.filter(([value]) => mayRelease || value !== "Released");
+  /** A released revision is final, and only some may change the others. */
+  const statusCell = (r) =>
+    r.status === "Released" || !can("create_revision")
+      ? html`<b>${statuses.find(([value]) => value === r.status)?.[1] ?? r.status}</b>`
+      : html`<select class="input-inline" data-rev-status="${r.id}" style="width:104px" aria-label="${tr("Status", "상태")}">${optionTags(choices, r.status)}</select>`;
 
   const history = html`
     <div class="table-wrap">
@@ -91,7 +100,7 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
             (r) => html`
             <tr>
               <td><b class="mono">${r.version_tag}</b><div class="sub-text">${r.created_at.replace("T", " ").slice(0, 16)}</div></td>
-              <td><select class="input-inline" data-rev-status="${r.id}" style="width:104px" aria-label="${tr("Status", "상태")}">${optionTags(statuses, r.status)}</select></td>
+              <td>${statusCell(r)}</td>
               <td>${r.summary || "-"}${r.waiver_reason ? html`<div class="sub-text text-err">${tr("Released with open errors", "예외 승인")}: ${r.waiver_reason}</div>` : ""}</td>
               <td>${r.author}${r.released_by ? html`<div class="sub-text">${tr("Released by", "발행")}: ${r.released_by}</div>` : ""}</td>
               <td class="num">${won(r.bom_total_krw)}</td>
@@ -99,7 +108,7 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
               <td style="white-space:nowrap">
                 <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "package_zip", { revision_id: r.id })}">${tr("All files", "전체 묶음")}</a>
                 <a class="btn btn-secondary btn-sm" href="${api.exportUrl(project.id, "dossier_html", { revision_id: r.id })}">${tr("Report", "계산서")}</a>
-                <button class="btn btn-secondary btn-sm" data-restore-rev="${r.id}" data-rev-tag="${r.version_tag}" type="button">${tr("Go back to this", "되돌리기")}</button>
+                ${can("rollback_revision") ? html`<button class="btn btn-secondary btn-sm" data-restore-rev="${r.id}" data-rev-tag="${r.version_tag}" type="button">${tr("Go back to this", "되돌리기")}</button>` : ""}
               </td>
             </tr>`
           )}
@@ -109,8 +118,7 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
 
   const revOptions = (value) => optionTags(revisions.map((r) => [r.id, r.version_tag]), value);
 
-  container.innerHTML = html`
-    <div class="stack-gap">
+  const newRevision = html`
       <div class="panel">
         <div class="panel-header">
           <div>
@@ -121,14 +129,18 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
         </div>
         <div class="panel-body">
           <div class="settings-grid">
-            <label class="field-group"><span class="field-label">${tr("Revision", "리비전")}</span><input id="revTag" class="input mono" value="${nextVer}" /></label>
-            <label class="field-group"><span class="field-label">${tr("Status", "상태")}</span><select id="revStatus" class="input">${optionTags(statuses, "Draft")}</select></label>
-            <label class="field-group" ${me ? "hidden" : ""}><span class="field-label">${tr("By", "작성자")}</span><input id="revAuthor" class="input" value="${me?.full_name || ""}" /></label>
-            <label class="field-group" style="grid-column:span 2"><span class="field-label">${tr("What changed", "변경 내용")}</span><input id="revSummary" class="input" placeholder="${tr("e.g. conveyor changed to 2.2 kW", "예: 컨베이어 2.2kW로 변경")}" /></label>
+            <label class="field-group"><span class="field-label">${tr("Revision", "리비전")}</span><input id="revTag" class="input mono" value="${typed.revTag || nextVer}" /></label>
+            <label class="field-group"><span class="field-label">${tr("Status", "상태")}</span><select id="revStatus" class="input">${optionTags(choices, typed.revStatus || "Draft")}</select></label>
+            <label class="field-group" ${me ? "hidden" : ""}><span class="field-label">${tr("By", "작성자")}</span><input id="revAuthor" class="input" value="${typed.revAuthor ?? me?.full_name ?? ""}" /></label>
+            <label class="field-group" style="grid-column:span 2"><span class="field-label">${tr("What changed", "변경 내용")}</span><input id="revSummary" class="input" value="${typed.revSummary}" placeholder="${tr("e.g. conveyor changed to 2.2 kW", "예: 컨베이어 2.2kW로 변경")}" /></label>
           </div>
           <div class="btn-row" style="margin-top:14px"><button id="btnSaveRevision" class="btn btn-primary" type="button">${tr("Save revision", "리비전 저장")}</button></div>
         </div>
-      </div>
+      </div>`;
+
+  container.innerHTML = html`
+    <div class="stack-gap">
+      ${can("create_revision") ? newRevision : revisions.length ? "" : html`<div class="panel"><div class="panel-body"><p class="lead">${tr("No revisions yet.", "저장한 리비전이 없습니다.")}</p></div></div>`}
 
       ${revisions.length ? html`<div class="panel"><div class="panel-header"><h2 class="panel-title">${tr("Saved revisions", "저장한 리비전")} <span class="text-muted">${revisions.length}</span></h2></div>${history}</div>` : ""}
 
@@ -178,23 +190,36 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
       }
     </div>`;
 
-  container.querySelector("#btnSaveRevision").addEventListener("click", async () => {
+  const fields = ["revTag", "revStatus", "revAuthor", "revSummary"].map((id) => container.querySelector(`#${id}`)).filter(Boolean);
+  for (const el of fields) {
+    el.addEventListener("input", () => {
+      draft = { projectId: project.id, ...Object.fromEntries(fields.map((x) => [x.id, x.value])) };
+      if (draft.revTag === nextVer) delete draft.revTag; // still the proposed one: it moves on with the list
+    });
+  }
+
+  container.querySelector("#btnSaveRevision")?.addEventListener("click", async () => {
     const value = (id) => container.querySelector(`#${id}`).value.trim();
     const payload = { version_tag: value("revTag") || nextVer, status: value("revStatus"), author: value("revAuthor"), summary: value("revSummary") };
     if (!payload.author) {
       showToast(tr("Enter who saves this revision.", "작성자 이름을 입력하세요."));
       return;
     }
+    // The revision holds the design as it is on the screen: a change still on its way is saved first, a newer one of somebody else refused
+    if (!(await saveFirst())) return;
+    const shown = currentDesign();
     try {
       if (payload.status === "Released") {
-        payload.waiver_reason = await askWaiver(errorCount);
+        payload.waiver_reason = await askWaiver(shown.rule_checks.filter((c) => c.severity === "ERROR").length);
         if (payload.waiver_reason === null) return;
       }
-      await api.createRevision(project.id, payload);
+      await api.createRevision(shown.project.id, { ...payload, updated_at: shown.project.updated_at });
+      draft = { projectId: project.id, revAuthor: payload.author };
       showToast(tr(`${payload.version_tag} saved.`, `${payload.version_tag} 저장했습니다.`));
-      await refresh();
+      await redraw();
     } catch (err) {
       showToast(err.message);
+      if (err.status === 409) await onReload();
     }
   });
 
@@ -210,7 +235,7 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
       } catch (err) {
         showToast(err.message);
       }
-      await refresh();
+      await redraw();
     });
   });
 
@@ -224,7 +249,7 @@ export async function renderRevisionsView(container, design, onReloadDesign, sho
       );
       if (!ok) return;
       try {
-        await onReloadDesign(await api.restoreRevision(project.id, revId));
+        await onServerChange(() => api.restoreRevision(project.id, revId));
         showToast(tr(`Back at ${revTag}.`, `${revTag} 상태로 되돌렸습니다.`));
       } catch (err) {
         showToast(err.message);

@@ -288,6 +288,12 @@ def enforce_platform_admin(user: Optional[dict[str, Any]]) -> str:
     return actor
 
 
+def protect_platform_admin(user: Optional[dict[str, Any]], email: str) -> None:
+    """An administrator of one organization must not get hold of an account that rules over all of them."""
+    if email.strip().lower() in platform_admin_emails() and not is_platform_admin(user):
+        raise HTTPException(status_code=403, detail="Permission denied: 플랫폼 관리자 계정은 플랫폼 관리자만 만들거나 바꿀 수 있습니다.")
+
+
 def can_access_tenant(user: Optional[dict[str, Any]], tenant_id: str) -> bool:
     return is_platform_admin(user) or (user is not None and user.get("tenant_id") == tenant_id)
 

@@ -4,7 +4,7 @@ import { api, download, getServerUrl, isNativeApp, setAuthToken } from "./api.js
 import { askConfirm, askForm } from "./dialog.js";
 import { html } from "./html.js";
 import { applyStaticTranslations, getLang, setLang, t, tr } from "./i18n.js";
-import { PLCS, POWER_SYSTEMS, STANDARDS, VENDORS, isUnselected, openFolds, startCards, won } from "./ui.js";
+import { PLCS, POWER_SYSTEMS, STANDARDS, VENDORS, fieldProblem, isUnselected, openFolds, showField, startCards, won } from "./ui.js";
 import { changePassword, renderUserAdmin, showLoginGate } from "./components/accountView.js";
 import { renderBomView } from "./components/bomView.js";
 import { renderIoPlcView } from "./components/ioPlcView.js";
@@ -53,7 +53,8 @@ const state = {
   activeProjectId: lastOpened().project ?? null,
   design: null,
   unsaved: false, // design.project has changes the server does not have yet; the results are older than them
-  conflict: false, // somebody else saved the project meanwhile, so trying again does not help
+  conflict: false, // somebody else saved or deleted the project meanwhile, so trying again does not help
+  copyOf: null, // number of the project this one was split off from after such a conflict
   activeTab: "loads",
   llmConfig: null,
   versionInfo: null,
@@ -122,7 +123,9 @@ function syncLanguage() {
   setSyncState(false);
 }
 
-const canEditProject = () => !state.me || state.me.permissions.includes("edit_project");
+/** The server checks every permission itself; this only keeps controls away that would be refused. */
+const can = (permission) => !state.me || state.me.permissions.includes(permission);
+const canEditProject = () => can("edit_project");
 
 function renderTopBar() {
   const project = state.design?.project;
@@ -148,7 +151,9 @@ function renderSummaryStrip() {
   const unpriced = bom.filter((b) => b.unit_price_krw <= 0).length;
   const tone = errors ? "err" : warnings ? "warn" : "ok";
   const verdict = errors
-    ? tr(`${errors} to fix →`, `오류 ${errors}건 고치기 →`)
+    ? canEditProject()
+      ? tr(`${errors} to fix →`, `오류 ${errors}건 고치기 →`)
+      : tr(`${errors} errors →`, `오류 ${errors}건 보기 →`)
     : warnings
       ? tr(`${warnings} to review →`, `주의 ${warnings}건 확인 →`)
       : tr("No findings", "이상 없음");
@@ -178,6 +183,31 @@ function isTyping() {
   return elViewContainer.contains(el) && ["INPUT", "TEXTAREA"].includes(el.tagName) && el.type !== "file" && el.type !== "checkbox" && el.value !== el.defaultValue;
 }
 
+let pressed = false; // a mouse button or finger is down in the view: a redraw would swallow the click
+let openedSelect = null; // the list the user is choosing from
+elViewContainer.addEventListener("pointerdown", (event) => {
+  openedSelect = event.target.closest("select");
+  pressed = !openedSelect;
+});
+for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => setTimeout(() => (pressed = false))); // after the click
+window.addEventListener("blur", () => (pressed = false));
+elViewContainer.addEventListener("change", (event) => {
+  if (event.target === openedSelect) openedSelect = null;
+});
+
+/** The user is in the middle of something that a redraw of the view would destroy. */
+const isBusy = () => isTyping() || pressed || (openedSelect && openedSelect === document.activeElement) || Boolean(elViewContainer.querySelector(".dropdown-menu:not([hidden])"));
+
+let waitingToRedraw = false;
+/** Shows the new results as soon as the user has finished. */
+async function redrawLater() {
+  if (waitingToRedraw) return;
+  waitingToRedraw = true;
+  while (isBusy()) await new Promise((done) => setTimeout(done, 60));
+  waitingToRedraw = false;
+  if (!pendingSaves) await renderActiveView(); // otherwise the running save does it
+}
+
 function renderStart(view, title, cards) {
   view.innerHTML = html`<div class="panel"><div class="panel-body"><p class="lead">${title}</p>${startCards(cards)}</div></div>`;
 }
@@ -191,19 +221,11 @@ function renderStepNav() {
     ${link(STEPS[at + 1], (name) => tr(`Next: ${name} →`, `다음: ${name} →`), "btn-primary")}`;
 }
 
-async function renderActiveView() {
-  const no = ++renderNo;
-  const { design, activeTab: tab } = state;
-  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  renderTopBar();
-  renderSummaryStrip();
-  renderStepNav();
-
-  // Built off-screen so that a slow view never replaces the one the user has switched to meanwhile
-  const view = document.createElement("div");
-  const canEdit = !state.me || state.me.permissions.includes("manage_catalog");
+async function drawView(view, tab, design) {
+  const shared = { showToast, showNotice, onReload: handleReload, onServerChange: handleServerChange, saveFirst: saveNow, canEdit: canEditProject() };
+  const forParts = { ...shared, canEdit: can("manage_catalog") };
   if (tab === "library") {
-    await renderLibraryView(view, { project: design?.project ?? null, tenantId: state.activeTenantId, canEdit, onReload: handleReloadDesign, showToast, showNotice });
+    await renderLibraryView(view, { ...forParts, project: design?.project ?? null, tenantId: state.activeTenantId });
   } else if (!design) {
     if (canEditProject()) {
       renderStart(view, tr("How do you want to start?", "어떻게 시작할까요?"), [
@@ -219,46 +241,62 @@ async function renderActiveView() {
   } else {
     switch (tab) {
       case "loads":
-        await renderLoadsView(view, design, { onUpdateProject: handleUpdateProject, onReload: handleReloadDesign, onSpec: async () => (await saveNow()) && openSpecDialog(state.design.project), saveFirst: saveNow, showToast, showNotice });
+        await renderLoadsView(view, design, { ...shared, onUpdateProject: handleUpdateProject, onSpec: async () => (await saveNow()) && openSpecDialog(state.design.project) });
         break;
       case "bom":
-        renderBomView(view, design, { canEdit, onReload: handleReloadDesign, showToast, showNotice });
+        renderBomView(view, design, forParts);
         break;
       case "io":
-        renderIoPlcView(view, design, showToast);
+        renderIoPlcView(view, design, shared);
         break;
       case "schematic":
         renderSchematicView(view, design);
         break;
       case "layout":
-        renderLayoutView(view, design, handleReloadDesign, showToast);
+        renderLayoutView(view, design, shared);
         break;
       case "verify":
         renderVerifyView(view, design);
         break;
       case "revisions":
-        await renderRevisionsView(view, design, handleReloadDesign, showToast, state.me);
+        await renderRevisionsView(view, design, { ...shared, me: state.me, can, redraw: renderActiveView, currentDesign: () => state.design });
         break;
     }
   }
+}
+
+async function renderActiveView() {
+  const no = ++renderNo;
+  const { design, activeTab: tab } = state;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  renderTopBar();
+  renderSummaryStrip();
+  renderStepNav();
+
+  // Built off-screen so that a slow view never replaces the one the user has switched to meanwhile
+  const view = document.createElement("div");
+  try {
+    await drawView(view, tab, design);
+  } catch (err) {
+    renderStart(view, err.message, [{ action: ["go", tab], title: tr("Try again", "다시 시도"), text: tr("Nothing you entered is lost.", "입력한 내용은 없어지지 않습니다.") }]);
+  }
   if (no !== renderNo) return;
-  const focused = elViewContainer.contains(document.activeElement) ? focusKey(document.activeElement) : "";
+  const active = elViewContainer.contains(document.activeElement) ? document.activeElement : null;
+  const [key, from, to] = [focusKey(active), active?.selectionStart, active?.selectionEnd];
   elViewContainer.replaceChildren(view);
-  if (focused) view.querySelector(focused)?.focus();
+  const again = key ? view.querySelector(key) : null;
+  again?.focus();
+  if (again?.setSelectionRange && Number.isInteger(from)) again.setSelectionRange(from, to);
 }
 
 /** Open a step, optionally with folded sections opened. With load tags (a,b), those rows of the load list are shown and marked. */
 async function goTab(tab, loadTags = "", folds = "") {
+  if (tab !== state.activeTab && hasWrongField()) return;
   // Every other step shows results, and those are older than an unsaved change
   if (state.unsaved && tab !== "loads" && !(await saveNow())) return;
   state.activeTab = tab;
   if (folds) openFolds(folds);
-  try {
-    await renderActiveView();
-  } catch (err) {
-    showToast(err.message);
-    return;
-  }
+  await renderActiveView();
   const wanted = loadTags.split(",");
   const rows = [...elViewContainer.querySelectorAll('[data-field="tag"]')].filter((el) => wanted.includes(el.value)).map((el) => el.closest("tr"));
   if (!rows.length) {
@@ -274,118 +312,142 @@ async function refreshTenantList(selectTenantId = null) {
   state.tenants = await api.listTenants();
   elTenantSelect.innerHTML = html`${state.tenants.map((org) => html`<option value="${org.id}">${org.name}</option>`)}`;
   document.getElementById("orgRow").hidden = state.tenants.length < 2;
-  const targetTenant = selectTenantId || state.tenants.find((org) => org.id === state.activeTenantId)?.id || state.tenants[0]?.id;
-  if (targetTenant) {
-    state.activeTenantId = targetTenant;
-    elTenantSelect.value = targetTenant;
-    await refreshProjectList();
-  }
+  const known = (id) => state.tenants.find((org) => org.id === id)?.id;
+  state.activeTenantId = known(state.activeTenantId) || state.tenants[0]?.id;
+  if (state.activeTenantId) await openTenant(known(selectTenantId) || state.activeTenantId);
 }
 
-async function refreshProjectList(selectId = null) {
-  state.projects = await api.listProjects(state.activeTenantId);
-  const targetId =
-    (selectId && state.projects.some((p) => p.id === selectId) ? selectId : null) ||
-    (state.activeProjectId && state.projects.some((p) => p.id === state.activeProjectId) ? state.activeProjectId : null) ||
-    state.projects[0]?.id;
-  if (targetId) {
-    await loadProject(targetId);
-  } else {
-    state.activeProjectId = null;
-    state.design = null;
-    await renderActiveView();
-  }
-}
-
-async function loadProject(projectId) {
-  setSyncState(true);
-  try {
-    state.design = await api.getDesign(projectId);
-    state.activeProjectId = projectId;
-    state.unsaved = false;
-    state.conflict = false;
-    rememberOpened(state.activeTenantId, projectId);
-    await renderActiveView();
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    setSyncState(false);
-  }
-}
-
-async function handleReloadDesign(precomputedDesign = null) {
-  if (precomputedDesign) {
-    state.design = precomputedDesign;
-    await renderActiveView();
-    return;
-  }
-  if (state.activeProjectId) await loadProject(state.activeProjectId);
-  else await renderActiveView();
-}
+// --- Opening and saving ---
 
 let saveQueue = Promise.resolve();
 let pendingSaves = 0;
 let askingForLogin = null;
 
-/**
- * change(project) edits a copy of the latest project. Edits run one after another, so quick edits never overwrite each other.
- * What cannot be saved because the server does not answer is kept here and sent again later.
- */
-function handleUpdateProject(change, { quiet = false } = {}) {
+/** Runs job after everything started before it, so that quick changes never overwrite each other. The last one shows the results. */
+function inOrder(job) {
   pendingSaves += 1;
   setSyncState(true);
-  saveQueue = saveQueue.then(async () => {
+  const run = saveQueue.then(async () => {
     try {
-      const next = structuredClone(state.design.project);
-      change(next);
-      try {
-        state.design = await api.saveProject(next);
-        state.unsaved = false;
-        state.conflict = false;
-      } catch (err) {
-        await handleSaveError(err, next, quiet);
-      }
+      return await job();
+    } finally {
       if (pendingSaves === 1) {
-        if (isTyping()) document.activeElement.addEventListener("blur", () => pendingSaves || renderActiveView(), { once: true });
+        if (isBusy()) redrawLater();
         else await renderActiveView();
       }
-    } catch (err) {
-      showToast(err.message);
-    } finally {
       pendingSaves -= 1;
       setSyncState(pendingSaves > 0);
     }
   });
-  return saveQueue;
+  saveQueue = run.catch(() => {});
+  return run;
+}
+
+let opening = 0;
+/** Opens something else. The view cannot be used until that is shown, or an entry would end up in the wrong project. */
+async function openInOrder(job) {
+  opening += 1;
+  elViewContainer.inert = true;
+  try {
+    await inOrder(job);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    opening -= 1;
+    elViewContainer.inert = opening > 0;
+  }
+}
+
+function setDesign(design) {
+  Object.assign(state, { design, activeProjectId: design?.project.id ?? null, unsaved: false, conflict: false, copyOf: null });
+  if (design) rememberOpened(state.activeTenantId, design.project.id);
+}
+
+/** Everything is loaded before anything is taken over: if that fails, organization and project stay as they were. */
+async function fetchProjects(selectId, tenantId) {
+  const projects = await api.listProjects(tenantId);
+  const id = [selectId, state.activeProjectId].find((x) => x && projects.some((p) => p.id === x)) || projects[0]?.id;
+  const design = id ? await api.getDesign(id) : null;
+  Object.assign(state, { projects, activeTenantId: tenantId });
+  setDesign(design);
+}
+
+const refreshProjectList = (selectId = null) => openInOrder(() => fetchProjects(selectId, state.activeTenantId));
+const loadProject = (projectId) => openInOrder(async () => setDesign(await api.getDesign(projectId)));
+
+async function openTenant(tenantId) {
+  await openInOrder(() => fetchProjects(null, tenantId));
+  elTenantSelect.value = state.activeTenantId;
+}
+
+const handleReload = () => (state.activeProjectId ? loadProject(state.activeProjectId) : renderActiveView());
+
+/**
+ * change(project) edits a copy of the latest project.
+ * What cannot be saved because the server does not answer is kept here and sent again later.
+ */
+function handleUpdateProject(change, { quiet = false } = {}) {
+  const projectId = state.design.project.id;
+  return inOrder(async () => {
+    if (![state.design?.project.id, state.copyOf].includes(projectId)) {
+      throw new Error(tr("Another project was opened meanwhile. The last change was not saved.", "그사이 다른 프로젝트가 열려 마지막 변경은 저장하지 않았습니다."));
+    }
+    const next = structuredClone(state.design.project);
+    change(next);
+    try {
+      state.design = await api.saveProject(next);
+      state.unsaved = false;
+      state.conflict = false;
+    } catch (err) {
+      await handleSaveError(err, next, quiet);
+    }
+  }).catch((err) => showToast(err.message));
+}
+
+/** A change the server makes itself: import, ready-made circuit, moved part. Resolves to its answer; what goes wrong is thrown. */
+function handleServerChange(request) {
+  return inOrder(async () => {
+    if (state.unsaved) throw new Error(tr("Your last change is not saved yet. Save it first.", "마지막 변경이 아직 저장되지 않았습니다. 먼저 저장하세요."));
+    const answer = await request();
+    state.design = answer.design ?? answer;
+    return answer;
+  });
 }
 
 async function handleSaveError(err, next, quiet) {
   const later = err.offline || err.status >= 500 || [401, 408, 429].includes(err.status);
-  if (later || (err.status === 409 && state.unsaved)) {
-    state.design = { ...state.design, project: next };
-    state.unsaved = true;
+  const deleted = err.status === 410;
+  if (!later && !deleted && err.status !== 409) {
+    // Refused by the server: this change is not taken over, earlier unsaved ones stay
+    showToast(err.message.replace(/loads\.(\d+)\./g, (_, i) => `${next.loads[i]?.tag ?? ""} `));
+    return;
   }
+  state.design = { ...state.design, project: next };
+  state.unsaved = true;
   if (later) {
     if (!quiet) showToast(tr(`Not saved: ${err.message} Your input is kept and saved as soon as it works again.`, `저장하지 못했습니다: ${err.message} 입력한 내용은 남아 있고, 다시 연결되면 저장합니다.`));
     return;
   }
-  if (err.status === 409 && state.unsaved) {
-    state.conflict = true;
-    const how = await askConflict();
-    if (how === "copy") {
-      const copy = await api.createProject(copyOf(next));
-      state.unsaved = false;
-      await refreshProjectList(copy.project.id);
-    } else if (how === "reload") await loadProject(state.activeProjectId);
-    return;
-  }
-  // Refused by the server: this change is not taken over, earlier unsaved ones stay
-  showToast(err.message);
-  if (!state.unsaved && state.activeProjectId) await loadProject(state.activeProjectId);
+  state.conflict = true;
+  const how = await askConflict(deleted);
+  if (how === "copy") {
+    setDesign(await api.createProject(copyOf(next)));
+    state.copyOf = next.id; // edits that are still waiting belong to the copy now
+  } else if (how === "reload") await fetchProjects(next.id, state.activeTenantId);
+}
+
+/** A wrong value is never saved, so the user is taken to it instead of losing it without noticing. */
+function hasWrongField() {
+  const wrong = elViewContainer.querySelector("input:invalid");
+  if (!wrong) return false;
+  showToast(fieldProblem(wrong));
+  showField(wrong);
+  return true;
 }
 
 /** Saves what is typed or still unsaved. False if that did not work; the user has been told. */
 async function saveNow() {
+  if (hasWrongField()) return false;
   if (isTyping()) document.activeElement.blur(); // hands the typed value over
   await saveQueue;
   if (state.unsaved) await handleUpdateProject(() => {});
@@ -417,7 +479,7 @@ for (const [id, lang] of [["btnLangEn", "en"], ["btnLangKo", "ko"]]) {
   document.getElementById(id).addEventListener("click", () => {
     setLang(lang);
     syncLanguage();
-    renderActiveView().catch((err) => showToast(err.message));
+    renderActiveView();
   });
 }
 
@@ -426,9 +488,7 @@ elTenantSelect.addEventListener("change", async () => {
     elTenantSelect.value = state.activeTenantId;
     return;
   }
-  state.activeTenantId = elTenantSelect.value;
-  state.activeProjectId = null;
-  await refreshProjectList();
+  await openTenant(elTenantSelect.value);
   await refreshUserAdmin();
 });
 
@@ -474,6 +534,7 @@ elProjectFile.addEventListener("change", async () => {
     } catch {
       // not a project file: the server says so
     }
+    state.projects = await api.listProjects(state.activeTenantId);
     const existing = state.projects.find((p) => p.id === number);
     const mode = existing ? await askFileMode(existing) : "new";
     if (!mode) return;
@@ -530,9 +591,24 @@ function closeMenus() {
   document.querySelectorAll("[data-menu]").forEach((b) => b.setAttribute("aria-expanded", "false"));
 }
 
-const closeModal = (modal) => {
+const elShell = document.querySelector(".app-shell");
+let lastPressed = null;
+document.addEventListener("click", (event) => (lastPressed = event.target.closest?.("button, a")), true);
+let modalOpener = null;
+
+/** The page behind a dialog cannot be reached, neither by mouse nor by keyboard. */
+function openModal(modal) {
+  modalOpener = lastPressed?.closest(".menu-wrap")?.querySelector("[data-menu]") ?? lastPressed; // a menu item is hidden again by now
+  modal.hidden = false;
+  elShell.inert = true;
+  modal.querySelector("input:not([hidden]), textarea, select, button")?.focus();
+}
+
+function closeModal(modal) {
   modal.hidden = true;
-};
+  elShell.inert = false;
+  modalOpener?.focus();
+}
 
 /*
  * Clicks used all over the page: data-menu opens a menu, data-tab / data-go open a step, data-press presses another button,
@@ -555,8 +631,8 @@ document.addEventListener("click", (event) => {
   const link = at('a[href^="/api/"], [data-export]');
   if (link) {
     event.preventDefault();
-    if (!link.dataset.export) startDownload(link.getAttribute("href"));
-    else if (state.activeProjectId) startDownload(api.exportUrl(state.activeProjectId, link.dataset.export));
+    if (!link.dataset.export) startDownload(() => link.getAttribute("href"));
+    else if (state.design) startDownload(() => api.exportUrl(state.design.project.id, link.dataset.export));
   }
 });
 
@@ -567,11 +643,11 @@ document.addEventListener("keydown", (event) => {
   if (modal) closeModal(modal);
 });
 
-async function startDownload(url) {
+async function startDownload(urlOf) {
   if (!(await saveNow())) return; // the server would answer with the version before the change
   setSyncState(true);
   try {
-    const name = await download(url);
+    const name = await download(urlOf());
     showToast(tr(`Downloaded ${name}`, `${name} 파일을 내려받았습니다.`));
   } catch (err) {
     showToast(err.message);
@@ -589,8 +665,11 @@ const inpPdfFile = document.getElementById("copilotPdfFile");
 const elCopilotError = document.getElementById("copilotError");
 const btnRunCopilot = document.getElementById("btnRunCopilot");
 let draftInto = null; // the empty project that receives the draft; null = a new project
+let specRun = 0; // the answer to a run whose dialog has been closed is ignored
 
 function openSpecDialog(intoProject = null) {
+  specRun += 1;
+  btnRunCopilot.disabled = false;
   draftInto = intoProject;
   document.getElementById("copilotNameField").hidden = Boolean(intoProject);
   inpName.value = "";
@@ -602,7 +681,7 @@ function openSpecDialog(intoProject = null) {
     !state.llmConfig || state.llmConfig.provider === "builtin"
       ? tr("Read on this server only. Check every value of the draft against the original.", "이 서버 안에서만 읽습니다. 초안의 모든 값을 원문과 대조하세요.")
       : tr(`The text is sent to the configured AI engine (${state.llmConfig.model}). Check every value of the draft against the original.`, `내용이 설정된 AI 엔진(${state.llmConfig.model})으로 전송됩니다. 초안의 모든 값을 원문과 대조하세요.`);
-  copilotModal.hidden = false;
+  openModal(copilotModal);
   inpPrompt.focus();
 }
 
@@ -632,12 +711,15 @@ btnRunCopilot.addEventListener("click", async () => {
     fail(tr("Choose a file or enter the text.", "파일을 고르거나 내용을 입력하세요."));
     return;
   }
+  const run = ++specRun;
+  const dropped = () => run !== specRun || copilotModal.hidden;
   btnRunCopilot.disabled = true;
   elCopilotError.hidden = true;
   try {
     const parsed = file
-      ? await api.parsePdfCopilot(file, name, state.activeTenantId)
-      : await api.parseCopilot({ prompt, tenant_id: state.activeTenantId, project_name: name || null });
+      ? await api.parsePdfCopilot(file, name, state.activeTenantId, draftInto?.id)
+      : await api.parseCopilot({ prompt, tenant_id: state.activeTenantId, project_name: name || null, project_id: draftInto?.id ?? null });
+    if (dropped()) return;
     const draft = parsed.suggested_project;
     const saved = draftInto ? await api.saveProject({ ...draftInto, settings: draft.settings, loads: draft.loads }) : await api.createProject(draft);
     closeModal(copilotModal);
@@ -645,9 +727,9 @@ btnRunCopilot.addEventListener("click", async () => {
     await refreshProjectList(saved.project.id);
     showNotice(tr("Draft made. Check every item against the specification.", "초안을 만들었습니다. 모든 항목을 사양서와 대조하세요."), parsed.extracted_notes);
   } catch (err) {
-    fail(err.message);
+    if (!dropped()) fail(err.message);
   } finally {
-    btnRunCopilot.disabled = false;
+    if (run === specRun) btnRunCopilot.disabled = false;
   }
 });
 
@@ -697,7 +779,7 @@ document.getElementById("btnOpenLlmConfig").addEventListener("click", async () =
   inpApiKey.placeholder = cfg.api_key_set ? tr("Saved. Leave empty to keep it.", "저장됨 (그대로 두면 유지)") : "sk-...";
   elLlmTestRes.hidden = true;
   syncLlmModalFields();
-  llmModal.hidden = false;
+  openModal(llmModal);
 });
 
 document.getElementById("btnTestLlm").addEventListener("click", async () => {
@@ -716,7 +798,7 @@ document.getElementById("btnSaveLlm").addEventListener("click", async () => {
     const saved = await api.saveLlmConfig(readLlmForm());
     state.llmConfig = saved;
     updateLlmBadge(saved);
-    llmModal.hidden = true;
+    closeModal(llmModal);
     showToast(tr("AI engine saved.", "AI 엔진 설정을 저장했습니다."));
   } catch (err) {
     showToast(err.message);
@@ -776,7 +858,7 @@ async function openUpdateModal() {
   selUpdChannel.value = info.update_config.channel;
   chkUpdAuto.checked = info.update_config.auto_check_on_startup;
   elUpdOutput.hidden = true;
-  updateModal.hidden = false;
+  openModal(updateModal);
 }
 
 for (const id of ["btnOpenUpdate", "btnBannerOpenUpdate"]) {
@@ -785,7 +867,7 @@ for (const id of ["btnOpenUpdate", "btnBannerOpenUpdate"]) {
 
 function readUpdateForm() {
   return {
-    github_repo: inpUpdRepo.value.trim() || "panelcraft-ai/panelcraft-ai",
+    github_repo: inpUpdRepo.value.trim() || "MinaryHub/panelcraft-ai",
     channel: selUpdChannel.value,
     auto_check_on_startup: chkUpdAuto.checked,
   };
@@ -905,7 +987,7 @@ document.getElementById("btnOpenAuth").addEventListener("click", async () => {
   setRegisterMode(false);
   try {
     await refreshAuthStatus();
-    authModal.hidden = false;
+    openModal(authModal);
     await refreshUserAdmin();
   } catch (err) {
     showToast(err.message);
@@ -962,7 +1044,7 @@ btnLogout.addEventListener("click", async () => {
   if (!(await readyToLeave())) return;
   state.unsaved = false;
   setAuthToken("");
-  authModal.hidden = true;
+  closeModal(authModal);
   if (state.authRequired) window.location.reload(); // drops every loaded project from memory
   else await refreshAuthStatus();
 });
@@ -1028,7 +1110,7 @@ document.getElementById("btnOpenMcp").addEventListener("click", async () => {
     elMcpToolSelect.value = "get_panel_design_summary";
     updateMcpToolSelection();
     elMcpOutput.textContent = "";
-    mcpModal.hidden = false;
+    openModal(mcpModal);
   } catch (err) {
     showToast(err.message);
   }
@@ -1062,6 +1144,7 @@ document.getElementById("btnRunMcpTool").addEventListener("click", async () => {
     showToast(tr(`Invalid JSON: ${e.message}`, `JSON 형식이 잘못되었습니다: ${e.message}`));
     return;
   }
+  if (!(await saveNow())) return;
   elMcpOutput.textContent = "…";
   try {
     const rpcRes = await api.callMcpRpc({
@@ -1096,11 +1179,11 @@ function requireLogin(message = "") {
   askingForLogin ??= showLoginGate(message).then(async () => {
     askingForLogin = null;
     const before = state.me?.id;
-    if (state.unsaved && before) {
-      // The session ended while a change was unsaved: save it, unless somebody else has signed in
-      await refreshAuthStatus();
-      if (state.me?.id === before) await saveNow();
-      state.unsaved = false;
+    await refreshAuthStatus().catch(() => {}); // startWorkspace reports it
+    if (!before || state.me?.id !== before) setDesign(null); // nothing of another account stays on the screen
+    else if (state.unsaved && !(await saveNow())) {
+      await renderActiveView(); // the unsaved change stays, also when it cannot be saved now
+      return;
     }
     await startWorkspace();
   });

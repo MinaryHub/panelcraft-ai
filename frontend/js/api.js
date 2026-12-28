@@ -248,11 +248,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  parsePdfCopilot: (file, projectName, tenantId) => {
+  parsePdfCopilot: (file, projectName, tenantId, projectId = null) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("tenant_id", tenantId);
     if (projectName) fd.append("project_name", projectName);
+    if (projectId) fd.append("project_id", projectId);
     return request("/api/copilot/parse-pdf", {
       method: "POST",
       body: fd,

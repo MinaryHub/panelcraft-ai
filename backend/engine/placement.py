@@ -1,8 +1,8 @@
 """Mounting-plate device list and shelf packing, shared by enclosure sizing and the 2D layout engine.
 
 Every power circuit is expanded by quantity, so a load with quantity 4 yields four breakers and four drives.
-Devices that do not fit are returned explicitly; nothing is dropped silently. Device outlines are typical
-frame sizes for the rating, not vendor drawings.
+Devices that do not fit are returned explicitly; nothing is dropped silently. Breakers and most drives have the size
+stated by their maker; the other outlines are typical frame sizes for the rating, not vendor drawings.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from backend.catalog import SPD_BY_PHASES
-from backend.models import LoadCalculationResult, PlateDevice, PlcModule
+from backend.models import LoadCalculationResult, PlateDevice, PlcModule, SupplyCircuit
 
 POWER_LOAD_TYPES = ("motor_dol", "motor_inv", "servo", "heater")
 
@@ -74,14 +74,29 @@ class Device:
     y: float = 0.0
 
 
-def breaker_outline(rating_a: int) -> tuple[float, float, float]:
-    if rating_a <= 100:
-        return 75.0, 130.0, 80.0
+# Width, height and depth of the 3-pole breakers in the makers' catalogues, by the beginning of the part number.
+# The depth is that of the body; the handle stands out by another 20 to 45 mm.
+BREAKER_OUTLINES: dict[str, tuple[float, float, float]] = {
+    "ABS53c": (75.0, 130.0, 60.0), "ABS63c": (75.0, 130.0, 60.0), "ABS103c": (90.0, 155.0, 60.0), "ABS203c": (105.0, 165.0, 60.0), "ABS403c": (140.0, 257.0, 109.0),
+    "C10F3": (105.0, 161.0, 86.0), "C16F3": (105.0, 161.0, 86.0), "C25F3": (105.0, 161.0, 86.0), "C40F3": (140.0, 255.0, 110.0),
+    "3VA11": (77.0, 130.0, 70.0), "3VA12": (105.0, 158.0, 70.0), "3VA13": (138.0, 248.0, 110.0),
+    "NF125-SV": (90.0, 130.0, 68.0), "NF250-SV": (105.0, 165.0, 68.0),
+    "XT1N": (77.0, 130.0, 70.0), "XT3N": (105.0, 150.0, 70.0), "XT5N": (140.0, 205.0, 104.0),
+    "BW125JAG": (90.0, 155.0, 68.0), "BW250JAG": (105.0, 165.0, 68.0), "BW400SAG": (140.0, 257.0, 103.0),
+}
+BREAKER_HANDLE = 45.0
+
+
+def breaker_outline(rating_a: float, part_number: str = "") -> tuple[float, float, float]:
+    """Size of the breaker; for a type that is not in the table the largest one of its rating."""
+    for prefix, (w, h, d) in BREAKER_OUTLINES.items():
+        if part_number.startswith(prefix):
+            return w, h, d + BREAKER_HANDLE
     if rating_a <= 250:
-        return 105.0, 165.0, 95.0
+        return 105.0, 165.0, 86.0 + BREAKER_HANDLE
     if rating_a <= 630:
-        return 140.0, 257.0, 110.0
-    return 210.0, 330.0, 150.0
+        return 140.0, 257.0, 110.0 + BREAKER_HANDLE
+    return 210.0, 330.0, 200.0
 
 
 def contactor_outline(amps: float) -> tuple[float, float, float]:
@@ -95,17 +110,65 @@ def contactor_outline(amps: float) -> tuple[float, float, float]:
     return 170.0, 280.0, 215.0
 
 
-def drive_outline(load_type: str, kw: float) -> tuple[float, float, float]:
+# Width, height and depth of the drives in the makers' documents. Servo drives of LS, Mitsubishi, Fuji and Omron
+# are missing: their sizes could not be read there, and drive_outline() gives a typical one.
+_DRIVES_BY_SIZE: dict[tuple[float, float, float], str] = {
+    (87.0, 164.0, 132.0): "LSLV0004G100 LSLV0008G100",
+    (101.0, 177.0, 151.0): "LSLV0015G100 LSLV0022G100",
+    (135.0, 193.0, 151.0): "LSLV0040G100",
+    (180.0, 240.0, 144.0): "LSLV0055G100 LSLV0075G100",
+    (180.0, 290.0, 173.0): "LSLV0110G100 LSLV0150G100",
+    (220.0, 345.0, 187.0): "LSLV0185G100 LSLV0220G100",
+    (105.0, 142.0, 158.0): "ATV320U04N4C ATV320U07N4C ATV320U15N4C",
+    (140.0, 184.0, 158.0): "ATV320U22N4C ATV320U40N4C",
+    (150.0, 308.0, 232.0): "ATV320U55N4B ATV320U75N4B",
+    (180.0, 404.0, 232.0): "ATV320D11N4B ATV320D15N4B",
+    (68.0, 270.0, 237.0): "LXM32M",
+    (73.0, 173.0, 155.0): "6SL3210-1KE11-8 6SL3210-1KE12-3 6SL3210-1KE13-2 6SL3210-1KE14-3 6SL3210-1KE15-8",
+    (73.0, 196.0, 203.0): "6SL3210-1KE17-5 6SL3210-1KE18-8",
+    (100.0, 196.0, 203.0): "6SL3210-1KE21-3 6SL3210-1KE21-7",
+    (140.0, 295.0, 203.0): "6SL3210-1KE22-6 6SL3210-1KE23-2 6SL3210-1KE23-8",
+    (200.0, 472.0, 237.0): "6SL3210-1KE24-4 6SL3210-1KE26-0",
+    (45.0, 170.0, 170.0): "6SL3210-5FB10-1 6SL3210-5FB10-2",
+    (55.0, 170.0, 170.0): "6SL3210-5FB10-4",
+    (80.0, 170.0, 195.0): "6SL3210-5FB10-8",
+    (95.0, 170.0, 195.0): "6SL3210-5FB11 6SL3210-5FB12",
+    (108.0, 128.0, 135.0): "FR-E840-0.4K FR-E840-0.75K FR-E840-1.5K",
+    (140.0, 150.0, 135.0): "FR-E840-2.2K FR-E840-3.7K",
+    (220.0, 150.0, 147.0): "FR-E840-5.5K FR-E840-7.5K",
+    (220.0, 260.0, 190.0): "FR-E840-11K FR-E840-15K",
+    (220.0, 350.0, 190.0): "FR-E840-18.5K FR-E840-22K",
+    (70.0, 220.0, 191.0): "ACS380-040S-01A8 ACS380-040S-02A6 ACS380-040S-03A3 ACS380-040S-04A0 ACS380-040S-05A6 ACS380-040S-07A2 ACS380-040S-09A4",
+    (95.0, 220.0, 191.0): "ACS380-040S-12A6",
+    (169.0, 220.0, 191.0): "ACS380-040S-17A0 ACS380-040S-25A0",
+    (260.0, 220.0, 191.0): "ACS380-040S-032A ACS380-040S-038A ACS380-040S-045A ACS380-040S-050A",
+    (110.0, 130.0, 143.0): "FRN0002E2S FRN0004E2S FRN0006E2S FRN0007E2S",
+    (140.0, 130.0, 143.0): "FRN0012E2S",
+    (180.0, 220.0, 158.0): "FRN0022E2S FRN0029E2S",
+    (220.0, 260.0, 195.0): "FRN0037E2S FRN0044E2S",
+    (250.0, 400.0, 195.0): "FRN0059E2S FRN0072E2S",
+    (108.0, 128.0, 174.0): "3G3MX2-A4004 3G3MX2-A4007 3G3MX2-A4015 3G3MX2-A4022 3G3MX2-A4030",
+    (140.0, 128.0, 174.0): "3G3MX2-A4040",
+    (140.0, 260.0, 158.0): "3G3MX2-A4055 3G3MX2-A4075",
+    (180.0, 296.0, 168.0): "3G3MX2-A4110 3G3MX2-A4150",
+}
+DRIVE_OUTLINES = {prefix: size for size, prefixes in _DRIVES_BY_SIZE.items() for prefix in prefixes.split()}
+
+
+def drive_outline(load_type: str, kw: float, part_number: str = "") -> tuple[float, float, float]:
+    for prefix, size in DRIVE_OUTLINES.items():
+        if part_number.startswith(prefix):
+            return size
     if load_type == "servo":
         if kw <= 1.0:
-            return 85.0, 185.0, 155.0
+            return 85.0, 185.0, 200.0
         return (130.0, 250.0, 200.0) if kw <= 5.0 else (250.0, 370.0, 210.0)
     if kw <= 2.2:
-        return 115.0, 185.0, 155.0
+        return 140.0, 220.0, 191.0
     if kw <= 7.5:
-        return 150.0, 260.0, 185.0
+        return 220.0, 308.0, 232.0
     if kw <= 22.0:
-        return 220.0, 330.0, 210.0
+        return 260.0, 472.0, 237.0
     if kw <= 55.0:
         return 300.0, 550.0, 280.0
     return 400.0, 750.0, 350.0
@@ -129,20 +192,24 @@ def emi_filter_outline(amps: float) -> tuple[float, float, float]:
 
 def plate_device_outline(dev: PlateDevice) -> tuple[float, float, float]:
     if dev.kind == "breaker":
-        return breaker_outline(int(dev.rating))
+        return breaker_outline(dev.rating, dev.part_number)
     if dev.kind == "contactor":
         return contactor_outline(dev.rating)
     if dev.kind == "transformer":
         return transformer_outline(dev.rating)
     if dev.kind == "emi_filter":
         return emi_filter_outline(dev.rating)
-    return {"safety_relay": (45.0, 115.0, 110.0), "circuit_protector": (36.0, 100.0, 80.0), "relay": (20.0, 80.0, 65.0)}[dev.kind]
+    return {"safety_relay": (45.0, 115.0, 110.0), "circuit_protector": (36.0, 100.0, 80.0), "relay": (20.0, 80.0, 65.0), "plc_supply": (44.0, 124.0, 110.0), "small_breaker": (45.0, 100.0, 100.0)}[dev.kind]
 
+
+# Interposing relays: -KRn for solenoid -Yn, -KAn for contactor -Kn
+RELAY_TAGS = ("-KR", "-KA")
 
 # Row and EMC zone of the devices that do not belong to a load circuit. Filters and the heavy, warm transformer
 # go next to the drives; everything on DC24V goes to the control row.
 PLATE_ROW_ZONE = {
     "breaker": ("POWER", "POWER"),
+    "small_breaker": ("POWER", "POWER"),
     "emi_filter": ("DRIVE", "DRIVE"),
     "transformer": ("DRIVE", "POWER"),
 }
@@ -166,7 +233,7 @@ def build_device_rows(
     phases: int = 3,
 ) -> dict[str, list[Device]]:
     """All plate-mounted devices grouped in the order they are placed from top to bottom."""
-    w, h, d = breaker_outline(max(main_breaker_a, 101))
+    w, h, d = breaker_outline(main_breaker_a, main_breaker_part)
     power = [
         Device("-Q0", "Main MCCB", main_breaker_part, "POWER", w, h, d, round(2.5 + main_breaker_a * 0.06, 1)),
         Device("-F0", f"{phases}P Surge Protector (SPD)", SPD_BY_PHASES[phases][0], "POWER", 72, 95, 65, 1.0),
@@ -189,10 +256,10 @@ def build_device_rows(
         for i in range(c.quantity):
             name = c.name if c.quantity == 1 else f"{c.name} #{i + 1}"
             power.append(
-                Device(c.breaker_tags[i], f"{name} MCCB", c.breaker_part, "POWER", *breaker_outline(c.breaker_rating_a), breaker_heat)
+                Device(c.breaker_tags[i], f"{name} MCCB", c.breaker_part, "POWER", *breaker_outline(c.breaker_rating_a, c.breaker_part or ""), breaker_heat)
             )
             if is_drive:
-                w, h, d = drive_outline(c.load_type, _circuit_kw(c))
+                w, h, d = drive_outline(c.load_type, _circuit_kw(c), c.drive_part or "")
             else:
                 w, h, d = contactor_outline(c.rated_current_a * 1.15)
             drives.append(
@@ -227,8 +294,10 @@ def _spacing(dev: Device) -> float:
         return 26.0
     if dev.tag.startswith("S") and dev.zone == "CONTROL":
         return 3.0
-    if dev.tag.startswith("-KR"):
+    if dev.tag.startswith(RELAY_TAGS):
         return 1.0
+    if dev.tag.startswith("-Q"):
+        return 8.0  # LS and Schneider allow 0 mm; without any gap Mitsubishi limits the current to 80 %
     return 14.0
 
 
@@ -239,9 +308,10 @@ def terminal_pitch_mm(wire_sq: float) -> float:
     return 36.0
 
 
-def terminal_lengths(calcs: list[LoadCalculationResult], io_points: int) -> tuple[float, float]:
+def terminal_lengths(calcs: list[LoadCalculationResult], io_points: int, supply: list[SupplyCircuit]) -> tuple[float, float]:
     """Required rail length of -X1 (power) and -X2 (control) including end brackets."""
     x1 = sum(4 * c.quantity * terminal_pitch_mm(c.wire_sq) for c in calcs if c.load_type in POWER_LOAD_TYPES)
+    x1 += sum(3 * terminal_pitch_mm(s.wire_sq) for s in supply if s.field)
     # one signal terminal per point plus shared 24V/0V distribution terminals
     x2 = io_points * 5.2 * 1.25
     return x1 + 25.0, x2 + 25.0
@@ -328,14 +398,17 @@ def choose_enclosure(
     calcs: list[LoadCalculationResult],
     plc_modules: list[PlcModule],
     main_breaker_a: int,
+    main_breaker_part: str,
+    smps_a: float,
     plate_devices: list[PlateDevice],
     io_points: int,
+    supply: list[SupplyCircuit],
 ) -> int:
     """First enclosure from ``start_idx`` upwards whose plate holds every device (largest one if none does)."""
-    x1_len, x2_len = terminal_lengths(calcs, io_points)
+    x1_len, x2_len = terminal_lengths(calcs, io_points, supply)
     for idx in range(start_idx, len(ENCLOSURES)):
         enc = ENCLOSURES[idx]
-        rows = build_device_rows(calcs, plc_modules, main_breaker_a, plate_devices)
+        rows = build_device_rows(calcs, plc_modules, main_breaker_a, plate_devices, main_breaker_part, smps_a=smps_a)
         plate_w, plate_h = plate_size(enc.w_mm, enc.h_mm)
         _, _, unplaced = pack(rows, plate_w, plate_h, x1_len, x2_len)
         depth_ok = all(dev.d <= enc.d_mm - 80 for devs in rows.values() for dev in devs)

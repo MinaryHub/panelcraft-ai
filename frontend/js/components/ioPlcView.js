@@ -16,7 +16,7 @@ function saveText(text, filename) {
   URL.revokeObjectURL(url);
 }
 
-export function renderIoPlcView(container, design, showToast) {
+export function renderIoPlcView(container, design, { showToast, canEdit }) {
   const { project, plc_modules: modules, plc_channels: channels, plc_st_code: stCode } = design;
   const typeName = { DI: tr("inputs", "입력"), DO: tr("outputs", "출력"), AI: tr("analog in", "아날로그 입력"), AO: tr("analog out", "아날로그 출력") };
   const counts = TYPES.map((type) => [type, channels.filter((c) => c.io_type === type).length]).filter(([, n]) => n);
@@ -72,7 +72,7 @@ export function renderIoPlcView(container, design, showToast) {
 
       ${fold("rack", tr("PLC modules", "PLC 모듈 구성"), tr(`${project.settings.plc_vendor}, ${modules.length} modules, ${Math.round(project.settings.io_spare_ratio * 100)}% spare`, `${project.settings.plc_vendor}, 모듈 ${modules.length}개, 예비 ${Math.round(project.settings.io_spare_ratio * 100)}%`), html`<div class="plc-rack">${rack}</div>`)}
 
-      ${fold(
+      ${canEdit ? fold(
         "interlock",
         tr("Interlock draft", "인터록 초안 만들기"),
         tr("Describe the conditions in words and get alarms and ST code", "조건을 글로 적으면 알람 목록과 ST 코드 초안을 만듭니다"),
@@ -93,7 +93,7 @@ export function renderIoPlcView(container, design, showToast) {
             <div class="btn-row"><button id="btnGenInterlock" class="btn btn-primary" type="button">${tr("Create draft", "초안 만들기")}</button></div>
             <div id="interlockOutput" hidden class="stack-gap"></div>
           </div>`
-      )}
+      ) : ""}
 
       ${fold(
         "st",
@@ -159,6 +159,7 @@ export function renderIoPlcView(container, design, showToast) {
   const reqText = container.querySelector("#txtInterlockReq");
   const output = container.querySelector("#interlockOutput");
   const btnGenerate = container.querySelector("#btnGenInterlock");
+  if (!btnGenerate) return;
 
   container.querySelectorAll("[data-il-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {

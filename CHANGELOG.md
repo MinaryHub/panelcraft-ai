@@ -13,6 +13,28 @@ The user interface was rebuilt to be simpler, projects can be created, opened an
 - When the server cannot be reached, the typed values stay on the screen, the state shows `Not saved`, and they are saved as soon as it works again. Before, the change was lost. The app asks before unsaved changes are discarded, also when the window is closed.
 - If somebody else saved the project meanwhile, you can keep your unsaved version as a separate project.
 - A new project can no longer overwrite one that has the same number.
+- Saving no longer brings back a project that somebody else deleted meanwhile; you are asked whether to keep your version as a new project.
+- A refused save keeps what was typed, also at the first conflict and after signing in again. Before, the change was dropped.
+- One wrong value no longer blocks saving without a word: it gets a red border with the reason, and is not taken over.
+- Editing while another project loads can no longer mix two projects. The page is not redrawn while you type, choose from a list or have a menu open.
+- Loads that are added or deleted while the server cannot be reached appear at once.
+- Reading a specification keeps the design conditions entered before, unless the text states others.
+- Cancel and `Esc` stop a running specification draft; dialogs return the keyboard to where it was.
+### Fixed — revisions and permissions
+- A revision holds the design you have seen: unsaved input is saved first, and if somebody changed the project meanwhile the revision is refused with a message.
+- An administrator of one organization can no longer change the password or role of the platform administrator.
+- Buttons and fields that a role may not use are hidden or read-only. Before, viewers could type and were refused by the server.
+### Fixed — engineering
+- **Breakers and inverters have their real size in the layout.** Breakers up to 100 A of Schneider, Mitsubishi and Fuji and inverters of most makers, above all 5.5 and 7.5 kW, were drawn too narrow, so the enclosure could be too small. Breakers stand 8 mm apart.
+- **Contactor coils**: their real power is part of the 24 V load. PLC outputs switch contactors through interposing relays `-KA…`, and `ERC-013` reports a coil that the contact of a safety relay cannot switch.
+- **Step-down transformer**: sized for the most heavily loaded phase, three-phase only when the loads need it, and up to 30 kVA.
+- **Wires inside the panel** are sized for the temperature inside the panel; the correction factors are those for 70 °C PVC with 40 °C as reference.
+- **Breaking capacity** of the branch breakers is checked against the fault current at the busbar.
+- Parts whose delivery time is not known show `-` instead of 0 days.
+- Specification texts: fractions, counts such as `2 x 1.5 kW`, ambient temperature, and speeds in m/min are read correctly.
+### Fixed — desktop app
+- Updates and links point to the repository of this project. Before, the app looked for updates in another account.
+- The app and its installers have their own icon. Installer names have no spaces, so that the updater finds them on GitHub.
 ### Changed — built-in part numbers
 Most breaker and drive numbers, and some contactor and PLC numbers, were generated from a pattern and did not exist or belonged to another rating. They are now written out one by one from the manufacturers' catalogues, with the rating printed there.
 - **Breakers**: all six ranges replaced (LS Metasol ABS, Schneider ComPacT NSX, Siemens 3VA, Mitsubishi NF-SV/SW, ABB Tmax XT, Fuji G-TWIN). Omron makes no moulded-case breakers, so LS Electric ones are listed under their own name.
@@ -22,14 +44,14 @@ Most breaker and drive numbers, and some contactor and PLC numbers, were generat
 - **Nothing is selected beyond what is listed**: the BOM shows `미선정`. This includes ABB servo drives, which ABB rates in amperes only.
 - **PLC**: Beckhoff CX5240 and Omron NX102 have no power supply module; their 24 V DC input is now part of the 24 V load. Slot and wire numbers of these two start one lower. Omron analog input is `NX-AD3208` (4-20 mA), LS analog output is `XGF-DV4S` (voltage).
 - Control transformers and circuit protectors no longer show an invented type or a manufacturer; the BOM asks for both.
-- **Enclosures**: the number for 800×1200×400 belongs to another depth (now `AX 1281.000`), and there is no single VX of 1600, 2400 or 3200 mm. These are now 2 to 4 bays `VX 8806.000` (800×2000×600), counted as such. The second size is `VX 8005.000`, 1000×2000×500. Side panels and baying kit are a line of their own. The BOM states IP66 or IP55 as listed.
+- **Enclosures**: the number for 800×1200×400 belongs to another depth (now `AX 1281.000`), and there is no single VX of 1600, 2400 or 3200 mm. These are now 2 to 4 bays `VX 8806.000` (800×2000×600), counted as such. The second size is `VX 8005.000`, 1000×2000×500. Side panels (`VX 8105.245`, `VX 8106.245`) and baying kit (`VX 8617.500`) are listed with their numbers. The BOM states IP66 or IP55 as listed.
 - **Layout of several bays**: every bay has its own mounting plate. Devices are no longer placed across the joint, `LAY-005` reports devices that were moved onto it, and both drawings show it.
-- **Cooling**: the outputs of the cooling units were wrong, some too high. They now depend on the ambient temperature (Blue e+ `SK 3179.800`, `3184.800`, `3185.830`, `3187.930`, listed at 35 °C and 50 °C). Filter fans have the 60 Hz air flow with their outlet filter. The supply circuit of a cooling unit or fan is not part of the design; the BOM says so for cooling units.
+- **Cooling**: the outputs of the cooling units were wrong, some too high. They now depend on the ambient temperature (Blue e+ `SK 3479.800`, `3484.800`, `3485.830`, `3487.930` with refrigerant R-1234yf, listed at 35 °C and 50 °C). Filter fans are the current `SK 3241.700` and `3243.700` with the 60 Hz air flow and their outlet filter. **Their supply circuits are now part of the design**: breaker, wire, terminals, transformer load, schematic and layout.
 - **Surge protection**: `VAL-MS 320/3+0` for three phases without neutral and `320/1+1` for single phase, instead of `3+1` for everything.
 - **Safety relays**: Schneider `XPSUAF13AP` (the one before is for enabling switches) and ABB `Sentry SSR10` (`BSR23` is only an expansion relay).
 - **Overload relays** have a real type whose range contains the motor current, and the BOM lists the setting of every relay. Where no confirmed range fits, the series is shown with the setting.
 - `PLC-RSC-24DC/21` was listed as a surge suppressor but is a relay module; the BOM now asks for a flyback diode. The interposing relay line names its socket.
-- New line for the base, chassis, connectors and memory card a PLC needs besides its modules. Panel wire lines no longer mix KIV, HIV and UL 1015.
+- **PLC racks**: base or chassis, extension bases, front connectors, memory card, rail and end cover of all six makers are listed with their numbers and quantities, and every rack has its power supply and a breaker for it. Panel wire lines no longer mix KIV, HIV and UL 1015.
 - Prices, lead times and heat losses are still estimates.
 ### Added
 - **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.

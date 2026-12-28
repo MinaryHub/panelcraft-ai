@@ -229,6 +229,21 @@ class SharedServerTest(unittest.TestCase):
             self.assertEqual(self.call("POST", path, cfg, ("admin", "a"))[0], 403)
         self.assertEqual(self.call("POST", "/api/update/config", {"github_repo": "a/b"}, ("admin", "a"))[0], 403)
 
+    def test_organization_admin_cannot_take_over_the_platform_account(self) -> None:
+        root = next(u for u in self.srv.request("GET", "/api/auth/users", token=self.root)[1] if u["email"] == ADMIN[0])
+        for change in ({"new_password": "Taken-over-1234"}, {"role": "viewer"}, {"full_name": "x"}):
+            self.assertEqual(self.call("PATCH", f"/api/auth/users/{root['id']}", change, ("admin", "a"))[0], 403)
+        self.assertEqual(self.call("DELETE", f"/api/auth/users/{root['id']}", who=("admin", "a"))[0], 403)
+        self.srv.login(*ADMIN)
+        # The address is reserved as well while nobody has it
+        srv = Server(PANELCRAFT_AUTH_REQUIRED="true", PANELCRAFT_JWT_SECRET="u" * 40, PANELCRAFT_ADMIN_EMAIL="boss@c.test", PANELCRAFT_ADMIN_PASSWORD=ADMIN[1], PANELCRAFT_PLATFORM_ADMINS="Operator@c.test")
+        self.addCleanup(srv.stop)
+        boss = srv.login("boss@c.test", ADMIN[1])
+        org = srv.request("GET", "/api/tenants", token=boss)[1][0]["id"]
+        body = {"email": " operator@C.test", "password": "Pass-word-1234", "full_name": "o", "role": "admin", "tenant_id": org}
+        self.assertEqual(srv.request("POST", "/api/auth/users", body, boss)[0], 403)
+        self.assertEqual(srv.request("POST", "/api/auth/users", {**body, "email": "other@c.test"}, boss)[0], 200)
+
     def test_llm_key_is_never_returned_or_sent_elsewhere(self) -> None:
         cfg = {"provider": "openai_compat", "base_url": "http://127.0.0.1:9/v1", "model": "m", "api_key": "sk-secret-value"}
         status, saved = self.srv.request("POST", "/api/llm/config", cfg, self.root)
@@ -273,6 +288,39 @@ class SharedServerTest(unittest.TestCase):
         status, body = self.call("POST", "/api/projects", {**first, "name": "오래된 화면에서 저장"})
         self.assertEqual(status, 409, body)
         self.assertEqual(self.call("GET", "/api/projects/PRJ-A2/design")[1]["project"]["name"], "동료가 수정")
+
+    def test_saving_does_not_bring_a_deleted_project_back(self) -> None:
+        loaded = self.call("POST", "/api/projects", project("PRJ-D1", self.org_a))[1]["project"]
+        self.assertEqual(self.call("DELETE", "/api/projects/PRJ-D1")[0], 200)
+        self.assertEqual(self.call("POST", "/api/projects", loaded)[0], 410)
+        self.assertEqual(self.call("GET", "/api/projects/PRJ-D1/design")[0], 404)
+        self.assertEqual(self.call("POST", "/api/projects?create=true", loaded)[0], 200)
+
+    def test_revision_holds_the_design_the_user_has_seen(self) -> None:
+        seen = self.call("POST", "/api/projects", project("PRJ-R1", self.org_a))[1]["project"]
+        newer = self.call("POST", "/api/projects", {**seen, "name": "동료가 수정"})[1]["project"]
+        body = {"version_tag": "Rev.A", "summary": "확인함"}
+        self.assertEqual(self.call("POST", "/api/projects/PRJ-R1/revisions", {**body, "updated_at": seen["updated_at"]})[0], 409)
+        self.assertEqual(self.call("GET", "/api/projects/PRJ-R1/revisions")[1], [])
+        self.assertEqual(self.call("POST", "/api/projects/PRJ-R1/revisions", {**body, "updated_at": newer["updated_at"]})[0], 200)
+
+    def test_specification_keeps_the_conditions_entered_before(self) -> None:
+        entered = {"power_system": "3P_480V_60Hz", "standard_profile": "UL 508A", "preferred_vendor": "ABB", "plc_vendor": "Rockwell Automation", "ambient_temp_c": 50, "feeder_sq_mm2": 35}
+        self.call("POST", "/api/projects", project("PRJ-S1", self.org_a, loads=[], settings=entered))
+
+        def read(text: str, **over: Any) -> dict[str, Any]:
+            status, data = self.call("POST", "/api/copilot/parse", {"prompt": text, "tenant_id": self.org_a, "project_id": "PRJ-S1", **over})
+            self.assertEqual(status, 200, data)
+            return data["suggested_project"]
+
+        draft = read("펌프 5.5kW 2대, 비상정지 1개소")
+        self.assertEqual({k: draft["settings"][k] for k in entered}, entered)
+        self.assertEqual(draft["loads"][0]["voltage"], 480)
+        stated = read("주전원 3상 380V, 주위온도 40도, 지멘스 PLC, 펌프 5.5kW 2대")
+        self.assertEqual({k: stated["settings"][k] for k in entered}, {**entered, "power_system": "3P_380V_60Hz", "ambient_temp_c": 40, "plc_vendor": "Siemens"})
+        self.assertEqual(self.call("POST", "/api/copilot/parse", {"prompt": "펌프 5.5kW", "tenant_id": self.org_b, "project_id": "PRJ-S1"}, ("designer", "b"))[0], 404)
+        status, data = self.srv.upload("/api/copilot/parse-pdf", "spec.txt", "펌프 5.5kW 2대".encode(), self.tokens["designer", "a"], tenant_id=self.org_a, project_id="PRJ-S1")
+        self.assertEqual((status, data["suggested_project"]["settings"]["preferred_vendor"]), (200, "ABB"), data)
 
     def test_new_project_never_overwrites_one(self) -> None:
         first = project("PRJ-N1", self.org_a)

@@ -40,7 +40,7 @@ export function renderBomView(container, design, ctx) {
         <td class="num">${b.quantity} ${b.unit && b.unit !== "EA" ? b.unit : ""}</td>
         <td class="num">${price(b.unit_price_krw)}</td>
         <td class="num">${b.unit_price_krw > 0 ? won(b.total_price_krw) : "-"}</td>
-        <td class="num">${b.lead_time_days}${tr(" d", "일")}</td>
+        <td class="num">${b.lead_time_days ? `${b.lead_time_days}${tr(" d", "일")}` : "-"}</td>
       </tr>`;
   });
 
@@ -49,6 +49,10 @@ export function renderBomView(container, design, ctx) {
     PARTIAL: html`<span class="text-warn">${tr("partial", "부분")}</span>`,
     NON_SELECTIVE: html`<b class="text-err">${tr("none", "안 됨")}</b>`,
   };
+  const supplies = s.supply_circuits;
+  const supplyName = (c) =>
+    ({ "-T1": tr("transformer", "변압기"), "-G1": tr("24V supply", "24V 전원") })[c.device_tag] ??
+    (c.device_tag.startsWith("-A_COOL") ? tr("cooler", "냉각기") : c.device_tag.startsWith("-M_FAN") ? tr("filter fan", "필터팬") : tr("PLC supply", "PLC 전원"));
   const checks = s.selectivity_checks;
   const failed = checks.filter((c) => c.coordination_status === "NON_SELECTIVE" || !c.breaking_ok).length;
   const partial = checks.filter((c) => c.coordination_status === "PARTIAL" && c.breaking_ok).length;
@@ -114,6 +118,40 @@ export function renderBomView(container, design, ctx) {
           [tr("24V supply", "24V 전원 (SMPS)"), html`${part(s.smps_selected_part)} (${s.smps_capacity_a} A, ${tr("load", "부하율")} ${smpsPct}%)`],
           [tr("Panel SCCR", "반 단락전류 정격 (SCCR)"), ka(s.panel_sccr_ka)],
         ])
+      )}
+
+      ${fold(
+        "supply",
+        tr("Transformer, 24V supply and cooling circuits", "변압기 · 24V 전원 · 냉각 회로"),
+        tr(`${supplies.length} circuits`, `${supplies.length}회로`),
+        html`
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>${tr("Breaker", "차단기")}</th>
+                  <th>${tr("Supplies", "공급 대상")}</th>
+                  <th>${tr("From", "전원")}</th>
+                  <th class="num">${tr("Current", "전류")}</th>
+                  <th class="num">${tr("Wire", "전선")}</th>
+                  <th>${tr("Part number", "형번")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${supplies.map(
+                  (c) => html`
+                  <tr>
+                    <td><b class="mono">${c.breaker_tag}</b></td>
+                    <td><span class="mono">${c.device_tag}</span> ${supplyName(c)}</td>
+                    <td class="mono">${c.source_tag} ${c.voltage_v} V ${c.phases}~</td>
+                    <td class="num">${c.current_a} A</td>
+                    <td class="num">${wire(c.wire_sq, c.wire_awg)}</td>
+                    <td class="mono">${part(c.breaker_part)} (${c.breaker_rating_a} A)</td>
+                  </tr>`
+                )}
+              </tbody>
+            </table>
+          </div>`
       )}
 
       ${fold(

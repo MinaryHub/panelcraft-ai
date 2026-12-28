@@ -747,7 +747,7 @@ def get_update_config(db_path: Path = DB_PATH) -> UpdateConfig:
     if row:
         return UpdateConfig.model_validate_json(row["value_json"])
     return UpdateConfig(
-        github_repo=os.getenv("PANELCRAFT_GITHUB_REPO", "knoxxr/panelcraft-ai"),
+        github_repo=os.getenv("PANELCRAFT_GITHUB_REPO", "MinaryHub/panelcraft-ai"),
     )
 
 

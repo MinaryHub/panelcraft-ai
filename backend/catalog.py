@@ -19,6 +19,7 @@ that to the engineer; they must never fall back to the largest (undersized) entr
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 
@@ -92,6 +93,7 @@ class PlcCatalogItem:
     heat_w: float = 4.5
 
 
+# PVC insulated copper conductors at 40 °C ambient, laid in conduit or duct (IEC 60204-1 Table 6)
 WIRE_AMPACITY_TABLE: list[tuple[float, float]] = [
     (0.75, 8.5),
     (1.5, 13.5),
@@ -151,7 +153,10 @@ class TransformerSpec:
 # Made to order by many workshops, so there is no manufacturer or type here.
 CONTROL_TRANSFORMERS: list[TransformerSpec] = [
     TransformerSpec("-", f"TR {kva:g}kVA 380/480V→220V", kva, f"건식 강압 변압기 {kva:g}kVA (제조사·형번 지정 필요)", price, days, heat)
-    for kva, price, days, heat in ((1.0, 145000, 4, 28.0), (3.0, 285000, 5, 65.0), (5.0, 440000, 5, 95.0), (10.0, 790000, 7, 165.0))
+    for kva, price, days, heat in (
+        (1.0, 145000, 4, 28.0), (3.0, 285000, 5, 65.0), (5.0, 440000, 5, 95.0), (10.0, 790000, 7, 165.0),
+        (15.0, 0, 7, 225.0), (20.0, 0, 7, 280.0), (30.0, 0, 10, 385.0),  # price on request
+    )
 ]
 
 
@@ -162,13 +167,16 @@ def select_control_transformer(required_kva: float) -> TransformerSpec | None:
     return None
 
 
+# WIRE_AMPACITY_TABLE holds for 40 °C. PVC conductors may reach 70 °C, so the factor is sqrt((70 - t) / (70 - 40)),
+# which are the figures of IEC 60204-1 Annex D.
 TEMP_DERATING: list[tuple[float, float]] = [
-    (30.0, 1.00),
-    (35.0, 0.94),
-    (40.0, 0.87),
-    (45.0, 0.79),
-    (50.0, 0.71),
-    (55.0, 0.61),
+    (30.0, 1.15),
+    (35.0, 1.08),
+    (40.0, 1.00),
+    (45.0, 0.91),
+    (50.0, 0.82),
+    (55.0, 0.71),
+    (60.0, 0.58),
 ]
 
 
@@ -322,6 +330,47 @@ CONTACTORS: dict[str, list[ContactorSpec]] = {
         ContactorSpec("Omron", "J7KN-40 24D", 40, "DC 24V", "J7KN 40A AC3, 보조접점 별도", 82000, 5, 4.4),
     ],
 }
+
+
+# Coil power at 24 V DC in W: (pull-in, holding), from the makers' data sheets. LS states 110 V DC and calls the other
+# voltages similar; Mitsubishi states 100 V DC and has the current calculated from the same power.
+CONTACTOR_COIL_W: dict[str, tuple[float, float]] = {
+    "MC-9b DC24V": (6, 6), "MC-18b DC24V": (6, 6), "MC-32a DC24V": (9, 9), "MC-50a DC24V": (9, 9), "MC-85a DC24V": (18, 18), "MC-150a DC24V": (213, 7.5),
+    "LC1D09BD": (5.4, 5.4), "LC1D18BD": (5.4, 5.4), "LC1D32BD": (5.4, 5.4), "LC1D50ABD": (19, 7.4), "LC1D80BD": (22, 22), "LC1D150BD": (365, 5.1),
+    "3RT2016-1BB41": (4, 4), "3RT2025-1BB40": (5.9, 5.9), "3RT2036-1NB30": (23, 1),
+    "SD-T12 DC24V": (3.3, 3.3), "SD-T20 DC24V": (3.3, 3.3), "SD-T35 DC24V": (9, 9), "SD-T50 DC24V": (9, 9), "SD-T65 DC24V": (18, 18), "SD-T80 DC24V": (18, 18), "SD-T100 DC24V": (24, 24),
+    "AF09-30-10-11": (50, 2), "AF16-30-10-11": (50, 2), "AF30-30-00-11": (50, 2),
+}
+# For contactors without a data sheet value: the highest value above for that size, so the 24 V supply is not undersized.
+_COIL_W_ASSUMED = ((40.0, 50.0, 9.0), (105.0, 50.0, 24.0), (math.inf, 365.0, 31.0))
+RELAY_COIL_A = 0.022  # interposing relay, 24 V DC
+
+
+@dataclass(frozen=True)
+class CoilPower:
+    pull_in_w: float
+    holding_w: float
+    stated: bool
+
+    @property
+    def pull_in_a(self) -> float:
+        return self.pull_in_w / 24.0
+
+    @property
+    def holding_a(self) -> float:
+        return self.holding_w / 24.0
+
+    @property
+    def label(self) -> str:
+        if not self.stated:
+            return f"코일 소비전력 미확인 ({self.pull_in_w:g}/{self.holding_w:g}W로 계산)"
+        return f"코일 {self.holding_w:g}W" if self.pull_in_w == self.holding_w else f"코일 투입 {self.pull_in_w:g}W / 유지 {self.holding_w:g}W"
+
+
+def coil_power(part_number: str, rated_a: float) -> CoilPower:
+    if part_number in CONTACTOR_COIL_W:
+        return CoilPower(*CONTACTOR_COIL_W[part_number], True)
+    return CoilPower(*next((pull, hold) for limit, pull, hold in _COIL_W_ASSUMED if rated_a <= limit), False)
 
 
 # Motor power in kW for 150 % overload during 1 min (heavy duty / constant torque), 380-480 V three-phase input.
@@ -503,16 +552,6 @@ EMI_FILTER_PARTS: list[tuple[int, str]] = [
 SPD_BY_PHASES: dict[int, tuple[str, str]] = {
     3: ("VAL-MS 320/3+0", "Type 2 서지 보호기 3극 (3상 3선 + PE, 중성선 없음)"),
     1: ("VAL-MS 320/1+1", "Type 2 서지 보호기 (단상 L-N + N-PE)"),
-}
-
-# What the PLC modules need besides the modules themselves; the number depends on the slots and is left to the engineer.
-PLC_ACCESSORIES: dict[str, str] = {
-    "Mitsubishi Electric": "기본 베이스, 40핀 커넥터·단자대",
-    "LS Electric": "XGT 기본 베이스, I/O 커넥터·단자대",
-    "Siemens": "설치 레일, 전면 커넥터, SIMATIC 메모리 카드",
-    "Rockwell Automation": "1756 섀시, 착탈식 단자대(RTB)",
-    "Omron": "엔드 커버 등 NX 부속",
-    "Beckhoff": "엔드 캡 등 EtherCAT 단자 부속",
 }
 
 

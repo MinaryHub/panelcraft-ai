@@ -16,7 +16,7 @@ from collections import defaultdict
 
 from backend.catalog import sq_to_awg
 from backend.engine.dxf import DxfDrawing
-from backend.engine.placement import JOINT, bay_joints, build_device_rows, pack, plate_size, terminal_lengths
+from backend.engine.placement import JOINT, RELAY_TAGS, bay_joints, build_device_rows, pack, plate_size, terminal_lengths
 from backend.models import (
     LayoutComponent,
     LayoutIssue,
@@ -206,12 +206,25 @@ def _estimate_duct_wire_lengths(
             sq_acc[sq]["routes"] += output_cores
             sq_acc[sq]["purpose"].add("Drive Output (Drive→-X1)")
 
+    # Supply of the transformer, the 24 V supply and the coolers or fans (the last ones leave through -X1)
+    for circuit in summary.supply_circuits:
+        source = comp_map.get(circuit.source_tag)
+        breaker = comp_map.get(circuit.breaker_tag)
+        # The power supply of the first rack is the PLC module in slot 0
+        load_side = x1 if circuit.field else comp_map.get("S0" if circuit.device_tag == "-A1.0" else circuit.device_tag)
+        cores = 3 if circuit.phases == 3 else 2
+        for start, end, count in ((source, breaker, cores), (breaker, load_side, cores + circuit.field)):
+            if start and end:
+                sq_acc[circuit.wire_sq]["length_m"] += duct_route_m(start, end) * count
+                sq_acc[circuit.wire_sq]["routes"] += count
+                sq_acc[circuit.wire_sq]["purpose"].add("Control Supply (-T1 / -G1 / Cooling)")
+
     # 2. Control & PLC I/O wires: SMPS / Safety / PLC Slots -> Control Terminal Strip -X2
     ctrl_sq = 0.75
     for c in components:
         if c.zone == "CONTROL" and x2:
             # PLC module, relay (switched output and common) or other control device
-            conductors = 16 if c.tag.startswith("S") else 2 if c.tag.startswith("-KR") else 6
+            conductors = 16 if c.tag.startswith("S") else 2 if c.tag.startswith(RELAY_TAGS) else 6
             sq_acc[ctrl_sq]["length_m"] += duct_route_m(c, x2) * conductors
             sq_acc[ctrl_sq]["routes"] += conductors
             sq_acc[ctrl_sq]["purpose"].add("Control / PLC I/O (DC24V)")
@@ -442,7 +455,7 @@ def build_panel_layout(
         smps_a=summary.smps_capacity_a,
         phases=summary.phases,
     )
-    x1_len, x2_len = terminal_lengths(calcs, sum(m.used_channels for m in plc_modules))
+    x1_len, x2_len = terminal_lengths(calcs, sum(m.used_channels for m in plc_modules), summary.supply_circuits)
     placed, duct_ys, unplaced = pack(rows, plate_w, plate_h, x1_len, x2_len)
     components = [
         LayoutComponent(

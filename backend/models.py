@@ -181,6 +181,8 @@ class LoadCalculationResult(BaseModel):
     overload_tags: list[str] = Field(default_factory=list)
     drive_tags: list[str] = Field(default_factory=list)
     filter_tags: list[str] = Field(default_factory=list)
+    relay_tags: list[str] = Field(default_factory=list, description="Interposing relays between the PLC outputs and the coils")
+    coil_pull_in_a: float = Field(default=0.0, description="24 V DC current of one contactor coil while it closes")
     device_tags: list[str] = Field(default_factory=list)
     wire_iz_a: float = 0.0
     eplan_macro: str = "EPLAN_M_GENERIC.ema"
@@ -249,6 +251,7 @@ class ThermalAnalysis(BaseModel):
     recommended_cooling_part: str
     recommended_cooling_capacity_w: int
     cooling_unit_count: int = 1
+    cooling_input_a: float = Field(default=0.0, description="Current of one unit at 220 V; 0 without fan or cooler")
     thermal_margin_c: float
 
 
@@ -258,9 +261,27 @@ class PlateDevice(BaseModel):
     tag: str
     label: str
     part_number: str
-    kind: Literal["breaker", "contactor", "safety_relay", "transformer", "emi_filter", "circuit_protector", "relay"]
+    kind: Literal["breaker", "contactor", "safety_relay", "transformer", "emi_filter", "circuit_protector", "relay", "plc_supply", "small_breaker"]
     rating: float = Field(default=0.0, description="A, or kVA for a transformer; selects the typical outline")
     heat_w: float = 0.0
+
+
+class SupplyCircuit(BaseModel):
+    """Supply of the panel's own equipment: transformer, 24 V supply, cooling."""
+
+    device_tag: str
+    name: str
+    source_tag: str = Field(description="-Q0 (mains) or -T1 (220 V transformer)")
+    voltage_v: int
+    phases: int
+    current_a: float
+    breaker_tag: str
+    breaker_part: str
+    breaker_rating_a: int
+    breaker_icu_ka: int = Field(default=0, description="0 = to be chosen for the fault current at this point")
+    wire_sq: float
+    wire_awg: str
+    field: bool = Field(default=False, description="The device is not on the mounting plate and is wired through -X1")
 
 
 class PowerSummary(BaseModel):
@@ -283,6 +304,7 @@ class PowerSummary(BaseModel):
     feeder_sq_assumed: bool = True
     selection_issues: list[SelectionIssue] = Field(default_factory=list)
     plate_devices: list[PlateDevice] = Field(default_factory=list)
+    supply_circuits: list[SupplyCircuit] = Field(default_factory=list)
     main_wire_iz_a: float = 0.0
     safety_contactor_part: Optional[str] = None
     safety_contactor_tags: list[str] = Field(default_factory=list)
@@ -352,6 +374,7 @@ class PlcChannel(BaseModel):
     voltage: str = "DC 24V"
     role: str = ""
     symbol: str = ""
+    relay_tag: str = Field(default="", description="Interposing relay switched by this output")
 
 
 class TerminalRow(BaseModel):
@@ -482,6 +505,7 @@ class CopilotParseRequest(BaseModel):
     preferred_vendor: Optional[VendorProfile] = None
     plc_vendor: Optional[PlcVendor] = None
     project_name: Optional[str] = None
+    project_id: Optional[str] = Field(default=None, description="Project that receives the draft: its conditions stay unless the text states others")
 
 
 class CopilotParseResponse(BaseModel):
@@ -530,7 +554,7 @@ class ImportCatalogResponse(BaseModel):
 
 
 class UpdateConfig(BaseModel):
-    github_repo: str = "knoxxr/panelcraft-ai"
+    github_repo: str = "MinaryHub/panelcraft-ai"
     channel: Literal["stable", "beta"] = "stable"
     auto_check_on_startup: bool = True
 

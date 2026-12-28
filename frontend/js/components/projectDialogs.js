@@ -64,17 +64,17 @@ export async function askFileMode(existing) {
   return v?.mode ?? null;
 }
 
-/** Somebody else saved the project while changes here could not be saved. Resolves to "copy", "reload" or null. */
-export async function askConflict() {
+/** Somebody else saved or deleted the project before the changes here were saved. Resolves to "copy", "reload" or null. */
+export async function askConflict(deleted = false) {
   const v = await askForm({
-    title: tr("Somebody else saved this project first", "다른 사람이 이 프로젝트를 먼저 저장했습니다"),
+    title: deleted ? tr("Somebody else deleted this project", "다른 사람이 이 프로젝트를 삭제했습니다") : tr("Somebody else saved this project first", "다른 사람이 이 프로젝트를 먼저 저장했습니다"),
     fields: [
       {
         name: "how",
         label: tr("Your unsaved changes", "저장하지 못한 내 변경을"),
         options: [
           ["copy", tr("Save my version as a separate project", "내 작업을 다른 프로젝트로 저장")],
-          ["reload", tr("Discard them and load the latest version", "버리고 최신 내용 불러오기")],
+          ["reload", deleted ? tr("Discard them and open another project", "버리고 다른 프로젝트 열기") : tr("Discard them and load the latest version", "버리고 최신 내용 불러오기")],
         ],
       },
     ],
