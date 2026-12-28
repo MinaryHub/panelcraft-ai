@@ -129,6 +129,20 @@ async function createWindow() {
     if (new URL(url).origin !== origin) event.preventDefault();
   });
 
+  // The page objects to closing while a change is not saved; without an answer here the window would just stay open
+  mainWindow.webContents.on("will-prevent-unload", (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: "warning",
+      buttons: ["저장하지 않고 닫기 (Close anyway)", "취소 (Cancel)"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "PanelCraft AI",
+      message: "저장되지 않은 변경이 있습니다. (There are unsaved changes.)",
+    });
+    if (choice === 0) event.preventDefault();
+    else quitting = false;
+  });
+
   await mainWindow.loadURL(`${origin}/`);
   setupAutoUpdater();
 }
@@ -154,5 +168,6 @@ app.on("window-all-closed", () => app.quit());
 
 app.on("before-quit", () => {
   quitting = true;
-  stopBackend();
 });
+// Only when the windows are closed: until then the page may still save, or closing may be cancelled
+app.on("will-quit", stopBackend);

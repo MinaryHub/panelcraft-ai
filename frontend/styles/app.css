@@ -582,6 +582,49 @@ table.data-table tr.total-row td {
   justify-content: flex-end;
   gap: 8px;
 }
+.open-dialog {
+  width: min(620px, calc(100vw - 32px));
+}
+.open-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(420px, 50vh);
+  overflow-y: auto;
+}
+.open-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font: 400 13.5px/1.45 var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.open-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.open-row small {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+.open-row span small {
+  display: block;
+}
+.open-row:hover,
+.open-row.current {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+.open-file {
+  margin-right: auto;
+}
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -733,17 +776,36 @@ label.btn:focus-within {
   border-radius: 8px;
   display: block;
 }
-.project-select {
-  flex: 0 1 380px;
-  min-width: 120px;
-  padding: 7px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
+.project-title {
+  flex: 0 1 auto;
+  min-width: 80px;
+  margin: 0 6px 0 0;
+  overflow: hidden;
   color: var(--ink-primary);
-  font: 700 15px var(--font-sans);
+  font: 700 16px var(--font-sans);
   text-overflow: ellipsis;
-  cursor: pointer;
+  white-space: nowrap;
+}
+.project-title small {
+  margin-left: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+.topbar > .btn-row {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+.split-btn {
+  display: flex;
+}
+.split-btn > .btn:first-child {
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+.split-btn > .btn:nth-child(2) {
+  margin-left: -1px;
+  padding-inline: 8px;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 .save-state {
   display: inline-flex;
@@ -762,6 +824,13 @@ label.btn:focus-within {
 }
 .status-dot.syncing {
   background: var(--warn-amber);
+}
+.status-dot.unsaved {
+  background: var(--err-red);
+}
+#syncText.unsaved {
+  color: var(--err-red);
+  font-weight: 700;
 }
 
 /* --- Menus --- */
@@ -1257,10 +1326,21 @@ tr.flash td {
     flex-wrap: wrap;
     padding: 8px 12px;
   }
-  .project-select {
-    flex: 1 1 60%;
+  .project-title {
+    flex: 1 1 0;
   }
-  #syncText {
+  .project-title small {
+    display: none;
+  }
+  .topbar > .btn-row,
+  .save-state {
+    order: 2;
+  }
+  #saveMenu {
+    left: auto;
+    right: 0;
+  }
+  #syncText:not(.unsaved) {
     position: absolute;
     clip-path: inset(50%);
   }

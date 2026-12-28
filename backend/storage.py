@@ -481,11 +481,12 @@ def get_project(project_id: str, db_path: Path = DB_PATH) -> Optional[Project]:
     return p
 
 
-def save_project(project: Project, db_path: Path = DB_PATH, expected_updated_at: Optional[str] = None) -> Project:
+def save_project(project: Project, db_path: Path = DB_PATH, expected_updated_at: Optional[str] = None, create: bool = False) -> Project:
     """Insert or update a project.
 
     With ``expected_updated_at`` the update only happens when nobody saved the project in between; otherwise
-    ``ConflictError`` is raised. A project never moves to another organization by being saved.
+    ``ConflictError`` is raised. With ``create`` a project that already has this ID is left alone and reported as well.
+    A project never moves to another organization by being saved.
     """
     previous = project.updated_at
     project.updated_at = _now()
@@ -496,6 +497,11 @@ def save_project(project: Project, db_path: Path = DB_PATH, expected_updated_at:
             cur = conn.execute(
                 "UPDATE projects SET name = ?, client = ?, data_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?",
                 (*values, project.id, project.tenant_id, expected_updated_at),
+            )
+        elif create:
+            cur = conn.execute(
+                "INSERT INTO projects (name, client, data_json, updated_at, id, tenant_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (*values, project.id, project.tenant_id),
             )
         else:
             cur = conn.execute(
@@ -515,6 +521,8 @@ def save_project(project: Project, db_path: Path = DB_PATH, expected_updated_at:
     conn.close()
     if not saved:
         project.updated_at = previous
+        if create:
+            raise ConflictError("이미 사용 중인 프로젝트 번호입니다. 다른 번호를 쓰세요.")
         raise ConflictError("다른 사용자가 먼저 저장했습니다. 최신 내용을 불러온 뒤 다시 수정하세요.")
     return project
 

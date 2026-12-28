@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 StandardProfile = Literal["IEC 60204-1", "KS C IEC 60364", "UL 508A"]
@@ -98,6 +98,8 @@ class ProjectSettings(BaseModel):
 
 
 class Project(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     id: str
     tenant_id: str = "TENANT-KBAT"
     name: str
@@ -511,6 +513,11 @@ class InterlockResponse(BaseModel):
 class ImportLoadsResponse(BaseModel):
     imported_count: int
     skipped_rows: int
+    warnings: list[str]
+    design: ComputedDesign
+
+
+class OpenProjectFileResponse(BaseModel):
     warnings: list[str]
     design: ComputedDesign
 

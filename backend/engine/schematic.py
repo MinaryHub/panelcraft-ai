@@ -6,6 +6,7 @@ import html
 import math
 from dataclasses import dataclass
 
+from backend.catalog import SPD_BY_PHASES
 from backend.engine.dxf import DxfDrawing
 from backend.models import (
     LoadCalculationResult,
@@ -224,8 +225,8 @@ def _sheet_power(project: Project, tenant_name: str, summary: PowerSummary, tota
         )
 
     # SPD -F0
-    parts.append('''
-    <g class="sch-device" data-device="-F0" data-desc="Type 2 3-Phase Surge Protector VAL-MS 320/3+1 (40kA)">
+    parts.append(f'''
+    <g class="sch-device" data-device="-F0" data-desc="Type 2 {summary.phases}-Phase Surge Protector {SPD_BY_PHASES[summary.phases][0]} (40kA)">
       <line x1="250" y1="336" x2="250" y2="465" stroke="#1e293b" stroke-width="1.5"/>
       <line x1="270" y1="361" x2="270" y2="465" stroke="#92400e" stroke-width="1.5"/>
       <line x1="290" y1="386" x2="290" y2="465" stroke="#64748b" stroke-width="1.5"/>

@@ -11,6 +11,7 @@ import { renderIoPlcView } from "./components/ioPlcView.js";
 import { renderLayoutView } from "./components/layoutView.js";
 import { renderLibraryView } from "./components/libraryView.js";
 import { renderLoadsView } from "./components/loadTable.js";
+import { askConflict, askFileMode, askNewProject, askSaveAs, chooseProject, copyOf } from "./components/projectDialogs.js";
 import { renderRevisionsView } from "./components/revisionView.js";
 import { renderSchematicView } from "./components/schematicView.js";
 import { renderVerifyView } from "./components/verifyView.js";
@@ -26,12 +27,33 @@ const STEPS = [
   ["revisions", "navRevisions"],
 ];
 
+const LAST_KEY = "panelcraft_last";
+
+/** Organization and project that were open last on this device. */
+function lastOpened() {
+  try {
+    return JSON.parse(localStorage.getItem(LAST_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberOpened(tenant, project) {
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify({ tenant, project }));
+  } catch {
+    // storage is blocked: the most recently saved project opens next time
+  }
+}
+
 const state = {
   tenants: [],
-  activeTenantId: null,
+  activeTenantId: lastOpened().tenant ?? null,
   projects: [],
-  activeProjectId: null,
+  activeProjectId: lastOpened().project ?? null,
   design: null,
+  unsaved: false, // design.project has changes the server does not have yet; the results are older than them
+  conflict: false, // somebody else saved the project meanwhile, so trying again does not help
   activeTab: "loads",
   llmConfig: null,
   versionInfo: null,
@@ -40,7 +62,9 @@ const state = {
 };
 
 const elTenantSelect = document.getElementById("tenantSelect");
-const elProjectSelect = document.getElementById("projectSelect");
+const elProjectTitle = document.getElementById("projectTitle");
+const elProjectFile = document.getElementById("projectFile");
+const btnSaveProject = document.getElementById("btnSaveProject");
 const elSummaryStrip = document.getElementById("summaryStrip");
 const elViewContainer = document.getElementById("viewContainer");
 const elStepNav = document.getElementById("stepNav");
@@ -71,8 +95,13 @@ document.getElementById("btnCloseNotice").addEventListener("click", () => {
 });
 
 function setSyncState(syncing) {
+  const unsaved = state.unsaved && !syncing;
   elSyncDot.classList.toggle("syncing", syncing);
-  elSyncText.textContent = syncing ? t("saving") : t("saved");
+  elSyncDot.classList.toggle("unsaved", unsaved);
+  elSyncText.classList.toggle("unsaved", unsaved);
+  elSyncText.textContent = t(syncing ? "saving" : unsaved ? "unsaved" : "saved");
+  btnSaveProject.classList.toggle("btn-primary", unsaved);
+  btnSaveProject.classList.toggle("btn-secondary", !unsaved);
 }
 
 function updateLlmBadge(cfg) {
@@ -93,6 +122,18 @@ function syncLanguage() {
   setSyncState(false);
 }
 
+const canEditProject = () => !state.me || state.me.permissions.includes("edit_project");
+
+function renderTopBar() {
+  const project = state.design?.project;
+  elProjectTitle.hidden = !project;
+  elProjectTitle.innerHTML = project ? html`${project.name} <small>${project.id}</small>` : "";
+  document.querySelector(".save-state").hidden = !project;
+  document.getElementById("newMenuWrap").hidden = !canEditProject();
+  document.getElementById("saveButtons").hidden = !project || !canEditProject();
+  document.getElementById("btnDeleteProject").hidden = !project || !canEditProject();
+}
+
 const hasLoads = () => Boolean(state.design?.project.loads.length);
 
 /** One line with the results everybody asks for, and what is still wrong. */
@@ -100,7 +141,6 @@ function renderSummaryStrip() {
   elSummaryStrip.hidden = !hasLoads();
   elBadgeRule.hidden = !hasLoads();
   document.getElementById("btnExportMenu").hidden = !hasLoads();
-  document.getElementById("btnDeleteProject").hidden = !state.design;
   if (!hasLoads()) return;
   const { power_summary: s, bom, bom_total_krw, rule_checks } = state.design;
   const errors = rule_checks.filter((r) => r.severity === "ERROR").length;
@@ -114,6 +154,7 @@ function renderSummaryStrip() {
       : tr("No findings", "이상 없음");
 
   elSummaryStrip.innerHTML = html`
+    ${state.unsaved ? html`<em class="text-err">${tr("Results from before the change", "변경 전 계산 결과입니다")}</em>` : ""}
     <span><small>${tr("Load", "설비 용량")}</small><b>${s.total_connected_kw} kW</b></span>
     <span><small>${tr("Main breaker", "주 차단기")}</small>${
       isUnselected(s.main_breaker_part) ? html`<b class="text-err">${tr("not selected", "미선정")}</b>` : html`<b>${s.main_breaker_rating_a} A</b>`
@@ -154,6 +195,7 @@ async function renderActiveView() {
   const no = ++renderNo;
   const { design, activeTab: tab } = state;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  renderTopBar();
   renderSummaryStrip();
   renderStepNav();
 
@@ -163,10 +205,13 @@ async function renderActiveView() {
   if (tab === "library") {
     await renderLibraryView(view, { project: design?.project ?? null, tenantId: state.activeTenantId, canEdit, onReload: handleReloadDesign, showToast, showNotice });
   } else if (!design) {
-    renderStart(view, tr("How do you want to start?", "어떻게 시작할까요?"), [
-      { action: ["press", "btnOpenCopilot"], title: t("newFromSpec"), text: t("newFromSpecSub") },
-      { action: ["press", "btnNewProject"], title: t("newEmpty"), text: t("newEmptySub") },
-    ]);
+    if (canEditProject()) {
+      renderStart(view, tr("How do you want to start?", "어떻게 시작할까요?"), [
+        { action: ["press", "btnOpenCopilot"], title: t("newFromSpec"), text: t("newFromSpecSub") },
+        { action: ["press", "btnNewProject"], title: t("newEmpty"), text: t("newEmptySub") },
+        { action: ["press", "projectFile"], title: t("openFile"), text: t("openFileSub") },
+      ]);
+    } else renderStart(view, tr("There are no projects yet.", "아직 프로젝트가 없습니다."), []);
   } else if (!hasLoads() && !["loads", "revisions"].includes(tab)) {
     renderStart(view, tr("This step needs loads. Enter them first.", "먼저 부하를 입력해야 볼 수 있습니다."), [
       { action: ["go", "loads"], title: `1. ${t("navLoads")}`, text: tr("Results appear here as soon as there is one load.", "부하가 하나라도 있으면 결과가 바로 나옵니다.") },
@@ -174,7 +219,7 @@ async function renderActiveView() {
   } else {
     switch (tab) {
       case "loads":
-        await renderLoadsView(view, design, { onUpdateProject: handleUpdateProject, onReload: handleReloadDesign, onSpec: () => openSpecDialog(design.project), showToast, showNotice });
+        await renderLoadsView(view, design, { onUpdateProject: handleUpdateProject, onReload: handleReloadDesign, onSpec: async () => (await saveNow()) && openSpecDialog(state.design.project), saveFirst: saveNow, showToast, showNotice });
         break;
       case "bom":
         renderBomView(view, design, { canEdit, onReload: handleReloadDesign, showToast, showNotice });
@@ -204,6 +249,8 @@ async function renderActiveView() {
 
 /** Open a step, optionally with folded sections opened. With load tags (a,b), those rows of the load list are shown and marked. */
 async function goTab(tab, loadTags = "", folds = "") {
+  // Every other step shows results, and those are older than an unsaved change
+  if (state.unsaved && tab !== "loads" && !(await saveNow())) return;
   state.activeTab = tab;
   if (folds) openFolds(folds);
   try {
@@ -235,21 +282,13 @@ async function refreshTenantList(selectTenantId = null) {
   }
 }
 
-/** The name; with the number when another project has the same name. */
-const projectLabel = ({ id, name }) => (state.projects.some((p) => p.name === name && p.id !== id) ? `${name} (${id})` : name);
-
 async function refreshProjectList(selectId = null) {
   state.projects = await api.listProjects(state.activeTenantId);
-  elProjectSelect.innerHTML = html`${state.projects.map((p) => html`<option value="${p.id}">${projectLabel(p)}</option>`)}`;
-
-  elProjectSelect.hidden = !state.projects.length;
-
   const targetId =
     (selectId && state.projects.some((p) => p.id === selectId) ? selectId : null) ||
     (state.activeProjectId && state.projects.some((p) => p.id === state.activeProjectId) ? state.activeProjectId : null) ||
     state.projects[0]?.id;
   if (targetId) {
-    elProjectSelect.value = targetId;
     await loadProject(targetId);
   } else {
     state.activeProjectId = null;
@@ -261,8 +300,11 @@ async function refreshProjectList(selectId = null) {
 async function loadProject(projectId) {
   setSyncState(true);
   try {
-    state.activeProjectId = projectId;
     state.design = await api.getDesign(projectId);
+    state.activeProjectId = projectId;
+    state.unsaved = false;
+    state.conflict = false;
+    rememberOpened(state.activeTenantId, projectId);
     await renderActiveView();
   } catch (err) {
     showToast(err.message);
@@ -283,25 +325,32 @@ async function handleReloadDesign(precomputedDesign = null) {
 
 let saveQueue = Promise.resolve();
 let pendingSaves = 0;
+let askingForLogin = null;
 
-/** change(project) edits a copy of the latest project. Edits run one after another, so quick edits never overwrite each other. */
-function handleUpdateProject(change) {
+/**
+ * change(project) edits a copy of the latest project. Edits run one after another, so quick edits never overwrite each other.
+ * What cannot be saved because the server does not answer is kept here and sent again later.
+ */
+function handleUpdateProject(change, { quiet = false } = {}) {
   pendingSaves += 1;
   setSyncState(true);
   saveQueue = saveQueue.then(async () => {
     try {
       const next = structuredClone(state.design.project);
       change(next);
-      state.design = await api.saveProject(next);
-      const opt = [...elProjectSelect.options].find((o) => o.value === next.id);
-      if (opt) opt.textContent = projectLabel(state.design.project);
+      try {
+        state.design = await api.saveProject(next);
+        state.unsaved = false;
+        state.conflict = false;
+      } catch (err) {
+        await handleSaveError(err, next, quiet);
+      }
       if (pendingSaves === 1) {
         if (isTyping()) document.activeElement.addEventListener("blur", () => pendingSaves || renderActiveView(), { once: true });
         else await renderActiveView();
       }
     } catch (err) {
       showToast(err.message);
-      if (err.status !== 401 && state.activeProjectId) await loadProject(state.activeProjectId);
     } finally {
       pendingSaves -= 1;
       setSyncState(pendingSaves > 0);
@@ -309,6 +358,58 @@ function handleUpdateProject(change) {
   });
   return saveQueue;
 }
+
+async function handleSaveError(err, next, quiet) {
+  const later = err.offline || err.status >= 500 || [401, 408, 429].includes(err.status);
+  if (later || (err.status === 409 && state.unsaved)) {
+    state.design = { ...state.design, project: next };
+    state.unsaved = true;
+  }
+  if (later) {
+    if (!quiet) showToast(tr(`Not saved: ${err.message} Your input is kept and saved as soon as it works again.`, `저장하지 못했습니다: ${err.message} 입력한 내용은 남아 있고, 다시 연결되면 저장합니다.`));
+    return;
+  }
+  if (err.status === 409 && state.unsaved) {
+    state.conflict = true;
+    const how = await askConflict();
+    if (how === "copy") {
+      const copy = await api.createProject(copyOf(next));
+      state.unsaved = false;
+      await refreshProjectList(copy.project.id);
+    } else if (how === "reload") await loadProject(state.activeProjectId);
+    return;
+  }
+  // Refused by the server: this change is not taken over, earlier unsaved ones stay
+  showToast(err.message);
+  if (!state.unsaved && state.activeProjectId) await loadProject(state.activeProjectId);
+}
+
+/** Saves what is typed or still unsaved. False if that did not work; the user has been told. */
+async function saveNow() {
+  if (isTyping()) document.activeElement.blur(); // hands the typed value over
+  await saveQueue;
+  if (state.unsaved) await handleUpdateProject(() => {});
+  return !state.unsaved;
+}
+
+/** Before something else is opened. True when everything is saved or the user gives the changes up. */
+async function readyToLeave() {
+  if (await saveNow()) return true;
+  const project = state.design.project;
+  return Boolean(await askConfirm(tr("Leave without saving?", "저장하지 않고 나갈까요?"), tr(`The last changes to ${project.name} could not be saved and will be lost.`, `${project.name}의 마지막 변경은 저장되지 않아 없어집니다.`), tr("Discard changes", "변경 버리기")));
+}
+
+function retryUnsaved() {
+  if (state.unsaved && !state.conflict && !pendingSaves && !askingForLogin && !document.querySelector("dialog[open]")) handleUpdateProject(() => {}, { quiet: true });
+}
+setInterval(retryUnsaved, 10_000);
+window.addEventListener("online", retryUnsaved);
+
+window.addEventListener("beforeunload", (event) => {
+  if (!state.unsaved && !pendingSaves) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
 
 // --- Top bar and steps ---
 
@@ -321,6 +422,10 @@ for (const [id, lang] of [["btnLangEn", "en"], ["btnLangKo", "ko"]]) {
 }
 
 elTenantSelect.addEventListener("change", async () => {
+  if (!(await readyToLeave())) {
+    elTenantSelect.value = state.activeTenantId;
+    return;
+  }
   state.activeTenantId = elTenantSelect.value;
   state.activeProjectId = null;
   await refreshProjectList();
@@ -329,35 +434,78 @@ elTenantSelect.addEventListener("change", async () => {
 
 document.getElementById("btnNewProject").addEventListener("click", async () => {
   const org = state.tenants.find((x) => x.id === state.activeTenantId);
-  if (!org) return;
-  const created = await askForm({
-    title: tr("New project", "새 프로젝트"),
-    fields: [
-      { name: "name", label: tr("Project name", "프로젝트 이름"), required: true },
-      { name: "client", label: tr("Client (optional)", "고객사 (선택)") },
-      { name: "power_system", label: tr("Supply", "전원"), options: POWER_SYSTEMS, value: org.default_standard === "UL 508A" ? "3P_480V_60Hz" : "3P_380V_60Hz" },
-      { name: "id", label: tr("Project number", "프로젝트 번호"), value: `PRJ-${Date.now().toString(36).toUpperCase()}`, required: true, hint: tr("Letters, digits, - and _. Used in file names and drawings.", "영문·숫자·-·_ 만 쓸 수 있고 파일 이름과 도면에 들어갑니다.") },
-    ],
-    submitLabel: tr("Create", "만들기"),
-    onSubmit: async (v) => {
-      if (state.projects.some((p) => p.id === v.id.trim())) throw new Error(tr("This number is already used.", "이미 사용 중인 번호입니다."));
-      return api.saveProject({
-        id: v.id.trim(),
-        name: v.name.trim(),
-        client: v.client.trim(),
+  if (!org || !(await readyToLeave())) return;
+  const created = await askNewProject({
+    powerSystems: POWER_SYSTEMS,
+    powerSystem: org.default_standard === "UL 508A" ? "3P_480V_60Hz" : "3P_380V_60Hz",
+    onCreate: ({ power_system, ...names }) =>
+      api.createProject({
+        ...names,
         tenant_id: org.id,
-        settings: {
-          standard_profile: org.default_standard,
-          power_system: v.power_system,
-          preferred_vendor: org.default_vendor,
-          plc_vendor: org.default_plc,
-        },
-      });
-    },
+        settings: { standard_profile: org.default_standard, power_system, preferred_vendor: org.default_vendor, plc_vendor: org.default_plc },
+      }),
   });
   if (!created) return;
   state.activeTab = "loads";
   await refreshProjectList(created.project.id);
+});
+
+document.getElementById("btnOpenProject").addEventListener("click", async () => {
+  if (!(await readyToLeave())) return;
+  try {
+    state.projects = await api.listProjects(state.activeTenantId);
+  } catch (err) {
+    showToast(err.message);
+    return;
+  }
+  const org = state.tenants.length > 1 ? state.tenants.find((x) => x.id === state.activeTenantId)?.name : "";
+  const id = await chooseProject({ projects: state.projects, activeId: state.design?.project.id, organization: org, canEdit: canEditProject() });
+  if (id) await loadProject(id);
+});
+
+elProjectFile.addEventListener("change", async () => {
+  const [file] = elProjectFile.files;
+  if (!file) return;
+  try {
+    if (!(await readyToLeave())) return;
+    let number = "";
+    try {
+      number = JSON.parse(await file.text()).project.id;
+    } catch {
+      // not a project file: the server says so
+    }
+    const existing = state.projects.find((p) => p.id === number);
+    const mode = existing ? await askFileMode(existing) : "new";
+    if (!mode) return;
+    const { design, warnings } = await api.openProjectFile(file, state.activeTenantId, mode);
+    state.activeTab = "loads";
+    await refreshProjectList(design.project.id);
+    showToast(tr(`Opened: ${design.project.name}`, `불러왔습니다: ${design.project.name}`));
+    showNotice(tr("Please check", "확인하세요"), warnings);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    elProjectFile.value = ""; // so that the same file can be chosen again
+  }
+});
+
+async function saveByUser() {
+  if (!state.design || !canEditProject()) return;
+  if (await saveNow()) showToast(tr(`Saved: ${state.design.project.name}`, `저장했습니다: ${state.design.project.name}`));
+}
+btnSaveProject.addEventListener("click", saveByUser);
+document.addEventListener("keydown", (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "s") return;
+  event.preventDefault(); // the browser would save the web page
+  if (!document.querySelector("dialog[open], .modal-backdrop:not([hidden])")) saveByUser();
+});
+
+document.getElementById("btnSaveAs").addEventListener("click", async () => {
+  if (!(await saveNow())) return;
+  const copy = await askSaveAs(state.design.project, (names) => api.createProject({ ...state.design.project, ...names }));
+  if (!copy) return;
+  await refreshProjectList(copy.project.id);
+  showToast(tr(`Saved as ${copy.project.name}. You are working in the copy now.`, `${copy.project.name}(으)로 저장했습니다. 지금부터 이 프로젝트에서 작업합니다.`));
 });
 
 document.getElementById("btnDeleteProject").addEventListener("click", async () => {
@@ -366,16 +514,16 @@ document.getElementById("btnDeleteProject").addEventListener("click", async () =
   const ok = await askConfirm(tr("Delete this project?", "이 프로젝트를 삭제할까요?"), `${project.name} (${project.id})`, tr("Delete", "삭제"));
   if (!ok) return;
   try {
+    await saveQueue;
     await api.deleteProject(project.id);
     state.activeProjectId = null;
+    state.unsaved = false;
     await refreshProjectList();
     showToast(tr(`Deleted: ${project.name}`, `삭제했습니다: ${project.name}`));
   } catch (err) {
     showToast(err.message);
   }
 });
-
-elProjectSelect.addEventListener("change", () => loadProject(elProjectSelect.value));
 
 function closeMenus() {
   document.querySelectorAll(".dropdown-menu").forEach((m) => (m.hidden = true));
@@ -420,6 +568,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 async function startDownload(url) {
+  if (!(await saveNow())) return; // the server would answer with the version before the change
   setSyncState(true);
   try {
     const name = await download(url);
@@ -457,7 +606,7 @@ function openSpecDialog(intoProject = null) {
   inpPrompt.focus();
 }
 
-document.getElementById("btnOpenCopilot").addEventListener("click", () => openSpecDialog());
+document.getElementById("btnOpenCopilot").addEventListener("click", async () => (await readyToLeave()) && openSpecDialog());
 
 inpPdfFile.addEventListener("change", () => {
   inpPrompt.disabled = Boolean(inpPdfFile.files.length); // the file is used, not the text
@@ -490,7 +639,7 @@ btnRunCopilot.addEventListener("click", async () => {
       ? await api.parsePdfCopilot(file, name, state.activeTenantId)
       : await api.parseCopilot({ prompt, tenant_id: state.activeTenantId, project_name: name || null });
     const draft = parsed.suggested_project;
-    const saved = await api.saveProject(draftInto ? { ...draftInto, settings: draft.settings, loads: draft.loads } : draft);
+    const saved = draftInto ? await api.saveProject({ ...draftInto, settings: draft.settings, loads: draft.loads }) : await api.createProject(draft);
     closeModal(copilotModal);
     state.activeTab = "loads";
     await refreshProjectList(saved.project.id);
@@ -810,6 +959,8 @@ btnAuthSubmit.addEventListener("click", async () => {
 });
 
 btnLogout.addEventListener("click", async () => {
+  if (!(await readyToLeave())) return;
+  state.unsaved = false;
   setAuthToken("");
   authModal.hidden = true;
   if (state.authRequired) window.location.reload(); // drops every loaded project from memory
@@ -941,11 +1092,16 @@ if ("serviceWorker" in navigator) {
 }
 
 // Start: sign in if the server requires it, then load the workspace
-let askingForLogin = null;
-
 function requireLogin(message = "") {
   askingForLogin ??= showLoginGate(message).then(async () => {
     askingForLogin = null;
+    const before = state.me?.id;
+    if (state.unsaved && before) {
+      // The session ended while a change was unsaved: save it, unless somebody else has signed in
+      await refreshAuthStatus();
+      if (state.me?.id === before) await saveNow();
+      state.unsaved = false;
+    }
     await startWorkspace();
   });
   return askingForLogin;

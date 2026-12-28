@@ -10,8 +10,10 @@ import math
 
 from backend.catalog import (
     MIN_POWER_WIRE_SQ,
+    PLC_ACCESSORIES,
     PLC_CATALOG,
     SAFETY_RELAY_BY_VENDOR,
+    SPD_BY_PHASES,
     BreakerSpec,
     ContactorSpec,
     DriveSpec,
@@ -21,6 +23,7 @@ from backend.catalog import (
     max_available,
     next_standard_breaker_rating,
     overload_relay_series,
+    select_overload_relay,
     select_breaker,
     select_contactor,
     select_control_transformer,
@@ -166,6 +169,20 @@ def _min_earth_fault_a(
     return c_min * u0 / max(math.hypot(r, x), 1e-6)
 
 
+# Rittal TopTherm fan, its outlet filter, air flow in m³/h at 60 Hz with this one filter, price
+FILTER_FANS = (
+    ("SK 3241.100", "SK 3240.200", 182, 185000),
+    ("SK 3243.100", "SK 3243.200", 460, 320000),
+)
+# Rittal Blue e+ wall-mounted units (110-240 V single-phase): total cooling output in W at L35/L35 and L35/L50, price
+COOLING_UNITS = (
+    ("SK 3179.800", 520, 320, 1180000),
+    ("SK 3184.800", 1000, 600, 1650000),
+    ("SK 3185.830", 1600, 1200, 2250000),
+    ("SK 3187.930", 2600, 1700, 2980000),
+)
+
+
 def _compute_iec60890_thermal(
     enc_w_mm: int,
     enc_h_mm: int,
@@ -202,27 +219,21 @@ def _compute_iec60890_thermal(
         mode, part, cap_w = "NATURAL", "SK 3237.200", int(round(natural_w))
         cooled_temp = round(uncooled_temp, 1)
         sol = f"IEC 60890 자연 대류 방열 충분 (유효면적 {ae:.2f}m², 자연방열 {natural_w:.0f}W ≥ {total_heat_w:.0f}W)"
-        bom_item = ("방열 액세서리", "Rittal", part, "필터 루버 벤트 세트 (자연대류)", 2, 32000, 3, "-E_VENT")
-    elif delta_t >= 7.0 and net_cool_w <= 550.0 and req_airflow <= 550.0:
+        bom_item = ("방열 액세서리", "Rittal", part, "배기 필터 116.5×116.5 mm (자연대류 통기, IP54)", 2, 32000, 3, "-E_VENT")
+    elif delta_t >= 7.0 and net_cool_w <= 550.0 and req_airflow <= FILTER_FANS[-1][2]:
         mode = "FILTER_FAN"
-        if req_airflow <= 180.0:
-            part, fan_flow, price = "SK 3240.100", 180, 185000
-        else:
-            part, fan_flow, price = "SK 3243.100", 550, 320000
+        part, outlet, fan_flow, price = next(f for f in FILTER_FANS if req_airflow <= f[2])
         cap_w = int(round(fan_flow * delta_t / 3.1))
-        # Steady state: walls and air stream (derated to 80% of the free-blowing flow) carry the heat away.
+        # Steady state: walls and air stream (80% of the flow: filters clog in service) carry the heat away.
         cooled_temp = round(ambient_c + total_heat_w / (k_wall + 0.8 * fan_flow / 3.1), 1)
         sol = f"IEC 60890 강제 필터 팬 ({part}, {fan_flow} m³/h | 필요풍량 {req_airflow} m³/h, 순냉각 {net_cool_w:.0f}W)"
-        bom_item = ("냉각 팬", "Rittal", part, f"TopTherm 필터팬 {fan_flow} m³/h + 배기필터", 1, price, 4, "-M_FAN1")
+        bom_item = ("냉각 팬", "Rittal", part, f"TopTherm 필터팬 {fan_flow} m³/h (배기필터 {outlet} 1개 포함, 230V 1상, 장착 시 IP54)", 1, price, 4, "-M_FAN1")
     else:
         mode = "PANEL_AC"
         req_ac_w = max(500.0, net_cool_w * 1.25)
-        ac_units = (
-            ("SK 3185.830", 500, 1180000),
-            ("SK 3304.500", 1000, 1650000),
-            ("SK 3186.930", 1600, 2250000),
-            ("SK 3188.940", 2500, 2980000),
-        )
+        # Listed at 35 °C and 50 °C ambient (35 °C inside); in between the output falls about linearly.
+        hot = min(max((ambient_c - 35.0) / 15.0, 0.0), 1.0)
+        ac_units = [(name, int(w35 + (w50 - w35) * hot), cost) for name, w35, w50, cost in COOLING_UNITS]
         units = max(1, math.ceil(req_ac_w / ac_units[-1][1]))
         part, unit_w, price = next(u for u in ac_units if u[1] * units >= req_ac_w)
         cap_w = unit_w * units
@@ -231,7 +242,7 @@ def _compute_iec60890_thermal(
         cnt = f"{units}대 × " if units > 1 else ""
         sol = f"IEC 60890 밀폐형 판넬 에어컨 ({cnt}{part}, 냉각능력 합계 {cap_w}W ≥ 필요 {req_ac_w:.0f}W | 미냉각 시 {uncooled_temp:.1f}°C)"
         tag = "-A_COOL1" if units == 1 else f"-A_COOL1..{units}"
-        bom_item = ("판넬 쿨러", "Rittal", part, f"Blue e+ 제어반 냉각기 {unit_w}W (IP55 밀폐)", units, price, 10, tag)
+        bom_item = ("판넬 쿨러", "Rittal", part, f"Blue e+ 제어반 냉각기 {unit_w}W (주위 {ambient_c:g}°C 기준, 단상 110-240V 전원 회로 별도)", units, price, 10, tag)
 
     analysis = ThermalAnalysis(
         enclosure_w_mm=enc_w_mm,
@@ -552,11 +563,15 @@ def compute_electrical_and_bom(
                 k_tags, f_tags = tags.take("K", qty), tags.take("F", qty)
                 dev_tags = tags.take("M", qty)
                 add_bom("전자접촉기 (MC)", mc.vendor, mc.part_number, mc.spec, qty, mc.price_krw, mc.lead_days, tag_range(k_tags), mc_status, mc_src)
-                series = overload_relay_series(mc)
-                add_bom(
-                    "열동계전기 (THR)", mc.vendor, f"{series} (설정 {unit_in:.1f}A)",
-                    f"과부하 계전기, 조정범위에 {unit_in:.1f}A 포함할 것", qty, 24000, 3, tag_range(f_tags),
-                )
+                relay = select_overload_relay(mc, unit_in)
+                if relay:
+                    thr_part, note = relay.part_number, f"과부하 계전기 조정범위 {relay.min_a:g}~{relay.max_a:g}A"
+                else:
+                    thr_part, note = f"{overload_relay_series(mc)} (설정 {unit_in:.1f}A)", f"과부하 계전기, 조정범위에 {unit_in:.1f}A 포함할 것"
+                add_bom("열동계전기 (THR)", mc.vendor, thr_part, note, qty, 24000, 3, tag_range(f_tags))
+                if relay:
+                    row = bom_acc[("열동계전기 (THR)", mc.vendor, thr_part)]
+                    row["spec"] += f"{', ' if ' 설정 ' in row['spec'] else ' · 설정 '}{tag_range(f_tags)} {unit_in:.1f}A"
                 dc24_a = 0.12 * qty
                 heat_w += (mc.heat_w + 3.0) * qty
 
@@ -657,10 +672,10 @@ def compute_electrical_and_bom(
             on_plate(f_tags, "circuit_protector", f"{load.name} DC24V CP", cp_part, cp_a)
             if is_sol:
                 relay_tags = [f"-KR{t[2:]}" for t in dev_tags]
-                on_plate(relay_tags, "relay", f"{load.name} Relay", "G2R-1-SN DC24V", heat=0.5)
-                add_bom("릴레이 보드", "Omron", "G2R-1-SN DC24V", "중간 릴레이 + 소켓 세트 (솔레노이드 구동)", qty, 9500, 2, tag_range(relay_tags))
+                on_plate(relay_tags, "relay", f"{load.name} Relay", "G2R-1-SN DC24(S)", heat=0.5)
+                add_bom("릴레이 보드", "Omron", "G2R-1-SN DC24(S)", "중간 릴레이 1c 10A + DIN 소켓 P2RF-05-E 포함 (솔레노이드 구동)", qty, 9500, 2, tag_range(relay_tags))
                 if load.has_surge_suppressor:
-                    add_bom("서지 억제기", "Phoenix Contact", "PLC-RSC-24DC/21", "플라이백 다이오드 내장 서지 보호", qty, 4500, 2, tag_range(dev_tags))
+                    add_bom("서지 억제기", "-", "플라이백 다이오드 DC24V", "솔레노이드 코일 병렬 서지 억제 (제조사·형번 지정 필요)", qty, 4500, 2, tag_range(dev_tags))
             else:
                 add_bom("센서 분배 단자대", "Phoenix Contact", "PT 2.5-3L", "3단 센서용 푸시인 단자대", qty, 3200, 2, tag_range(dev_tags))
             heat_w = qty * (1.2 if is_sol else 0.25)
@@ -764,6 +779,12 @@ def compute_electrical_and_bom(
             total_dc24v_a += cat_item.dc24v_a
             total_heat_w += cat_item.heat_w
 
+    if plc_modules:
+        add_bom(
+            "PLC 베이스·부속", "-", f"{st.plc_vendor} 베이스·부속",
+            f"별도 주문 부품: {PLC_ACCESSORIES[st.plc_vendor]} (모듈 {len(plc_modules)}개 기준, 형번 지정 필요)", 1, 0, 0, "-A1",
+        )
+
     smps_req_a = max(total_dc24v_a * 1.25, 2.0)
     smps, smps_status, smps_src = pick.smps(smps_req_a, sys_v, sys_p)
     add_bom("SMPS (DC24V)", smps.vendor, smps.part_number, smps.spec, 1, smps.price_krw, smps.lead_days, "-G1", smps_status, smps_src)
@@ -815,7 +836,7 @@ def compute_electrical_and_bom(
     main_wire_sq = main_wire.sq
 
     add_bom("주 차단기 (Main MCCB)", main_brk.vendor, main_brk.part_number, f"주전원 {main_brk.spec}", 1, main_brk.price_krw, main_brk.lead_days, "-Q0", main_brk_status, main_src)
-    add_bom("서지 보호기 (SPD)", "Phoenix Contact", "VAL-MS 320/3+1", "Type 2 3상 서지 보호기 (40kA)", 1, 165000, 4, "-F0")
+    add_bom("서지 보호기 (SPD)", "Phoenix Contact", *SPD_BY_PHASES[sys_p], 1, 165000, 4, "-F0")
     total_heat_w += main_brk.heat_w
 
     # Start from the complexity-based enclosure and grow until every plate-mounted device fits.
@@ -829,7 +850,10 @@ def compute_electrical_and_bom(
         start_idx = 2
     terminal_points = sum(m.used_channels for m in plc_modules)
     enc = ENCLOSURES[choose_enclosure(start_idx, results, plc_modules, main_brk.rated_a, plate_devices, terminal_points)]
-    add_bom("제어반 외함", enc.manufacturer, enc.part_number, f"IP55 분체도장 외함 {enc.label}", 1, enc.price_krw, 7, "=A1+P1")
+    add_bom("제어반 외함", enc.manufacturer, enc.part_number, f"{enc.protection} 분체도장 외함 {enc.label}", enc.bays, enc.unit_price_krw, 7, "=A1+P1")
+    if "VX" in enc.part_number:
+        joining = ", 연립 키트" if enc.bays > 1 else ""
+        add_bom("외함 측판·부속", "-", f"VX 외함용 측판{joining}", f"측판 1조{joining} (외함에 포함되지 않음, 형번 지정 필요)", 1, 0, 0, "=A1+P1")
 
     # IEC 60890 thermal & cooling analysis
     thermal_analysis, cooling_sol, cool_bom = _compute_iec60890_thermal(
@@ -963,7 +987,7 @@ def compute_electrical_and_bom(
         cooling_required_m3h=thermal_analysis.required_airflow_m3h,
         cooling_solution=cooling_sol,
         enclosure_size_mm=enc.label,
-        enclosure_part=enc.part_number,
+        enclosure_part=enc.part_number if enc.bays == 1 else f"{enc.part_number} × {enc.bays}",
     )
 
     return summary, results, bom_items, bom_total

@@ -12,8 +12,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, get_args
 
-from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES, PLC_CATALOG, max_available, select_breaker
+from backend.catalog import BREAKERS_3P, CONTACTORS, DRIVES, OVERLOAD_RELAYS, PLC_CATALOG, max_available, select_breaker, select_contactor, select_overload_relay
+from backend.engine.calculator import _compute_iec60890_thermal
 from backend.engine.copilot import generate_interlock_code, parse_nl_spec
+from backend.engine.placement import ENCLOSURES, bay_joints, plate_size
 from backend.exporters import export_plc_st, export_plcopen_xml
 from backend.importers import ImportFileError, parse_catalog_file, parse_kw, parse_loads_file, parse_safety_level
 from backend.main import compute_full_design
@@ -111,6 +113,72 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual([m.slot for m in d.plc_modules], list(range(len(d.plc_modules))))
             self.assertEqual(any(b.category == "PLC (PSU)" for b in d.bom), plc == "LS Electric")
             self.assertEqual(PLC_CATALOG[plc]["CPU"].dc24v_a > 0.8, plc != "LS Electric")
+
+    def test_overload_relay_covers_the_setting(self) -> None:
+        self.assertLessEqual(set(OVERLOAD_RELAYS), {c.part_number for rows in CONTACTORS.values() for c in rows})
+        gaps: set[str] = set()
+        for vendor in CONTACTORS:
+            for setting in (0.2, 0.3, 0.8, 1.05, 2, 3.4, 4.8, 7, 9.5, 12, 14.7, 18, 21.7, 28, 37, 44, 55, 69, 71, 88, 104, 126):
+                contactor = select_contactor(vendor, setting * 1.15)
+                relay = contactor and select_overload_relay(contactor, setting)
+                if relay:
+                    self.assertTrue(relay.min_a <= setting <= relay.max_a, f"{relay} {setting}")
+                elif contactor:
+                    gaps.add(f"{contactor.part_number} {setting:g}")
+        # No relay is guessed where the manufacturers' tables leave a gap
+        self.assertEqual(gaps, {"LC1D150BD 71", "3RT1055-6NB36 88", "3RT1055-6NB36 104", "3RT1055-6NB36 126", "AF09-30-10-11 0.8", "J7KN-32 24D 18", "J7KN-32 24D 21.7"})
+
+        def relay_lines(*loads: LoadUnit, vendor: str) -> list[Any]:
+            return [b for b in design(*loads, SAFETY, preferred_vendor=vendor).bom if b.category == "열동계전기 (THR)"]
+
+        (line,) = relay_lines(load("A", "motor_dol", 2.2), load("B", "motor_dol", 2.0, 2), vendor="Schneider Electric")
+        self.assertEqual((line.part_number, line.quantity), ("LRD10", 3))
+        self.assertRegex(line.spec, r"4~6A · 설정 -F1 4\.\dA, -F2\.\.F3 4\.\dA$")
+        (line,) = relay_lines(load("A", "motor_dol", 37), vendor="Schneider Electric")
+        self.assertRegex(line.part_number, r"^TeSys LRD \(설정 7\d\.\dA\)$")
+
+    def test_parts_corrected_from_the_makers_pages(self) -> None:
+        motor, valve = load("M", "motor_dol", 2.2), load("Y", "solenoid_group", qty=4, has_surge_suppressor=True)
+        for vendor, relay in (("ABB", "Sentry SSR10 (24VDC)"), ("Schneider Electric", "XPSUAF13AP"), ("Siemens", "3SK1111-1AB30"), ("Omron", "G9SE-201 DC24")):
+            d = design(motor, valve, SAFETY, preferred_vendor=vendor)
+            parts = {b.category: b for b in d.bom}
+            self.assertEqual(parts["안전 릴레이"].part_number, relay)
+            self.assertEqual(parts["서지 보호기 (SPD)"].part_number, "VAL-MS 320/3+0")
+            self.assertEqual(parts["서지 억제기"].manufacturer, "-")  # PLC-RSC-… is a relay module, not a suppressor
+            self.assertEqual({b.manufacturer for b in d.bom if b.unit == "M"}, {"-"})
+        d = design(load("H", "heater", 1.5, voltage=220, phases=1), SAFETY, power_system="1P_220V_60Hz")
+        self.assertIn("VAL-MS 320/1+1", {b.part_number for b in d.bom})
+        self.assertIn("VAL-MS 320/1+1", {c.part_number for c in d.panel_layout.components})
+        self.assertIn("1-Phase Surge Protector VAL-MS 320/1+1", d.schematic_sheets[0].svg)
+
+    def test_enclosures_are_sold_in_this_size(self) -> None:
+        self.assertEqual(
+            [(e.part_number, e.w_mm // e.bays, e.h_mm, e.d_mm) for e in ENCLOSURES],
+            [("Rittal AX 1281.000", 800, 1200, 400), ("Rittal VX 8005.000", 1000, 2000, 500), *[("Rittal VX 8806.000", 800, 2000, 600)] * 3],
+        )
+        d = design(load("CONV", "motor_inv", 2.2, 10), load("HTR", "heater", 6, 6), SAFETY)
+        bays = next(e.bays for e in ENCLOSURES if e.w_mm == d.panel_layout.enclosure_w_mm)
+        box = next(b for b in d.bom if b.category == "제어반 외함")
+        self.assertGreater(bays, 1)
+        self.assertEqual((box.quantity, d.power_summary.enclosure_part), (bays, f"Rittal VX 8806.000 × {bays}"))
+        joints = bay_joints(plate_size(d.panel_layout.enclosure_w_mm, 2000)[0])
+        self.assertEqual(joints, [750.0 + 800 * k for k in range(bays - 1)])
+        for c in d.panel_layout.components:
+            if c.zone != "TERMINAL":
+                self.assertFalse([j for j in joints if c.x_mm < j + 50 and c.x_mm + c.w_mm > j - 50], c.tag)
+        self.assertNotIn("LAY-005", rules(d, "ERROR"))
+        moved = Project(id="P-T", name="시험 제어반", loads=[load("CONV", "motor_inv", 2.2, 10), load("HTR", "heater", 6, 6), SAFETY], layout_overrides={"-Q0": {"x_mm": 700, "y_mm": 70}})
+        self.assertIn("LAY-005", rules(compute_full_design(moved, [], []), "ERROR"))
+
+    def test_cooling_unit_output_follows_the_ambient_temperature(self) -> None:
+        def cooling(heat_w: float, ambient: float) -> Any:
+            analysis, _, bom = _compute_iec60890_thermal(800, 1200, 400, "freestanding_all_open", ambient, 45.0, heat_w)
+            return analysis.cooling_mode, bom[2], bom[4], analysis.recommended_cooling_capacity_w
+
+        self.assertEqual(cooling(900, 35), ("PANEL_AC", "SK 3184.800", 1, 1000))
+        self.assertEqual(cooling(900, 50), ("PANEL_AC", "SK 3187.930", 1, 1700))
+        self.assertEqual(cooling(3000, 35), ("PANEL_AC", "SK 3187.930", 2, 5200))
+        self.assertEqual(cooling(450, 35)[:2], ("FILTER_FAN", "SK 3241.100"))
 
     def test_parts_without_a_type_name_no_manufacturer(self) -> None:
         d = design(load("M", "motor_dol", 2.2), load("S", "sensor_group", qty=4), SAFETY)

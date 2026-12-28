@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from backend.catalog import SPD_BY_PHASES
 from backend.models import LoadCalculationResult, PlateDevice, PlcModule
 
 POWER_LOAD_TYPES = ("motor_dol", "motor_inv", "servo", "heater")
@@ -28,20 +29,33 @@ class Enclosure:
     manufacturer: str
     part_number: str
     label: str
-    price_krw: int
+    unit_price_krw: int
+    protection: str
+    bays: int = 1  # enclosures of this part number standing side by side
 
 
+BAY_W = 800  # width of one bay of the bayed enclosures
+JOINT = 60.0  # plates of neighbouring bays end 50 mm before the joint; 10 mm more keeps devices off the plate edge
+
+# Sizes and protection as listed by Rittal; the price of the bay is the same for every number of bays.
 ENCLOSURES: list[Enclosure] = [
-    Enclosure(800, 1200, 400, "Rittal", "Rittal AX 1280.000", "800 × 1200 × 400 mm (벽부/자립형)", 620000),
-    Enclosure(1000, 1800, 500, "Rittal", "Rittal VX 8085.000", "1000 × 1800 × 500 mm (자립형 1면)", 1280000),
-    Enclosure(1600, 2000, 600, "Rittal", "Rittal VX 8606.000", "1600 × 2000 × 600 mm (자립형 2면)", 2350000),
-    Enclosure(2400, 2000, 600, "Rittal", "Rittal VX 연립 3면 (형번 지정 필요)", "2400 × 2000 × 600 mm (자립형 3면)", 3500000),
-    Enclosure(3200, 2000, 600, "Rittal", "Rittal VX 연립 4면 (형번 지정 필요)", "3200 × 2000 × 600 mm (자립형 4면)", 4650000),
+    Enclosure(800, 1200, 400, "Rittal", "Rittal AX 1281.000", "800 × 1200 × 400 mm (벽부/자립형)", 620000, "IP66"),
+    Enclosure(1000, 2000, 500, "Rittal", "Rittal VX 8005.000", "1000 × 2000 × 500 mm (자립형 1면)", 1280000, "IP55"),
+    Enclosure(1600, 2000, 600, "Rittal", "Rittal VX 8806.000", "1600 × 2000 × 600 mm (800폭 2면 연립)", 1175000, "IP55", 2),
+    Enclosure(2400, 2000, 600, "Rittal", "Rittal VX 8806.000", "2400 × 2000 × 600 mm (800폭 3면 연립)", 1175000, "IP55", 3),
+    Enclosure(3200, 2000, 600, "Rittal", "Rittal VX 8806.000", "3200 × 2000 × 600 mm (800폭 4면 연립)", 1175000, "IP55", 4),
 ]
 
 
 def plate_size(enc_w: int, enc_h: int) -> tuple[int, int]:
     return enc_w - 100, enc_h - 140
+
+
+def bay_joints(plate_w: int) -> list[float]:
+    """Plate coordinates of the joints between the bays; every bay has its own mounting plate."""
+    enc_w = plate_w + 100
+    bays = next((e.bays for e in ENCLOSURES if e.w_mm == enc_w), 1)
+    return [k * BAY_W - 50.0 for k in range(1, bays)]
 
 
 @dataclass
@@ -149,12 +163,13 @@ def build_device_rows(
     smps_part: str = "",
     smps_heat_w: float = 0.0,
     smps_a: float = 10.0,
+    phases: int = 3,
 ) -> dict[str, list[Device]]:
     """All plate-mounted devices grouped in the order they are placed from top to bottom."""
     w, h, d = breaker_outline(max(main_breaker_a, 101))
     power = [
         Device("-Q0", "Main MCCB", main_breaker_part, "POWER", w, h, d, round(2.5 + main_breaker_a * 0.06, 1)),
-        Device("-F0", "3P Surge Protector (SPD)", "VAL-MS 320/3+1", "POWER", 72, 95, 65, 1.0),
+        Device("-F0", f"{phases}P Surge Protector (SPD)", SPD_BY_PHASES[phases][0], "POWER", 72, 95, 65, 1.0),
     ]
     drives: list[Device] = []
     control = [Device("-G1", "DC 24V SMPS", smps_part, "CONTROL", 85 if smps_a <= 20 else 125, 130, 125, smps_heat_w, 40.0)]
@@ -246,6 +261,14 @@ def pack(
     unplaced: list[Device] = []
     ducts: list[float] = []
 
+    joints = bay_joints(plate_w)
+
+    def clear_of_joints(start: float, width: float) -> float:
+        for joint in joints:
+            if left + start < joint + JOINT and left + start + width > joint - JOINT:
+                start = joint + JOINT - left
+        return start
+
     shelves: list[list[Device]] = []
     for zone in ("POWER", "DRIVE", "CONTROL"):
         shelf: list[Device] = []
@@ -254,9 +277,10 @@ def pack(
             if dev.w > usable:
                 unplaced.append(dev)
                 continue
+            cur = clear_of_joints(cur, dev.w)
             if shelf and cur + dev.w > usable:
                 shelves.append(shelf)
-                shelf, cur = [], 0.0
+                shelf, cur = [], clear_of_joints(0.0, dev.w)
             dev.x = left + cur
             cur += dev.w + _spacing(dev)
             shelf.append(dev)
@@ -264,13 +288,16 @@ def pack(
             shelves.append(shelf)
 
     # Terminal strips: side by side when both fit in one row, otherwise stacked in tiers of full width.
-    half = (usable - 30.0) / 2.0
-    if x1_len <= half and x2_len <= half:
-        strips = [(left, half, 1), (left + half + 30.0, half, 1)]
+    # The rails are interrupted at every joint between two bays; with an even number of bays one joint is in the middle.
+    lost = 2 * JOINT * len(joints)
+    gap = 2 * JOINT if len(joints) % 2 else 30.0
+    half = (usable - gap) / 2.0
+    if max(x1_len, x2_len) <= half - 2 * JOINT * (len(joints) // 2):
+        strips = [(left, half, 1), (left + half + gap, half, 1)]
         terminal_rows = 1
     else:
-        t1 = max(1, -int(-x1_len // usable))
-        t2 = max(1, -int(-x2_len // usable))
+        t1 = max(1, -int(-x1_len // (usable - lost)))
+        t2 = max(1, -int(-x2_len // (usable - lost)))
         strips = [(left, usable, t1), (left, usable, t2)]
         terminal_rows = 2
     tier_h = 65.0

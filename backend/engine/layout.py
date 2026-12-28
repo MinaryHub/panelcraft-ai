@@ -16,7 +16,7 @@ from collections import defaultdict
 
 from backend.catalog import sq_to_awg
 from backend.engine.dxf import DxfDrawing
-from backend.engine.placement import build_device_rows, pack, plate_size, terminal_lengths
+from backend.engine.placement import JOINT, bay_joints, build_device_rows, pack, plate_size, terminal_lengths
 from backend.models import (
     LayoutComponent,
     LayoutIssue,
@@ -87,6 +87,17 @@ def _detect_layout_issues(
                     code="LAY-002",
                     targets=[c.tag],
                     message=f"Component {c.tag} exceeds mounting plate bounds ({plate_w}×{plate_h} mm).",
+                )
+            )
+        # Terminal strips are made of one rail per bay, everything else needs a single plate
+        if c.zone != "TERMINAL" and any(c.x_mm < j + JOINT - 10 and c.x_mm + c.w_mm > j - JOINT + 10 for j in bay_joints(plate_w)):
+            colliding_tags.add(c.tag)
+            issues.append(
+                LayoutIssue(
+                    severity="ERROR",
+                    code="LAY-005",
+                    targets=[c.tag],
+                    message=f"{c.tag}이(가) 연립 외함의 접합부에 걸쳐 있습니다. 한쪽 면의 중판 안으로 옮기세요.",
                 )
             )
 
@@ -292,6 +303,12 @@ def _render_layout_svg(
             f'font-size="8.5" fill="#475569" font-family="monospace">WIRE DUCT 50×60</text>'
         )
 
+    for joint in bay_joints(plate_w):
+        parts.append(
+            f'<rect x="{sx(plate_off_x + joint - 50):.1f}" y="{sy(plate_off_y):.1f}" width="{100 * scale:.1f}" height="{ph_px:.1f}" fill="#e2e8f0"/>'
+            f'<line x1="{sx(plate_off_x + joint):.1f}" y1="{sy(0):.1f}" x2="{sx(plate_off_x + joint):.1f}" y2="{sy(enc_h):.1f}" stroke="#1e293b" stroke-width="1.4"/>'
+        )
+
     for vx in (plate_off_x + 15, plate_off_x + plate_w - 55):
         parts.append(
             f'<rect x="{sx(vx):.1f}" y="{sy(plate_off_y + 25):.1f}" width="{40 * scale:.1f}" height="{(plate_h - 50) * scale:.1f}" '
@@ -423,6 +440,7 @@ def build_panel_layout(
         smps_part=summary.smps_selected_part,
         smps_heat_w=round(summary.total_dc24v_current_a * 24.0 * 0.14, 1),
         smps_a=summary.smps_capacity_a,
+        phases=summary.phases,
     )
     x1_len, x2_len = terminal_lengths(calcs, sum(m.used_channels for m in plc_modules))
     placed, duct_ys, unplaced = pack(rows, plate_w, plate_h, x1_len, x2_len)
@@ -491,7 +509,11 @@ def export_layout_dxf(project: Project, layout: PanelLayout, status: str = "") -
     dwg.rect(0, 0, layout.enclosure_w_mm, layout.enclosure_h_mm, "ENCLOSURE")
     off_x = (layout.enclosure_w_mm - layout.plate_w_mm) / 2.0
     off_y = (layout.enclosure_h_mm - layout.plate_h_mm) / 2.0
-    dwg.rect(off_x, off_y, layout.plate_w_mm, layout.plate_h_mm, "MOUNTING_PLATE")
+    joints = [off_x + j for j in bay_joints(layout.plate_w_mm)]
+    for start, end in zip([off_x, *(j + 50 for j in joints)], [*(j - 50 for j in joints), off_x + layout.plate_w_mm]):
+        dwg.rect(start, off_y, end - start, layout.plate_h_mm, "MOUNTING_PLATE")
+    for j in joints:
+        dwg.line(j, 0, j, layout.enclosure_h_mm, "ENCLOSURE")
     dwg.text(
         off_x + 20, eh - 35,
         f"PANELCRAFT 2D LAYOUT - {project.id} {project.name} "

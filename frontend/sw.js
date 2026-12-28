@@ -16,6 +16,7 @@ const SHELL_ASSETS = [
   "/js/components/layoutView.js",
   "/js/components/libraryView.js",
   "/js/components/loadTable.js",
+  "/js/components/projectDialogs.js",
   "/js/components/revisionView.js",
   "/js/components/schematicView.js",
   "/js/components/verifyView.js",

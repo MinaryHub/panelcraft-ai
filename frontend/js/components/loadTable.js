@@ -118,7 +118,7 @@ function conditions(project) {
   );
 }
 
-export async function renderLoadsView(container, design, { onUpdateProject, onReload, onSpec, showToast, showNotice }) {
+export async function renderLoadsView(container, design, { onUpdateProject, onReload, onSpec, saveFirst, showToast, showNotice }) {
   const { project, load_calculations } = design;
   const { loads, settings } = project;
   const calcOf = new Map(load_calculations.map((c) => [c.unit_id, c]));
@@ -340,6 +340,7 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
   });
 
   on("[data-apply-macro]", "click", async (btn) => {
+    if (!(await saveFirst())) return;
     try {
       await onReload(await api.applyMacro(project.id, btn.dataset.applyMacro));
       showToast(tr("Circuit added. Check its values.", "회로를 추가했습니다. 값을 확인하세요."));
@@ -351,6 +352,7 @@ export async function renderLoadsView(container, design, { onUpdateProject, onRe
   on('[data-act="spec"]', "click", onSpec);
 
   on('[data-act="import"]', "click", async () => {
+    if (!(await saveFirst())) return;
     const res = await askForm({
       title: tr("Import a load list", "부하표 가져오기"),
       extra: html`<a href="${api.templateUrl("loads_csv")}">${tr("Download the template (.csv)", "양식 내려받기 (.csv)")}</a>`,

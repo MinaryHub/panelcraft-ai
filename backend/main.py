@@ -92,6 +92,7 @@ from backend.models import (
     CustomEplanMacroRequest,
     ImportCatalogResponse,
     ImportLoadsResponse,
+    OpenProjectFileResponse,
     InterlockRequest,
     InterlockResponse,
     LayoutPositionsUpdateRequest,
@@ -112,6 +113,7 @@ from backend.models import (
     UserPublic,
     UserUpdateRequest,
 )
+from backend.project_file import SUFFIX, ProjectFileError, missing_company_parts, read_project_file, write_project_file
 from backend.storage import (
     ConflictError,
     clear_custom_catalog,
@@ -185,6 +187,11 @@ CurrentUser = Annotated[Optional[dict], Depends(get_current_user)]
 @app.exception_handler(ImportFileError)
 async def _on_bad_file(_: Request, exc: ImportFileError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(ProjectFileError)
+async def _on_bad_project_file(_: Request, exc: ProjectFileError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
 @app.exception_handler(ConflictError)
@@ -287,14 +294,17 @@ def compute_full_design(
 
     # Inject duct-routed Panel Internal Wiring directly into BOM (unit = M)
     for w in panel_layout.wire_length_summary:
-        wire_std = f"UL 1015 {w.wire_awg} ({w.wire_sq} SQ)" if project.settings.standard_profile == "UL 508A" else f"HIV {w.wire_sq} SQ ({w.wire_awg})"
+        if project.settings.standard_profile == "UL 508A":
+            wire_part, wire_std = f"UL1015 {w.wire_awg}", f"UL 1015 기기 배선용 전선 {w.wire_awg} ({w.wire_sq} SQ)"
+        else:
+            wire_part, wire_std = f"KIV-{w.wire_sq}SQ", f"기기 배선용 유연 전선 KIV {w.wire_sq} SQ ({w.wire_awg})"
         bom.append(
             BomItem(
                 line_no=next_line,
                 category="판넬 내부 배선 (Panel Wire)",
                 iec_tags=["-W_INT"],
-                manufacturer="LS Cable / KIV",
-                part_number=f"KIV-{w.wire_sq}SQ",
+                manufacturer="-",
+                part_number=wire_part,
                 spec=f"{wire_std} — {w.purpose} ({w.route_count} routes, duct-routed)",
                 quantity=int(w.total_length_m),
                 unit="M",
@@ -683,14 +693,15 @@ def api_get_computed_design(project_id: str, user: CurrentUser = None) -> Comput
 
 
 @app.post("/api/projects", response_model=ComputedDesign)
-def api_save_and_compute_project(project: Project, user: CurrentUser = None) -> ComputedDesign:
+def api_save_and_compute_project(project: Project, create: bool = False, user: CurrentUser = None) -> ComputedDesign:
+    """Save a project. With create=true it has to be a new one: an existing project is never overwritten."""
     actor = enforce_permission(user, "edit_project")
-    _check_id(project.id, "프로젝트 ID")
+    _check_id(project.id, "프로젝트 번호")
     _check_project_size(project)
-    stored = get_project(project.id)
+    stored = None if create else get_project(project.id)
     if stored:
         if not can_access_tenant(user, stored.tenant_id):
-            raise HTTPException(status_code=409, detail="이미 사용 중인 프로젝트 ID입니다. 다른 ID를 쓰세요.")
+            raise HTTPException(status_code=409, detail="이미 사용 중인 프로젝트 번호입니다. 다른 번호를 쓰세요.")
         project.tenant_id = stored.tenant_id
         # A client that sends back the version it loaded gets a conflict instead of overwriting newer work
         seen = project.updated_at if "updated_at" in project.model_fields_set else stored.updated_at
@@ -699,9 +710,49 @@ def api_save_and_compute_project(project: Project, user: CurrentUser = None) -> 
         enforce_tenant(user, project.tenant_id)
         if not get_tenant(project.tenant_id):
             raise HTTPException(status_code=422, detail="존재하지 않는 조직입니다.")
-        saved = save_project(project)
+        saved = save_project(project, create=create)
     record_audit_log(saved.tenant_id, saved.id, "PROJECT_SAVED", f"Updated '{saved.name}' ({len(saved.loads)} loads, {saved.settings.preferred_vendor}/{saved.settings.plc_vendor})", actor=actor)
     return compute_full_design(saved)
+
+
+@app.post("/api/projects/open", response_model=OpenProjectFileResponse)
+def api_open_project_file(
+    file: UploadFile = File(...),
+    tenant_id: str = Form(...),
+    mode: str = Form("new"),
+    user: CurrentUser = None,
+) -> OpenProjectFileResponse:
+    """Open a saved project file in this organization: as a project of its own, or in place of the one with its number."""
+    actor = enforce_permission(user, "edit_project")
+    enforce_tenant(user, tenant_id)
+    if not get_tenant(tenant_id):
+        raise HTTPException(status_code=422, detail="존재하지 않는 조직입니다.")
+    if mode not in ("new", "replace"):
+        raise HTTPException(status_code=422, detail="mode는 new 또는 replace 여야 합니다.")
+    content = read_project_file(security.read_upload(file))
+    prj, number = content.project, content.project.id
+    prj.tenant_id = tenant_id
+    _check_id(number, "프로젝트 번호")
+    _check_project_size(prj)
+    warnings: list[str] = []
+    if mode == "replace":
+        stored = _load_project(number, user)
+        if stored.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        saved = save_project(prj, expected_updated_at=stored.updated_at)
+    else:
+        suffix = 1
+        while get_project(prj.id):
+            suffix += 1
+            prj.id = f"{number[:58]}-{suffix}"
+        saved = save_project(prj, create=True)
+        if saved.id != number:
+            warnings.append(f"번호 {number}는 이미 사용 중이어서 {saved.id}로 열었습니다.")
+    missing = missing_company_parts(content, list_custom_catalog(tenant_id=tenant_id))
+    if missing:
+        warnings.append(f"이 조직의 부품 DB에 없는 사내 부품이라 다른 부품으로 계산했습니다: {', '.join(missing[:20])}")
+    record_audit_log(tenant_id, saved.id, "PROJECT_OPENED", f"Opened '{saved.name}' from a project file ({mode}, {len(saved.loads)} loads)", actor=actor)
+    return OpenProjectFileResponse(warnings=warnings, design=compute_full_design(saved))
 
 
 @app.post("/api/projects/{project_id}/layout/positions", response_model=ComputedDesign)
@@ -1154,6 +1205,8 @@ def api_export(
         "plcopen_xml": (export_plcopen_xml, xml, "PLCopen.xml"),
         "fat_md": (export_fat_checklist_md, "text/markdown; charset=utf-8", "FAT_Checklist.md"),
     }
+    if fmt == "project":
+        return _file_response(write_project_file(design.project, design.bom, get_app_version()), "application/json", f"{stem}{SUFFIX}")
     if fmt in ("dossier_html", "package_zip"):
         wanted = {b.photo_id for b in design.bom if b.photo_id}
         photos = {pid: (found[0].media_type, found[1]) for pid in wanted if (found := read_part_photo(pid, tenant_id=prj.tenant_id))}

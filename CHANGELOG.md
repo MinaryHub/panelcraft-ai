@@ -3,7 +3,16 @@
 All notable changes to **PanelCraft AI** are documented in this file.
 
 ## [0.10.0] - 2026-12-25
-The user interface was rebuilt to be simpler, the parts list shows product photos, and the built-in part numbers were corrected. **Recalculate existing designs before ordering**: parts, breaking capacities, prices and warnings can change.
+The user interface was rebuilt to be simpler, projects can be created, opened and saved from the top bar and as files, the parts list shows product photos, and the built-in part numbers were corrected. **Recalculate existing designs before ordering**: parts, enclosure, cooling, breaking capacities, prices and warnings can change.
+### Added — projects
+- **New**, **Open** and **Save** buttons in the top bar. Open lists the saved projects with a search field; Save (`Ctrl+S`) also stores a value that is still being typed. Changes are still saved automatically.
+- **Save as another project** copies the open project under a new number. Its revisions are not copied.
+- **Save to a file** and **Open a file** (`*.panelcraft.json`): design conditions, loads and moved devices. Revisions, photos, prices and the company parts database are not in the file. If the number is already in use, the file opens as a separate project or, if you choose so, replaces the saved one. Company parts that are missing here are named.
+- The project that was open last opens again at the next start.
+### Fixed — projects
+- When the server cannot be reached, the typed values stay on the screen, the state shows `Not saved`, and they are saved as soon as it works again. Before, the change was lost. The app asks before unsaved changes are discarded, also when the window is closed.
+- If somebody else saved the project meanwhile, you can keep your unsaved version as a separate project.
+- A new project can no longer overwrite one that has the same number.
 ### Changed — built-in part numbers
 Most breaker and drive numbers, and some contactor and PLC numbers, were generated from a pattern and did not exist or belonged to another rating. They are now written out one by one from the manufacturers' catalogues, with the rating printed there.
 - **Breakers**: all six ranges replaced (LS Metasol ABS, Schneider ComPacT NSX, Siemens 3VA, Mitsubishi NF-SV/SW, ABB Tmax XT, Fuji G-TWIN). Omron makes no moulded-case breakers, so LS Electric ones are listed under their own name.
@@ -13,6 +22,14 @@ Most breaker and drive numbers, and some contactor and PLC numbers, were generat
 - **Nothing is selected beyond what is listed**: the BOM shows `미선정`. This includes ABB servo drives, which ABB rates in amperes only.
 - **PLC**: Beckhoff CX5240 and Omron NX102 have no power supply module; their 24 V DC input is now part of the 24 V load. Slot and wire numbers of these two start one lower. Omron analog input is `NX-AD3208` (4-20 mA), LS analog output is `XGF-DV4S` (voltage).
 - Control transformers and circuit protectors no longer show an invented type or a manufacturer; the BOM asks for both.
+- **Enclosures**: the number for 800×1200×400 belongs to another depth (now `AX 1281.000`), and there is no single VX of 1600, 2400 or 3200 mm. These are now 2 to 4 bays `VX 8806.000` (800×2000×600), counted as such. The second size is `VX 8005.000`, 1000×2000×500. Side panels and baying kit are a line of their own. The BOM states IP66 or IP55 as listed.
+- **Layout of several bays**: every bay has its own mounting plate. Devices are no longer placed across the joint, `LAY-005` reports devices that were moved onto it, and both drawings show it.
+- **Cooling**: the outputs of the cooling units were wrong, some too high. They now depend on the ambient temperature (Blue e+ `SK 3179.800`, `3184.800`, `3185.830`, `3187.930`, listed at 35 °C and 50 °C). Filter fans have the 60 Hz air flow with their outlet filter. The supply circuit of a cooling unit or fan is not part of the design; the BOM says so for cooling units.
+- **Surge protection**: `VAL-MS 320/3+0` for three phases without neutral and `320/1+1` for single phase, instead of `3+1` for everything.
+- **Safety relays**: Schneider `XPSUAF13AP` (the one before is for enabling switches) and ABB `Sentry SSR10` (`BSR23` is only an expansion relay).
+- **Overload relays** have a real type whose range contains the motor current, and the BOM lists the setting of every relay. Where no confirmed range fits, the series is shown with the setting.
+- `PLC-RSC-24DC/21` was listed as a surge suppressor but is a relay module; the BOM now asks for a flyback diode. The interposing relay line names its socket.
+- New line for the base, chassis, connectors and memory card a PLC needs besides its modules. Panel wire lines no longer mix KIV, HIV and UL 1015.
 - Prices, lead times and heat losses are still estimates.
 ### Added
 - **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.
@@ -20,7 +37,7 @@ Most breaker and drive numbers, and some contactor and PLC numbers, were generat
 - The photos belong to the manufacturers and are not part of the program; your server fetches them on request. A part without a photo shows an empty field, never a picture of a different kind of product.
 - Released revisions keep the photos they were released with, even if a photo is replaced or deleted later.
 ### Changed
-- The top bar has one line: project, new project, save state, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.
+- The top bar has one line: project, new, open, save, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.
 - The left menu shows the work as **seven numbered steps**, and every step has a button to the next one.
 - Step 1 starts with the load list. Design conditions are one line that opens on demand, and every way to add a load is behind one button. An empty project asks how to start: specification, Excel file or by hand.
 - Each step shows its main result first. Selectivity, heat, formulas, wires, positions, terminals and the change log are folded sections with a one-line summary.

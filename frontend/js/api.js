@@ -1,5 +1,7 @@
 /** REST API client for PanelCraft AI backend (with JWT Auth & RBAC support) */
 
+import { tr } from "./i18n.js";
+
 const TOKEN_KEY = "panelcraft_jwt";
 
 export function getAuthToken() {
@@ -60,7 +62,14 @@ async function send(url, options = {}) {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(options.headers || {}),
   };
-  const res = await fetch(getServerUrl() + url, { ...options, headers });
+  let res;
+  try {
+    res = await fetch(getServerUrl() + url, { ...options, headers });
+  } catch {
+    const err = new Error(tr("The server cannot be reached. Check the connection.", "서버에 연결할 수 없습니다. 연결 상태를 확인하세요."));
+    err.offline = true;
+    throw err;
+  }
   if (!res.ok) {
     const err = new Error(errorText(res.status, await res.text()));
     err.status = res.status;
@@ -171,6 +180,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(project),
     }),
+  /** Like saveProject, but refused when the number is already in use. */
+  createProject: (project) => request("/api/projects?create=true", { method: "POST", body: JSON.stringify(project) }),
+  /** mode: "new" keeps a project that has the same number, "replace" overwrites it */
+  openProjectFile: (file, tenantId, mode) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("tenant_id", tenantId);
+    fd.append("mode", mode);
+    return request("/api/projects/open", { method: "POST", body: fd });
+  },
   deleteProject: (projectId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }),
 

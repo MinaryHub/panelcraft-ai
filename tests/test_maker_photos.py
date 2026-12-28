@@ -30,7 +30,7 @@ class AddressTableTest(unittest.TestCase):
     def test_exact_photos_are_for_one_part_number_only(self) -> None:
         for p in MAKER_PHOTOS:
             if not p.shows:
-                self.assertIsNone(re.search(r"\\[dw]|\(|\[|\+|\*", p.parts), p.parts)
+                self.assertIsNone(re.search(r"\\[dw]|(?<!\\)[(\[+*]", p.parts), p.parts)
 
     def test_series_limits(self) -> None:
         def shows(maker: str, part: str) -> str | None:
@@ -39,12 +39,15 @@ class AddressTableTest(unittest.TestCase):
 
         self.assertEqual(shows("ls electric", " xgi-cpuun "), "")
         self.assertEqual(shows("LS Electric", "ABS53c/30"), "Metasol MCCB")
-        self.assertEqual(shows("Schneider Electric", "TeSys LRD (설정 30.5A)"), "LRD16")
-        self.assertEqual(shows("Schneider Electric", "TeSys LRD (설정 44.7A)"), "LRD3322")
+        self.assertEqual(shows("Schneider Electric", "LRD22"), "LRD16")
+        self.assertEqual(shows("Schneider Electric", "LRD3359"), "LRD3322")
+        self.assertEqual(shows("LS Electric", "MT-32/3K 4~6A"), "Metasol MT")
+        self.assertEqual(shows("Rittal", "Rittal VX 8806.000"), "")
+        self.assertEqual(shows("Rittal", "Rittal VX 8005.000"), "VX25")
         self.assertEqual(shows("Omron", "J7KN-40 24D"), "J7KN-24")
         # No such product, no picture of it, another maker, another kind of product: no picture
         for maker, part in (
-            ("Omron", "J7TKN (설정 15.2A)"), ("Omron", "J7KN-50 24D"), ("Omron", "3G3MX2-A40220-E"),
+            ("Omron", "J7TKN-B-14"), ("Schneider Electric", "LRD340"), ("Schneider Electric", "TeSys LRD (설정 72.0A)"), ("Omron", "J7KN-50 24D"), ("Omron", "3G3MX2-A40220-E"),
             ("Schneider Electric", "ATV320U0220N4C"), ("Mitsubishi Electric", "NF400-SW 3P 300A"),
             ("Siemens", "XGI-CPUUN"), ("LS Electric", "XGI-D24A"), ("LS Electric", "XGI-CPUUN-2"),
         ):

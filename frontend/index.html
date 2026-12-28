@@ -15,14 +15,26 @@
   <div class="app-shell">
     <header class="topbar">
       <img class="brand-icon" src="/icons/icon-64.png" alt="PanelCraft AI" width="32" height="32" />
-      <select id="projectSelect" class="project-select" aria-label="Project"></select>
-      <div class="menu-wrap">
-        <button class="btn btn-secondary" type="button" data-menu="newMenu" id="btnNewMenu" aria-expanded="false" data-i18n="btnNew">+ New project</button>
-        <div id="newMenu" class="dropdown-menu align-left" hidden>
-          <button id="btnOpenCopilot" type="button"><strong data-i18n="newFromSpec"></strong><small data-i18n="newFromSpecSub"></small></button>
-          <button id="btnNewProject" type="button"><strong data-i18n="newEmpty"></strong><small data-i18n="newEmptySub"></small></button>
+      <h1 id="projectTitle" class="project-title" hidden></h1>
+      <div class="btn-row">
+        <div class="menu-wrap" id="newMenuWrap">
+          <button class="btn btn-secondary" type="button" data-menu="newMenu" id="btnNewMenu" aria-expanded="false" data-i18n="btnNew">New ▾</button>
+          <div id="newMenu" class="dropdown-menu align-left" hidden>
+            <button id="btnNewProject" type="button"><strong data-i18n="newEmpty"></strong><small data-i18n="newEmptySub"></small></button>
+            <button id="btnOpenCopilot" type="button"><strong data-i18n="newFromSpec"></strong><small data-i18n="newFromSpecSub"></small></button>
+          </div>
+        </div>
+        <button class="btn btn-secondary" type="button" id="btnOpenProject" data-i18n="btnOpen">Open</button>
+        <div class="menu-wrap split-btn" id="saveButtons">
+          <button class="btn btn-secondary" type="button" id="btnSaveProject" title="Ctrl+S" data-i18n="btnSave">Save</button>
+          <button class="btn btn-secondary" type="button" data-menu="saveMenu" id="btnSaveMenu" aria-expanded="false" aria-label="Save as">▾</button>
+          <div id="saveMenu" class="dropdown-menu align-left" hidden>
+            <button id="btnSaveAs" type="button"><strong data-i18n="saveAs"></strong><small data-i18n="saveAsSub"></small></button>
+            <a data-export="project" href="#"><strong data-i18n="saveFile"></strong><small data-i18n="saveFileSub"></small></a>
+          </div>
         </div>
       </div>
+      <input id="projectFile" type="file" accept=".json,application/json" hidden />
       <span class="save-state" role="status"><span class="status-dot" id="syncDot"></span><span id="syncText"></span></span>
 
       <div class="topbar-right">

@@ -274,6 +274,52 @@ class SharedServerTest(unittest.TestCase):
         self.assertEqual(status, 409, body)
         self.assertEqual(self.call("GET", "/api/projects/PRJ-A2/design")[1]["project"]["name"], "동료가 수정")
 
+    def test_new_project_never_overwrites_one(self) -> None:
+        first = project("PRJ-N1", self.org_a)
+        self.assertEqual(self.call("POST", "/api/projects?create=true", first)[0], 200)
+        for who, org in ((("designer", "a"), self.org_a), (("designer", "b"), self.org_b)):
+            status, body = self.call("POST", "/api/projects?create=true", project("PRJ-N1", org, name="덮어쓰기"), who)
+            self.assertEqual((status, "이미 사용 중" in body["detail"]), (409, True))
+        self.assertEqual(self.call("GET", "/api/projects/PRJ-N1/design")[1]["project"]["name"], "현장 A 제어반")
+
+    def test_save_to_a_file_and_open_it(self) -> None:
+        self.call("POST", "/api/projects", project("PRJ-F1", self.org_a, name="파일 시험", layout_overrides={"-Q0": {"x_mm": 90, "y_mm": 70}}))
+        status, content = self.call("GET", "/api/projects/PRJ-F1/export/project")
+        self.assertEqual(status, 200)
+        self.assertIn('filename="PRJ-F1.panelcraft.json"', self.srv.last_headers["content-disposition"])
+        data = json.dumps(content).encode()
+
+        def open_file(raw: bytes = data, who: tuple[str, str] = ("designer", "a"), org: str = "", **fields: str) -> tuple[int, Any]:
+            return self.srv.upload("/api/projects/open", "x.panelcraft.json", raw, self.tokens[who], tenant_id=org or self.org_a, **fields)
+
+        # The number is taken: opened beside the original, which stays as it is
+        status, copy = open_file()
+        self.assertEqual((status, copy["design"]["project"]["id"]), (200, "PRJ-F1-2"), copy)
+        self.assertIn("PRJ-F1-2", copy["warnings"][0])
+        self.assertEqual(copy["design"]["project"]["layout_overrides"], {"-Q0": {"x_mm": 90, "y_mm": 70}})
+        # In place of the changed original
+        self.call("POST", "/api/projects", project("PRJ-F1", self.org_a, name="바뀐 이름", loads=[]))
+        status, body = open_file(mode="replace")
+        self.assertEqual((status, body["warnings"]), (200, []))
+        back = self.call("GET", "/api/projects/PRJ-F1/design")[1]["project"]
+        self.assertEqual((back["name"], len(back["loads"])), ("파일 시험", 2))
+        # Another organization gets a project of its own and cannot reach this one with the file
+        b = ("designer", "b")
+        self.assertEqual(open_file(who=b, org=self.org_b, mode="replace")[0], 404)
+        status, body = open_file(who=b, org=self.org_b)
+        self.assertEqual((status, body["design"]["project"]["tenant_id"]), (200, self.org_b))
+        self.assertEqual(open_file(who=b)[0], 403)
+        # An organization or a version written into the file has no effect
+        forged = json.dumps({**content, "project": {**content["project"], "id": "PRJ-F9", "tenant_id": self.org_b, "updated_at": "2001-01-01"}}).encode()
+        opened = open_file(forged)[1]["design"]["project"]
+        self.assertEqual((opened["id"], opened["tenant_id"], opened["updated_at"][:4] > "2001"), ("PRJ-F9", self.org_a, True))
+        # Refused: no permission to edit, not a project file, a number that is no file name, too much
+        self.assertEqual(open_file(who=("viewer", "a"))[0], 403)
+        self.assertEqual(open_file(b"tag,name\n")[0], 422)
+        for change in ({"id": "../../etc"}, {"loads": content["project"]["loads"] * 5000}):
+            self.assertEqual(open_file(json.dumps({**content, "project": {**content["project"], **change}}).encode())[0], 422)
+        self.assertEqual(open_file(mode="other")[0], 422)
+
     def test_release_workflow(self) -> None:
         reviewer = ("reviewer", "a")
         self.call("POST", "/api/projects", project("PRJ-A3", self.org_a))

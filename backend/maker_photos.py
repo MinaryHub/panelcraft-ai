@@ -48,6 +48,7 @@ _BK = "https://www.beckhoff.com/en-en/products/"
 _RT_IMG = "https://www.rittal.com/imf/x640/"
 _RT = "https://www.rittal.com/com-en/products/"
 _RT_FAN = "PG20231215KLI101/PG20231215KLI102/PG20240718KLI001/PRO0299"
+_RT_COOLER_S = "deep/{}"
 _RT_COOLER = "PG20231215KLI101/PG20231215KLI103/PRO44840"
 
 MAKER_PHOTOS = tuple(
@@ -55,7 +56,7 @@ MAKER_PHOTOS = tuple(
     for row in (
         ("LS Electric", r"ABS\d+c/\d+", "Metasol MCCB", f"{_LS}/asset/img/Metasol%20MCCB.png", f"{_LS}/IEC/product/mccb_metasol.do"),
         ("LS Electric", r"MC-\d+[ab] DC24V", "Metasol MC", f"{_LS}/asset/img/MC.png", f"{_LS}/IEC/product/mc.do"),
-        ("LS Electric", r"Metasol MT \(.+\)", "Metasol MT", f"{_LS}/asset/img/TOR.jpg", f"{_LS}/IEC/product/tor.do"),
+        ("LS Electric", r"(Metasol MT|MT-\d+/3K) .+", "Metasol MT", f"{_LS}/asset/img/TOR.jpg", f"{_LS}/IEC/product/tor.do"),
         ("LS Electric", r"LSLV\d{4}G100-\w+", "G100", f"{_LS_IMG}16821354453260", f"{_LS_PAGE}597"),
         ("LS Electric", r"L7NH[AB]\d{3}U", "L7NH", f"{_LS_IMG}16796370677200", f"{_LS_PAGE}583"),
         ("LS Electric", r"XGI-CPUUN", "", f"{_LS_IMG}16347848286670", f"{_LS_PAGE}440"),
@@ -63,7 +64,7 @@ MAKER_PHOTOS = tuple(
         ("LS Electric", r"XGF-DV4S", "XGF-DV4A", f"{_LS_IMG}16795581182560", f"{_LS_PAGE}448"),
         ("Mitsubishi Electric", r"NF(125|250)-SV 3P \d+A", "NF125-CV", f"{_ME}lvd/lvcb/items/mccb/img/mccb.jpg", f"{_ME}lvd/lvcb/items/mccb/index.html"),
         ("Mitsubishi Electric", r"SD-T\d+ DC24V", "S-T32 (AC coil)", f"{_ME}lvd/lvsw/items/lvmc/img/s_t32.png", f"{_ME}lvd/lvsw/items/lvmc/index.html"),
-        ("Mitsubishi Electric", r"TH-T \(.+\)", "TH-T25KP", f"{_ME}lvd/lvsw/items/thr/img/th-t25kp.png", f"{_ME}lvd/lvsw/items/thr/index.html"),
+        ("Mitsubishi Electric", r"TH-T(\d+KP)? .+", "TH-T25KP", f"{_ME}lvd/lvsw/items/thr/img/th-t25kp.png", f"{_ME}lvd/lvsw/items/thr/index.html"),
         ("Mitsubishi Electric", r"FR-E840-[\d.]+K-1", "FR-E800", f"{_ME}drv/inv/img/thumbnail_e800.jpg", f"{_ME}drv/inv/items/fr_e/index.html"),
         ("Mitsubishi Electric", r"MR-J5-\d+G", "MR-J5", f"{_ME}drv/servo/items/assets/img/mr_j5_lineup_1.png", f"{_ME}drv/servo/items/mr_j5/index.html"),
         ("Mitsubishi Electric", r"R04CPU", "R120CPU", f"{_ME}cnt/plcr/pmerit/cpu/img/pho_cpu01.jpg", f"{_ME}cnt/plcr/pmerit/cpu/index.html"),
@@ -74,13 +75,13 @@ MAKER_PHOTOS = tuple(
         ("Mitsubishi Electric", r"RY41NT2P", "RY42NT2P", f"{_ME}cnt/plcr/pmerit/io/img/pho_io09.jpg", f"{_ME}cnt/plcr/pmerit/io/index.html"),
         ("Omron", r"S8VK-G24024", "", _OM_IMG.format("S8VK-G24024"), f"{_OM}S8VK-G24024"),
         ("Omron", r"S8VK-G12024", "", _OM_IMG.format("S8VK-G12024"), f"{_OM}S8VK-G12024"),
-        ("Omron", r"G2R-1-SN DC24V", "", _OM_IMG.format("G2R-1-SN-xDC"), f"{_OM}G2R-1-SN-24VDC-S"),
+        ("Omron", r"G2R-1-SN DC24\(S\)", "", _OM_IMG.format("G2R-1-SN-xDC"), f"{_OM}G2R-1-SN-24VDC-S"),
         ("Omron", r"NX-ID5442", "", _OM_IMG.format("NX-ID5442"), f"{_OM}NX-ID5442"),
         ("Omron", r"NX-OD5256", "", _OM_IMG.format("NX-OD5256"), f"{_OM}NX-OD5256"),
         ("Omron", r"NX-AD3208", "", _OM_IMG.format("NX-AD3208"), f"{_OM}NX-AD3208"),
         ("Omron", r"NX102-1000", "NX102-1200", _OM_IMG.format("NX102-1200"), f"{_OM}NX102-1000"),
         ("Omron", r"R88D-1SN\d+H-ECT", "R88D-1SN04H-ECT", _OM_IMG.format("R88D-1SN04H-ECT"), f"{_OM}R88D-1SN04H-ECT"),
-        ("Omron", r"G9SE-201 DC24V", "G9SE", _OM_IMG.format("g9se_product_prod"), f"{_OM}g9se"),
+        ("Omron", r"G9SE-201 DC24", "G9SE", _OM_IMG.format("g9se_product_prod"), f"{_OM}g9se"),
         ("Omron", r"J7KN-18D-10 24D", "", _OM_IMG.format("J7KN-18D-10"), f"{_OM}J7KN-18D-10-24D"),
         ("Omron", r"J7KN-10D-10 24D", "J7KN-18D-10", _OM_IMG.format("J7KN-18D-10"), f"{_OM}j7kn"),
         ("Omron", r"J7KN-(32|40) 24D", "J7KN-24", _OM_IMG.format("j7kn-24_230_prod"), f"{_OM}j7kn"),
@@ -89,12 +90,12 @@ MAKER_PHOTOS = tuple(
             ("Schneider Electric", part, "", _SE_IMG.format(f"{part}_Image"), f"{_SE}{part}/")
             for part in ("LC1D09BD", "LC1D18BD", "LC1D32BD", "LC1D50ABD", "LC1D80BD", "LC1D150BD")
         ),
-        ("Schneider Electric", r"XPSUS12AP", "", _SE_IMG.format("XPSUS12AP_main"), f"{_SE}XPSUS12AP/"),
+        ("Schneider Electric", r"XPSUAF13AP", "", _SE_IMG.format("XPSUAF13AP_main"), f"{_SE}XPSUAF13AP/"),
         ("Schneider Electric", r"C1[06]F3TM\d+", "ComPact NSX100F", _SE_IMG.format("ODAPB103191-bis"), f"{_SE}LV429630/"),
         ("Schneider Electric", r"C25F3TM\d+", "ComPacT NSX250", _SE_IMG.format("C25W3TM250-image"), f"{_SE}C25F3TM250/"),
         ("Schneider Electric", r"C40F3TM\d+", "ComPacT NSX400", _SE_IMG.format("C40F3TM400_Image"), f"{_SE}C40F3TM400/"),
-        ("Schneider Electric", r"TeSys LRD \(설정 (([12]?\d|3[0-7])(\.\d+)?|38(\.0)?)A\)", "LRD16", _SE_IMG.format("LRD16_IoP-Default"), f"{_SE}LRD16/"),
-        ("Schneider Electric", r"TeSys LRD \(설정 (\d\d|10[0-3])(\.\d+)?A\)", "LRD3322", _SE_IMG.format("LRD3322_Image"), f"{_SE}LRD3322/"),
+        ("Schneider Electric", r"LRD(0[1-8]|1[0246]|2[12]|32|35)", "LRD16", _SE_IMG.format("LRD16_IoP-Default"), f"{_SE}LRD16/"),
+        ("Schneider Electric", r"LRD33\d\d", "LRD3322", _SE_IMG.format("LRD3322_Image"), f"{_SE}LRD3322/"),
         ("Schneider Electric", r"ATV320U\d\dN4C", "ATV320U04N4C", _SE_IMG.format("ATV320U04N4C_front"), f"{_SE}ATV320U15N4C/"),
         ("Schneider Electric", r"ATV320U\d\dN4B", "ATV320 N4B", _SE_IMG.format("ATV320U_IoP_N4B_Front"), "https://www.se.com/uk/en/product/ATV320U75N4B/"),
         ("Schneider Electric", r"ATV320D1\dN4B", "ATV320 N4B", _SE_IMG.format("ATV320D_IoP_N4B_front"), "https://www.se.com/uk/en/product/ATV320D15N4B/"),
@@ -107,13 +108,16 @@ MAKER_PHOTOS = tuple(
         ("Beckhoff", r"EL2809", "", f"{_BK_IMG}el2809__web_preview.png", f"{_BK}i-o/ethercat-terminals/el-ed2xxx-digital-output/el2809.html"),
         ("Beckhoff", r"EL3054", "", f"{_BK_IMG}el3054_es3054__web_preview.png", f"{_BK}i-o/ethercat-terminals/el-ed3xxx-analog-input/el3054.html"),
         ("Beckhoff", r"EL4004", "", f"{_BK_IMG}el4004_es4004__web_preview.png", f"{_BK}i-o/ethercat-terminals/el-ed4xxx-analog-output/el4004.html"),
+        ("Rittal", r"Rittal VX 8806\.000", "", f"{_RT_IMG}78_815/", f"{_RT}PG20231215SCH101/PG20240111SCH301/PRO70035?variantId=8806000"),
         ("Rittal", r"Rittal VX 8\d{3}\.\d{3}", "VX25", f"{_RT_IMG}2_56179/", f"{_RT}PG20231215SCH101/PG20240111SCH301/PRO70035?variantId=8606000"),
+        ("Rittal", r"Rittal AX 1281\.000", "", f"{_RT_IMG}78_2105/", f"{_RT}PG20231215SCH101/PG20231512SCH301/PRO70743?variantId=1281000"),
         ("Rittal", r"Rittal AX 1\d{3}\.\d{3}", "AX", f"{_RT_IMG}78_2068/", f"{_RT}PG20231215SCH101/PG20231512SCH301/PRO70743?variantId=1280000"),
         # Rittal shows a different picture for each of these order numbers
         *(
-            ("Rittal", rf"SK {number[:4]}\.{number[4:]}", "", f"{_RT_IMG}{image}/", f"{_RT}{group}?variantId={number}")
+            ("Rittal", rf"SK {number[:4]}\.{number[4:]}", "", f"{_RT_IMG}{image}/", _RT + (group.format(number) if "{}" in group else f"{group}?variantId={number}"))
             for number, image, group in (
-                ("3240100", "78_73", _RT_FAN), ("3243100", "78_78", _RT_FAN),
+                ("3240100", "78_73", _RT_FAN), ("3241100", "2_35120", _RT_FAN), ("3243100", "78_78", _RT_FAN),
+                ("3179800", "2_53830", _RT_COOLER_S), ("3184800", "2_53840", _RT_COOLER_S), ("3187930", "2_53562", _RT_COOLER),
                 ("3185830", "2_53563", _RT_COOLER), ("3186930", "2_53562", _RT_COOLER), ("3188940", "2_53565", _RT_COOLER),
             )
         ),
