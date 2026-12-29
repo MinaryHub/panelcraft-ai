@@ -37,6 +37,8 @@ export function options(entries, selected) {
 
 const isTextField = (el) => el.matches("textarea, input:not([type=checkbox]):not([type=file])");
 
+const folds = new Map(); // which foldable parts a person opened or closed
+
 /**
  * Replace the content of a container. The focused field keeps the focus, the cursor and text that is
  * not saved yet, so a recalculation never interrupts typing.
@@ -54,6 +56,10 @@ export function mount(container, markup, className = "stack") {
   const root = document.createElement("div");
   root.className = className;
   root.innerHTML = toText(markup);
+  for (const el of root.querySelectorAll("details[data-fold]")) {
+    el.open = folds.get(el.dataset.fold) ?? el.open;
+    el.addEventListener("toggle", () => folds.set(el.dataset.fold, el.open));
+  }
   container.replaceChildren(root);
 
   for (const [name, top, left] of scrolled) {

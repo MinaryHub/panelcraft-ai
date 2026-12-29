@@ -109,7 +109,8 @@ _TABLES = (
         spec TEXT NOT NULL,
         unit_price_krw INTEGER NOT NULL,
         lead_time_days INTEGER NOT NULL,
-        lifecycle_status TEXT NOT NULL
+        lifecycle_status TEXT NOT NULL,
+        icu_ka DOUBLE PRECISION
     )
     """,
     """
@@ -198,6 +199,7 @@ _TABLES = (
 _ADDED_COLUMNS = (
     ("projects", "tenant_id", "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"),
     ("custom_catalog", "tenant_id", "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"),
+    ("custom_catalog", "icu_ka", "DOUBLE PRECISION"),
     ("users", "is_active", "INTEGER NOT NULL DEFAULT 1"),
     ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
     ("revisions", "release_reason", "TEXT NOT NULL DEFAULT ''"),
@@ -234,16 +236,46 @@ def init_db(db_path: Optional[Path] = None) -> None:
         _initialized.add(_database_key(db_path))
 
 
+def _columns(conn: DatabaseSession, table: str) -> set[str]:
+    """Names of the columns; empty when there is no such table."""
+    if conn.dialect == "postgresql":
+        rows = conn.fetchall("SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?", (table,))
+    else:
+        rows = conn.fetchall(f"PRAGMA table_info({table})")
+    return {row["name"] for row in rows}
+
+
+def _move_test_version_data(conn: DatabaseSession) -> None:
+    """Test versions of 0.10 kept photos and release reasons under other names. The photos are waiting in part_photos_old."""
+    if "waiver_reason" in _columns(conn, "revisions"):
+        conn.execute("UPDATE revisions SET release_reason = waiver_reason WHERE release_reason = '' AND waiver_reason <> ''")
+    if not _columns(conn, "part_photos_old"):
+        return
+    for photo in conn.fetchall("SELECT id, manufacturer, part_number FROM part_photos_old WHERE active = 1 ORDER BY created_at DESC"):
+        conn.execute(
+            """
+            INSERT INTO part_photos (id, tenant_id, part_key, manufacturer, part_number, media_type, content, shows, source_page, added_by, created_at)
+            SELECT id, tenant_id, ?, manufacturer, part_number, media_type, content, shows, source_page, uploaded_by, created_at
+            FROM part_photos_old WHERE id = ? ON CONFLICT DO NOTHING
+            """,
+            (part_key(photo["manufacturer"], photo["part_number"]), photo["id"]),
+        )
+    conn.execute("DROP TABLE part_photos_old")
+
+
 def _upgrade_schema(conn: DatabaseSession) -> None:
+    if "uploaded_by" in _columns(conn, "part_photos"):
+        conn.execute("ALTER TABLE part_photos RENAME TO part_photos_old")
     for ddl in _TABLES:
         conn.execute(ddl.replace("{binary}", "BYTEA" if conn.dialect == "postgresql" else "BLOB"))
     for table, column, definition in _ADDED_COLUMNS:
         if conn.dialect == "postgresql":
             conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
-        elif column not in {r["name"] for r in conn.fetchall(f"PRAGMA table_info({table})")}:
+        elif column not in _columns(conn, table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     if conn.dialect == "postgresql":
         conn.execute("ALTER TABLE revisions ALTER COLUMN bom_total_krw TYPE BIGINT")
+    _move_test_version_data(conn)
     for ddl in _INDEXES:
         conn.execute(ddl)
 
@@ -387,15 +419,18 @@ def get_project(project_id: str, db_path: Optional[Path] = None) -> Optional[Pro
 def _write_project(conn: DatabaseSession, project: Project, expected_updated_at: Optional[str] = None) -> None:
     previous = project.updated_at
     project.updated_at = utc_now()
-    params: tuple[Any, ...] = (
-        project.id, project.tenant_id, project.name, project.client, project.model_dump_json(), project.updated_at,
-    )
-    guard = "projects.tenant_id = excluded.tenant_id"
     if expected_updated_at is not None:
-        guard += " AND projects.updated_at = ?"
-        params += (expected_updated_at,)
+        # A change never inserts: somebody may have deleted the project in the meantime.
+        changed = conn.execute(
+            "UPDATE projects SET name = ?, client = ?, data_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?",
+            (project.name, project.client, project.model_dump_json(), project.updated_at, project.id, project.tenant_id, expected_updated_at),
+        )
+        if changed.rowcount == 0:
+            project.updated_at = previous
+            raise ConflictError("This project was changed or deleted by someone else in the meantime. Reload it and apply your change again.")
+        return
     cur = conn.execute(
-        f"""
+        """
         INSERT INTO projects (id, tenant_id, name, client, data_json, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
@@ -403,17 +438,13 @@ def _write_project(conn: DatabaseSession, project: Project, expected_updated_at:
             client = excluded.client,
             data_json = excluded.data_json,
             updated_at = excluded.updated_at
-        WHERE {guard}
+        WHERE projects.tenant_id = excluded.tenant_id
         """,
-        params,
+        (project.id, project.tenant_id, project.name, project.client, project.model_dump_json(), project.updated_at),
     )
     if cur.rowcount == 0:
         project.updated_at = previous
-        raise ConflictError(
-            "This project was changed by someone else in the meantime. Reload it and apply your change again."
-            if expected_updated_at is not None
-            else f"Project id '{project.id}' is already in use."
-        )
+        raise ConflictError(f"Project id '{project.id}' is already in use.")
 
 
 def save_project(
@@ -421,7 +452,7 @@ def save_project(
     db_path: Optional[Path] = None,
     expected_updated_at: Optional[str] = None,
 ) -> Project:
-    """Insert or update. With ``expected_updated_at`` the write fails if the stored copy is newer."""
+    """Insert or update. With ``expected_updated_at`` the write fails if the stored copy is newer or was deleted."""
     with _connect(db_path) as conn:
         _write_project(conn, project, expected_updated_at)
     return project
@@ -462,8 +493,8 @@ def upsert_custom_catalog_items(
                 """
                 INSERT INTO custom_catalog (
                     id, tenant_id, category, manufacturer, part_number, rated_value,
-                    spec, unit_price_krw, lead_time_days, lifecycle_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    spec, unit_price_krw, lead_time_days, lifecycle_status, icu_ka
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     category = excluded.category,
                     manufacturer = excluded.manufacturer,
@@ -472,12 +503,13 @@ def upsert_custom_catalog_items(
                     spec = excluded.spec,
                     unit_price_krw = excluded.unit_price_krw,
                     lead_time_days = excluded.lead_time_days,
-                    lifecycle_status = excluded.lifecycle_status
+                    lifecycle_status = excluded.lifecycle_status,
+                    icu_ka = excluded.icu_ka
                 WHERE custom_catalog.tenant_id = excluded.tenant_id
                 """,
                 (
                     scoped_id, tenant_id, it.category, it.manufacturer, it.part_number, it.rated_value,
-                    it.spec, it.unit_price_krw, it.lead_time_days, it.lifecycle_status,
+                    it.spec, it.unit_price_krw, it.lead_time_days, it.lifecycle_status, it.icu_ka,
                 ),
             )
             if cur.rowcount == 0:

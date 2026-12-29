@@ -9,7 +9,8 @@ from typing import Literal, get_args
 
 from backend.catalog import PLC_CATALOG
 from backend.engine import texts
-from backend.models import PlcChannel, PlcModule, Project, SignalRole
+from backend.engine.devices import expand_tag
+from backend.models import LoadCalculationResult, PlcChannel, PlcModule, Project, SignalRole
 
 IoType = Literal["DI", "DO", "AI", "AO"]
 IO_TYPES: tuple[IoType, ...] = get_args(IoType)
@@ -18,6 +19,9 @@ FAULT_ROLES = ("OVERLOAD_TRIP", "DRIVE_FAULT", "SERVO_ALARM", "OVERTEMPERATURE")
 RUN_ROLES = ("RUN_COMMAND", "DRIVE_FORWARD", "SERVO_ON", "HEATER_ENABLE")
 RESET_ROLES = ("DRIVE_RESET", "SERVO_RESET")
 SYSTEM_TAG = "SYS"
+
+LS_SLOTS_PER_BASE = 12
+ROCKWELL_SLOTS_PER_CHASSIS = 16  # besides the controller
 
 
 @dataclass(frozen=True)
@@ -127,17 +131,19 @@ class _AddressSpace:
             return [f"D{(1000 if io_type == 'AI' else 2000) + first + p}" for p in points]
 
         if self.vendor == "Rockwell Automation":
-            slot = io_slot + 1  # slot 0 holds the controller
+            chassis, slot = divmod(io_slot, ROCKWELL_SLOTS_PER_CHASSIS)  # slot 0 holds the controller
+            name = "Local" if chassis == 0 else f"CHASSIS{chassis + 1}"
             suffix = "Data.{}" if digital else "Ch{}Data"
-            return [f"Local:{slot}:{'I' if area == 'I' else 'O'}.{suffix.format(p)}" for p in points]
+            return [f"{name}:{slot + 1}:{'I' if area == 'I' else 'O'}.{suffix.format(p)}" for p in points]
 
         if self.vendor == "Omron":
             unit = self.unit_numbers.get(io_type, 0)
             self.unit_numbers[io_type] = unit + 1
             return [f"NX_{io_type}{unit}_{'Bit' if digital else 'Ch'}{p:02d}" for p in points]
 
-        if self.vendor == "LS Electric":  # %IX<base>.<slot>.<point>
-            return [f"%{area}{'X' if digital else 'W'}0.{io_slot}.{p}" for p in points]
+        if self.vendor == "LS Electric":  # %IX<base>.<slot>.<point>; XG5000 registers the analog values as module variables
+            base, slot = divmod(io_slot, LS_SLOTS_PER_BASE)
+            return [f"%{area}X{base}.{slot}.{p}" if digital else f"B{base}S{slot:02d}.CH{p}" for p in points]
 
         # Siemens and Beckhoff: byte addresses, digital modules first
         if digital:
@@ -206,7 +212,8 @@ def build_plc_and_io(project: Project) -> tuple[list[PlcModule], list[PlcChannel
         )
         return len(modules) - 1
 
-    add_module("PSU", 0, 0, "-", "-")
+    if "PSU" in catalog:  # the other CPUs are fed with 24 V DC directly
+        add_module("PSU", 0, 0, "-", "-")
     add_module("CPU", 0, 0, "-", "-")
 
     io_slot = 0
@@ -243,12 +250,24 @@ def build_plc_and_io(project: Project) -> tuple[list[PlcModule], list[PlcChannel
     return modules, channels, render_st_program(project, channels)
 
 
+def assign_relays(channels: list[PlcChannel], calcs: list[LoadCalculationResult]) -> None:
+    """Note on every output that switches an interposing relay which one it is.
+
+    Outputs and relays follow the order of the loads, so no unit tag is compared: two loads can have the same one by mistake.
+    """
+    roles: dict[str, SignalRole] = {"motor_dol": "RUN_COMMAND", "solenoid_group": "VALVE"}
+    for load_type, role in roles.items():
+        relays = [relay for calc in calcs if calc.load_type == load_type and calc.relay_tag for relay in expand_tag(calc.relay_tag)]
+        for ch, relay in zip([ch for ch in channels if ch.role == role], relays):
+            ch.relay_tag = relay
+
+
 # -- structured text ---------------------------------------------------------------
 
 
 def declared_address(vendor: str, address: str) -> str | None:
     """Address for an ``AT`` declaration, or None where the vendor maps I/O outside the program."""
-    return address if vendor in ("LS Electric", "Beckhoff") else None
+    return address if vendor in ("LS Electric", "Beckhoff") and address.startswith("%") else None
 
 
 def _mapping_note(vendor: str) -> str:
@@ -257,6 +276,7 @@ def _mapping_note(vendor: str) -> str:
         "Mitsubishi Electric": "Assign the device in the comment to each global label in GX Works3.",
         "Rockwell Automation": "Create the variables as alias tags in Studio 5000; the alias is in the comment.",
         "Omron": "Assign the device variable in the comment in the Sysmac Studio I/O map.",
+        "LS Electric": "Digital I/O is declared with AT; link analog values to the module variables of XG5000 (base, slot, channel in the comment).",
     }
     return notes.get(vendor, "I/O addresses are declared with AT.")
 

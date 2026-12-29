@@ -122,6 +122,10 @@ class ProjectSettings(FiniteModel):
     supply_transformer_kva: float = Field(default=500.0, ge=50.0, le=5000.0)
     supply_impedance_pct: float = Field(default=4.5, ge=2.0, le=12.0)
     feeder_length_m: float = Field(default=25.0, ge=1.0, le=500.0)
+    feeder_sq_mm2: Optional[float] = Field(
+        default=None, ge=1.5, le=2000.0, description="Copper cross-section per phase of an existing incoming cable; empty: the calculated one"
+    )
+    declared_sccr_ka: Optional[float] = Field(default=None, gt=0.0, le=200.0, description="SCCR of a tested combination (UL 508A)")
     enclosure_install_type: Literal["freestanding_all_open", "wall_mounted", "bayed_side_by_side"] = "freestanding_all_open"
     document_language: DocumentLanguage = Field(default="ko", description="Language of drawings, BOM and PLC comments")
 
@@ -155,10 +159,11 @@ class CustomCatalogItem(FiniteModel):
 
     id: str
     tenant_id: str = "TENANT-KBAT"
-    category: Literal["MCCB", "MC", "INVERTER", "SERVO", "SMPS"]
+    category: Literal["MCCB", "MC", "INVERTER", "SERVO", "SMPS", "TRANSFORMER"]
     manufacturer: RequiredLabel
     part_number: RequiredLabel
-    rated_value: float = Field(gt=0, description="Rated Amps (MCCB/MC/SMPS) or Rated kW (INVERTER/SERVO)")
+    rated_value: float = Field(gt=0, description="Rated A (MCCB, MC, SMPS), kW (INVERTER, SERVO) or kVA (TRANSFORMER)")
+    icu_ka: Optional[float] = Field(default=None, ge=0.0, le=200.0, description="Breaking capacity of a breaker at the voltage in use")
     spec: Label
     unit_price_krw: int = Field(default=0, ge=0)
     lead_time_days: int = Field(default=3, ge=0)
@@ -212,11 +217,15 @@ class LoadCalculationResult(BaseModel):
     wire_awg: str = "16 AWG"
     wire_ampacity_a: float = Field(description="Permissible current Iz after correction factors")
     voltage_drop_pct: float
-    breaker_rating_a: int
-    breaker_icu_ka: int = Field(default=0, description="0 when the breaking capacity is not known")
+    breaker_rating_a: int | float
+    breaker_icu_ka: int | float = Field(default=0, description="0 when the breaking capacity is not known")
     breaker_part: str
     breaker_tag: str
+    source_tag: str = Field(default="-Q0", description="Supply of the circuit: -Q0, the transformer -T1 or the 24 V supply -G1")
+    safety_tags: list[str] = Field(default_factory=list, description="Safety contactors whose main contacts feed the circuit, in series")
     switch_tag: Optional[str] = Field(default=None, description="Contactor or drive")
+    relay_tag: Optional[str] = Field(default=None, description="Interposing relays between the PLC outputs and the coils")
+    coil_pull_in_a: float = Field(default=0.0, description="Current at 24 V DC on one switching contact while its contactors close")
     contactor_part: Optional[str] = None
     drive_part: Optional[str] = None
     dc24v_current_a: float = 0.0
@@ -229,11 +238,12 @@ class SelectivityBranchItem(BaseModel):
 
     tag: str
     name: str
+    upstream_tag: str = "-Q0"
     upstream_part: str
-    upstream_rating_a: int
+    upstream_rating_a: int | float
     downstream_part: str
-    downstream_rating_a: int
-    downstream_icu_ka: int
+    downstream_rating_a: int | float
+    downstream_icu_ka: int | float
     ik3_branch_ka: float = Field(description="Prospective fault current at the branch breaker")
     ik1_end_a: Optional[float] = Field(default=None, description="Lowest earth fault current at the load; empty behind a drive")
     selectivity_ratio: float
@@ -263,6 +273,41 @@ class ThermalAnalysis(BaseModel):
     thermal_margin_c: float
 
 
+class SupplyCircuit(BaseModel):
+    """Supply of the panel's own equipment: transformer, busbar behind it, 24 V supplies, fans or coolers, PLC racks."""
+
+    device_tag: str
+    name: str
+    source_tag: str = Field(description="-Q0 or the transformer -T1")
+    voltage_v: int
+    phases: int
+    current_a: float
+    breaker_tag: str
+    breaker_part: str
+    breaker_rating_a: int | float
+    breaker_icu_ka: int | float = Field(default=0, description="0 when the breaking capacity is not known")
+    fault_ka: float = Field(default=0.0, description="Prospective short-circuit current at the breaker")
+    wire_sq: float
+    wire_parallel: int = 1
+    wire_awg: str
+    field: bool = Field(default=False, description="The device is not on the mounting plate, so the circuit uses terminals of -X1")
+
+
+class SafetyGroup(BaseModel):
+    """Main contacts of the safety contactors, between a supply and the breakers of its motors and drives."""
+
+    source_tag: str = Field(description="-Q0 or the transformer -T1")
+    switch_tags: list[str] = Field(description="Contactors in series, from the supply to the loads")
+    contactor_part: str
+    contactor_rating_a: int | float
+    voltage_v: int
+    phases: int
+    current_a: float = Field(description="Rated current of all motors and drives behind the contactors")
+    wire_sq: float
+    wire_parallel: int = 1
+    wire_awg: str
+
+
 UnresolvedItem = Literal[
     "breaker", "contactor", "drive", "wire", "emi_filter", "smps", "transformer", "plc_rack"
 ]
@@ -283,17 +328,22 @@ class PowerSummary(BaseModel):
     total_demand_kw: float
     total_rated_current_a: float
     total_demand_current_a: float
-    main_breaker_rating_a: int
-    main_breaker_icu_ka: int = 25
+    main_breaker_rating_a: int | float
+    main_breaker_icu_ka: int | float = 25
     main_breaker_part: str
     main_wire_sq: float
     main_wire_parallel: int = 1
     main_wire_awg: str = "10 AWG"
     main_wire_ampacity_a: float
-    panel_sccr_ka: int = Field(description="Lowest breaking capacity on the incoming voltage; 0 when unknown")
+    main_wire_voltage_drop_pct: float = 0.0
+    panel_sccr_ka: float = Field(description="Lowest breaking capacity on the incoming voltage, or the UL 508A rating; 0 when unknown")
+    sccr_basis: str = ""
     ik3_main_ka: float = 0.0
     ip_peak_ka: float = 0.0
     ik1_min_ka: float = 0.0
+    feeder_sq_mm2: float = Field(default=0.0, description="Cross-section per phase used for the fault currents")
+    feeder_sq_assumed: bool = Field(default=True, description="Calculated here, not the size of an existing cable")
+    ik3_without_feeder_ka: float = Field(default=0.0, description="Highest possible fault current: directly at the supply transformer")
     main_breaking_margin_pct: float = 0.0
     selectivity_summary: str = ""
     selectivity_checks: list[SelectivityBranchItem] = Field(default_factory=list)
@@ -301,6 +351,8 @@ class PowerSummary(BaseModel):
     transformer_part: Optional[str] = None
     transformer_kva: float = 0.0
     transformer_phases: int = 0
+    supply_circuits: list[SupplyCircuit] = Field(default_factory=list)
+    safety_groups: list[SafetyGroup] = Field(default_factory=list)
     total_dc24v_current_a: float
     smps_required_a: float
     smps_selected_part: str
@@ -327,7 +379,7 @@ class BomItem(BaseModel):
     unit_price_krw: int
     total_price_krw: int
     lead_time_days: int
-    lifecycle_status: str = "Active"
+    lifecycle_status: str = Field(default="Catalog part", description="How far the part number is confirmed")
 
 
 class PlcModule(BaseModel):
@@ -366,6 +418,7 @@ class PlcChannel(BaseModel):
     signal_name: str
     role: SignalRole
     symbol: str = Field(description="PLC variable name, unique in the project")
+    relay_tag: Optional[str] = Field(default=None, description="Interposing relay switched by this output")
     voltage: str = "DC 24V"
 
 

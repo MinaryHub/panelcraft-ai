@@ -10,6 +10,9 @@ const MAX_SIDE = 1000; // pixels: enough for the report and small enough to send
 /** The same rule as part_key() in backend/storage.py. */
 const partKey = (part) => JSON.stringify([part.manufacturer, part.part_number].map((text) => text.trim().split(/\s+/).join(" ").toLowerCase()));
 
+/** Only a real product has a photo, not a rating that still needs a manufacturer. */
+const hasMaker = (part) => part.part_number !== "-" && part.manufacturer !== "-";
+
 /** Returns a function that finds the photo of a part. */
 export function photosOf(tenantId) {
   const photos = resource("photos", tenantId, () => api.partPhotos(tenantId)) || [];
@@ -33,7 +36,7 @@ const describe = ({ manufacturer, part_number, spec }) => JSON.stringify({ manuf
 
 /** Content of a table cell. Parts that still have to be selected have no part number, so they get no photo. */
 export function photoCell(part, photo) {
-  if (part.part_number === "-" || part.manufacturer === "-") return "–";
+  if (!hasMaker(part)) return "–";
   if (photo) {
     return html`<button type="button" class="photo-thumb" data-photo-part="${describe(part)}" title="${photo.shows && seriesText(photo)}"
       aria-label="${tr(`Photo of ${part.part_number}`, `${part.part_number} 사진 크게 보기`)}"><img data-photo="${photo.id}" alt="" /></button>
@@ -160,7 +163,7 @@ async function openPhoto(tenantId, part, photo) {
 /** Get the photos of the manufacturers for every part that has none. */
 export function openMakerPhotos(tenantId, parts) {
   const find = photosOf(tenantId);
-  const wanted = parts.filter((p) => p.part_number !== "-" && !find(p)).map(({ manufacturer, part_number }) => ({ manufacturer, part_number }));
+  const wanted = parts.filter((p) => hasMaker(p) && !find(p)).map(({ manufacturer, part_number }) => ({ manufacturer, part_number }));
   if (!wanted.length) {
     toast(tr("Every part has a photo already.", "모든 품목에 이미 사진이 있습니다."));
     return;
@@ -204,11 +207,11 @@ const plain = (text) => text.normalize("NFC").toUpperCase().replace(/[^\p{L}\p{N
 export function openPhotoImport(tenantId, parts) {
   const byName = new Map();
   for (const part of parts) {
-    if (part.part_number === "-") continue;
+    if (!hasMaker(part)) continue;
     const name = plain(part.part_number);
     byName.set(name, (byName.get(name) || new Map()).set(part.manufacturer, part));
   }
-  const example = parts.find((p) => p.part_number !== "-")?.part_number || "ABS50c 3P 30A";
+  const example = parts.find(hasMaker)?.part_number || "ABS53c/30";
   openDialog({
     title: tr("Add several photos", "사진 여러 장 넣기"),
     submit: tr("Add", "넣기"),

@@ -11,9 +11,9 @@
 | Step | Result |
 | --- | --- |
 | **Specification** | Load list by hand, from Excel or CSV, from a text or PDF specification, or from circuit macros |
-| **Sizing** | Currents, wires with voltage drop, breakers, contactors, drives, transformer, 24 V supply; short circuit (IEC 60909) and selectivity; enclosure temperature and cooling (IEC 60890) |
+| **Sizing** | Currents, wires with voltage drop, breakers, contactors, drives, transformer, 24 V supply and the supply circuits of PLC and cooling; short circuit (IEC 60909) and selectivity; enclosure temperature and cooling (IEC 60890) |
 | **Bill of materials** | Parts of 7 vendors with reference prices and photos; your company parts come first |
-| **PLC** | Rack, native addresses and I/O list for 6 PLC families; IEC 61131-3 Structured Text, PLCopen XML, interlock and alarm code |
+| **PLC** | Rack with base units and connectors, native addresses and I/O list for 6 PLC families; IEC 61131-3 Structured Text, PLCopen XML, interlock and alarm code |
 | **Schematics** | Power, safety and I/O sheets as SVG and DXF; AutomationML and parts list for EPLAN |
 | **Panel layout** | Mounting plate to scale with drag and drop, collision and clearance checks, heat view, wire lengths, DXF 1:1 |
 | **Checks** | Electrical, PLC and layout rules for IEC 60204-1, UL 508A and KS C IEC 60364; FAT/SAT checklist |
@@ -101,11 +101,14 @@ A server offers the same tools at `POST /mcp` with the header `Authorization: Be
 
 ## Limits
 
-- **Part numbers** are partly generated from the numbering scheme of the vendor. Those lines are marked *Confirm part number*.
-- **Dimensions, heat losses and prices** are typical values, not data sheet values.
+- **Part numbers** and ratings of breakers, contactors, overload relays, drives, PLC, enclosures and cooling were taken from the catalogues of the manufacturers. Products without a known type, such as control transformers and circuit protectors, are marked *Confirm part number*. Check every number with your supplier before you order.
+- **Dimensions** follow the data sheets of the manufacturers. LS, Mitsubishi, Fuji and Omron servo drives, 200 V inverters of Mitsubishi, Schneider, Omron and Fuji, and Mitsubishi breakers from 300 A use typical sizes.
+- **Prices, lead times and heat losses** are estimates. A part without a price is marked and not part of the total.
 - **Missing parts**: when no part of the catalog is large enough, the design says so instead of choosing a smaller one. Such a project can only be released with a written reason.
-- **UL 508A**: the panel SCCR needs a separate evaluation. The value shown is the lowest breaker rating.
-- **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2.
+- **UL 508A**: the panel SCCR needs a separate evaluation. Without a tested rating the design uses the default values of supplement SB for unmarked components.
+- **Input currents of drives** come from the data sheets where the manufacturer states them without a reactor. For Siemens G120C and V20 and most servo drives the design uses the highest value that other manufacturers state for the same power, and the formula of the circuit says so.
+- **Existing incoming cable**: the check assumes one conductor per phase in a duct. Compare other cables and installation methods with their data.
+- **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2. The safety contactors disconnect the supply of all motors and drives. The STO inputs of the drives are not drawn (`SAF-004`).
 - **EPLAN**: import the AutomationML file and the parts list. The `.ema` export is an XML description of the placeholders, not a native EPLAN macro.
 - **LS Electric analog modules**: compare the addresses with the module manual.
 - **AI keys** are stored in the database without encryption. Protect the database and its backups.

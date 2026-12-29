@@ -95,7 +95,10 @@ class InvariantTest(unittest.TestCase):
             with self.subTest(vendor):
                 design = compute(*STANDARD_LOADS, preferred_vendor=vendor)
                 self.check(design)
-                self.assertEqual(rules(design), set())
+                # ABB no longer sells servo drives, which has to be reported instead of inventing one.
+                missing = [part.item for part in design.power_summary.unresolved_parts]
+                self.assertEqual(missing, ["drive"] if vendor == "ABB" else [])
+                self.assertEqual(rules(design), {"ERC-007"} if vendor == "ABB" else set())
 
     def test_all_plc_vendors(self) -> None:
         for vendor in get_args(PlcVendor):
@@ -155,10 +158,11 @@ class SelectionTest(unittest.TestCase):
         self.assertAlmostEqual(fault_current_ka(400, 3, transformer_impedance(1000, 6.0, 400), cable_impedance(0, 16)), 26.46, delta=0.4)
 
     def test_temperature_follows_the_ambient_temperature(self) -> None:
-        cool, warm = (compute(*STANDARD_LOADS, ambient_temp_c=t).power_summary.thermal_analysis for t in (20, 35))
+        cool, warm = (compute(*STANDARD_LOADS, ambient_temp_c=t).power_summary.thermal_analysis for t in (15, 30))
         assert cool and warm
-        self.assertAlmostEqual(warm.predicted_uncooled_temp_c - cool.predicted_uncooled_temp_c, 15, delta=3)
-        self.assertGreaterEqual(warm.predicted_cooled_temp_c, 15)
+        self.assertEqual(cool.effective_surface_m2, warm.effective_surface_m2)
+        self.assertAlmostEqual(warm.predicted_uncooled_temp_c - cool.predicted_uncooled_temp_c, 15, delta=0.2)
+        self.assertGreaterEqual(warm.predicted_cooled_temp_c, 30)
 
     def test_terminals_for_every_unit(self) -> None:
         design = compute(load("P", "motor_dol", power_kw=2.2, quantity=5), load("S", "safety_circuit"))

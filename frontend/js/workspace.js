@@ -12,6 +12,7 @@ export const state = {
   projects: [],
   design: null,
   saving: 0,
+  offline: false, // a change waits until the server can be reached again
 };
 
 let notify = () => {};
@@ -62,6 +63,36 @@ function remember(before, after) {
 const steps = (direction) => (edits.id === state.design?.project.id ? edits[direction] : []);
 export const canStep = (direction) => can("edit_project") && steps(direction).length > 0;
 
+const RETRY_MS = 3000;
+const NO_ANSWER = [0, 502, 503, 504]; // the last three come from a proxy whose server is starting or gone
+
+/** Saves on top of ``version``. Without a connection it tries again until the server answers, so that no input is lost. */
+async function saveOnTop(project, version) {
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await api.saveProject(project, version);
+      } catch (err) {
+        if (err.status === 409 && attempt > 1) {
+          // Only the answer to an earlier attempt may have been lost.
+          const design = await api.design(project.id);
+          if (input(design.project) === input(project)) return design;
+        }
+        if (!NO_ANSWER.includes(err.status)) throw err;
+      }
+      if (!state.offline) {
+        state.offline = true;
+        notifySaving();
+        toast(tr("The server cannot be reached. Your change is kept and saved as soon as the connection is back. Leave this page open.",
+          "서버에 연결할 수 없습니다. 변경은 그대로 두었다가 연결되면 저장합니다. 이 화면을 닫지 마세요."), { type: "error" });
+      }
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+    }
+  } finally {
+    state.offline = false;
+  }
+}
+
 /** ``direction`` is "undo" or "redo". Resolves to false when there is nothing to do. */
 export async function step(direction) {
   if (!canStep(direction)) return false;
@@ -69,7 +100,7 @@ export async function step(direction) {
   const design = await changeProject(
     () => {
       from = steps(direction).at(-1);
-      return from ? api.saveProject(from, state.design.project.updated_at) : null;
+      return from ? saveOnTop(from, state.design.project.updated_at) : null;
     },
     (before) => {
       const opposite = direction === "undo" ? "redo" : "undo";
@@ -91,12 +122,17 @@ function setDesign(design) {
  * the user has then been told and the view shows the state of the server again.
  */
 export function changeProject(request, record = remember) {
+  const { id } = state.design.project;
   state.saving += 1;
   notifySaving();
   return enqueue(async () => {
     try {
-      const before = state.design.project;
-      const design = await request(before.id);
+      const before = state.design?.project;
+      if (before?.id !== id) {
+        throw new Error(tr("Another project was opened before this change could be saved. Open the project again and repeat the change.",
+          "변경을 저장하기 전에 다른 프로젝트가 열렸습니다. 원래 프로젝트를 다시 열고 변경을 반복하세요."));
+      }
+      const design = await request(id);
       if (design) {
         record(before, design.project);
         setDesign(design);
@@ -104,10 +140,8 @@ export function changeProject(request, record = remember) {
       return design;
     } catch (err) {
       if (err.status === 409) {
-        toast(tr("Someone else changed this project. It was reloaded, please repeat your last change.",
-          "다른 사용자가 이 프로젝트를 변경했습니다. 최신 내용을 불러왔으니 마지막 변경을 다시 입력하세요."), { type: "error" });
         edits = { id: "", undo: [], redo: [] }; // going back would remove the other person's change
-        setDesign(await api.design(state.design.project.id));
+        await reloadAfterConflict(id);
       } else {
         toast(err.message, { type: "error" });
         notify();
@@ -120,12 +154,30 @@ export function changeProject(request, record = remember) {
   });
 }
 
+async function reloadAfterConflict(id) {
+  try {
+    setDesign(await api.design(id));
+    toast(tr("Someone else changed this project. It was reloaded, please repeat your last change.",
+      "다른 사용자가 이 프로젝트를 변경했습니다. 최신 내용을 불러왔으니 마지막 변경을 다시 입력하세요."), { type: "error" });
+  } catch (err) {
+    if (err.status !== 404) throw err;
+    await loadTenant(state.tenantId);
+    toast(tr("Someone else deleted this project.", "다른 사용자가 이 프로젝트를 삭제했습니다."), { type: "error" });
+  }
+}
+
+/** Resolves when everything is saved: to false when the last change could not be saved. */
+export async function saved() {
+  const pending = state.saving > 0;
+  return !(pending && (await queue) === null);
+}
+
 /** Apply ``change`` to the latest version of the project and save it. */
 export const editProject = (change) =>
   changeProject(() => {
     const draft = structuredClone(state.design.project);
     change(draft);
-    return api.saveProject(draft, state.design.project.updated_at);
+    return saveOnTop(draft, state.design.project.updated_at);
   });
 
 // --- Opening ---
@@ -136,22 +188,24 @@ export const openProject = (id) =>
     notify();
   });
 
-/** Load the projects of an organization and open one of them. */
-export const openTenant = (tenantId, projectId = "") =>
-  enqueue(async () => {
-    state.tenantId = tenantId;
-    state.projects = await api.projects(tenantId);
-    const project = state.projects.find((p) => p.id === projectId) || state.projects[0];
-    state.design = project ? await api.design(project.id) : null;
-    notify();
-  });
-
-export async function createProject(project) {
-  const design = await api.saveProject(project);
-  state.projects.unshift(design.project);
-  state.design = design;
+async function loadTenant(tenantId, projectId = "") {
+  state.tenantId = tenantId;
+  state.projects = await api.projects(tenantId);
+  const project = state.projects.find((p) => p.id === projectId) || state.projects[0];
+  state.design = project ? await api.design(project.id) : null;
   notify();
 }
+
+/** Load the projects of an organization and open one of them. */
+export const openTenant = (tenantId, projectId) => enqueue(() => loadTenant(tenantId, projectId));
+
+export const createProject = (project) =>
+  enqueue(async () => {
+    const design = await api.saveProject(project);
+    state.projects.unshift(design.project);
+    state.design = design;
+    notify();
+  });
 
 export async function deleteProject(id) {
   await api.deleteProject(id);

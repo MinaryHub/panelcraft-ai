@@ -19,7 +19,7 @@ import { renderSchematic } from "./views/schematic.js";
 import { renderSizing } from "./views/sizing.js";
 import { renderVerify } from "./views/verify.js";
 import {
-  can, canStep, editProject, exportFile, invalidate, isPlatformAdmin, onChange, openProject, openTenant, refresh, state, step, tenant,
+  can, canStep, editProject, exportFile, invalidate, isPlatformAdmin, onChange, openProject, openTenant, refresh, saved, state, step, tenant,
 } from "./workspace.js";
 
 const TABS = {
@@ -65,6 +65,8 @@ function openTab(name, field = "") {
   found = field;
   const el = markFound();
   if (!el) return;
+  const fold = el.closest("details[data-fold]");
+  if (fold) fold.open = true;
   el.scrollIntoView({ block: "center" });
   el.focus({ preventScroll: true });
   setTimeout(() => {
@@ -119,8 +121,11 @@ function topbar() {
           : html`<strong>${tenant()?.name}</strong>`}</label>
       <label class="selector"><span>${tr("Project", "프로젝트")}</span>
         <select id="projectSelect" ${!projects.length && "disabled"}>${options(projects.map((p) => [p.id, p.name]), design?.project.id)}</select></label>
-      <button type="button" class="btn btn-secondary btn-sm" data-command="projects">${tr("All projects", "전체 목록")}</button>
-      ${can("edit_project") && html`<button type="button" class="btn btn-primary btn-sm" data-command="new-project">+ ${tr("New project", "새 프로젝트")}</button>`}
+      <span class="project-buttons">
+        ${can("edit_project") && html`<button type="button" class="btn btn-primary btn-sm" data-command="new-project">+ ${tr("New project", "새 프로젝트")}</button>`}
+        <button type="button" class="btn btn-secondary btn-sm" data-command="projects">${tr("Open", "열기")}</button>
+        ${design && can("edit_project") && html`<button type="button" class="btn btn-secondary btn-sm" data-command="save" title="Ctrl+S">${tr("Save", "저장")}</button>`}
+      </span>
     </div>
     <div class="topbar-right">
       <div class="lang-switch" role="group" aria-label="Language">
@@ -178,13 +183,13 @@ function projectHeader({ project }) {
       ${menu("exportMenu", tr("Export", "내보내기"), EXPORTS().map((e) => e && html`<button type="button" data-export="${e[0]}">${e[1]}</button>`))}
       ${menu("projectMenu", "⋯", [
         can("edit_project") && command("duplicate", tr("Duplicate project", "프로젝트 복제")),
-        command("backup", tr("Back up as a file", "파일로 백업")),
+        command("backup", tr("Save as a file", "파일로 저장")),
         can("edit_project") && command("delete", tr("Delete project", "프로젝트 삭제"), true),
       ].filter(Boolean), tr("Project menu", "프로젝트 메뉴"))}
     </div>`;
 }
 
-const savingText = () => (state.saving ? tr("Saving…", "저장 중…") : can("edit_project") ? tr("All changes saved", "저장됨") : tr("Read only", "읽기 전용"));
+const savingText = () => (state.offline ? tr("Not saved, waiting for the server…", "저장 안 됨, 서버 연결 대기 중…") : state.saving ? tr("Saving…", "저장 중…") : can("edit_project") ? tr("All changes saved", "저장됨") : tr("Read only", "읽기 전용"));
 
 function summary({ power_summary: s, bom, bom_total_krw: total, plc_modules: modules, plc_channels: channels }) {
   const tile = (label, value, sub, level) => html`
@@ -289,6 +294,7 @@ const COMMANDS = {
   duplicate: () => report(duplicateProject(state.design.project)),
   backup: () => report(backUpProject(state.design.project)),
   delete: () => report(askDeleteProject(state.design.project)),
+  save: () => saveNow(),
   undo: () => stepBy("undo"),
   redo: () => stepBy("redo"),
   shortcuts: openShortcuts,
@@ -302,6 +308,29 @@ const COMMANDS = {
 function hideWelcome() {
   write(WELCOMED, "1");
   refresh();
+}
+
+/** Every change is saved at once. This finishes the field in use and says so. */
+async function saveNow() {
+  if (!state.design || !can("edit_project")) return;
+  const field = document.activeElement;
+  const wrong = [...document.querySelectorAll("#view input")].find((el) => el.value !== el.defaultValue && !el.checkValidity());
+  if (wrong) {
+    toast(tr("Not saved: please correct the marked value.", "저장하지 않았습니다. 표시된 값을 바르게 고치세요."), { type: "error" });
+    wrong.reportValidity();
+    return;
+  }
+  if (field?.matches("#view input, #view textarea")) field.blur();
+  if (state.offline) {
+    toast(tr("Not saved yet: the server cannot be reached. The change is saved as soon as the connection is back.",
+      "아직 저장하지 못했습니다. 서버에 연결되면 바로 저장합니다."), { type: "error" });
+    return;
+  }
+  if (await saved()) {
+    toast(tr("The project is saved.", "프로젝트를 저장했습니다."), {
+      type: "success", action: { label: tr("Save as a file", "파일로 저장"), run: () => COMMANDS.backup() },
+    });
+  }
 }
 
 async function stepBy(direction) {
@@ -379,6 +408,9 @@ document.addEventListener("keydown", (evt) => {
     if (isTyping(el) && (el.value !== el.defaultValue || !el.closest(".data-table, .settings-grid"))) return;
     evt.preventDefault();
     stepBy(key === "y" || evt.shiftKey ? "redo" : "undo");
+  } else if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && !evt.shiftKey && key === "s") {
+    evt.preventDefault(); // otherwise the browser offers to save the page
+    saveNow();
   } else if (evt.key === "?" && !isTyping(el)) {
     openShortcuts();
   } else if (evt.key === "Enter" && el.matches(".data-table input.input-inline")) {
@@ -485,7 +517,10 @@ function showStartError(err) {
 }
 
 window.addEventListener("session-ended", () => {
-  if (document.getElementById("view")) start(tr("Your session has ended. Please sign in again.", "세션이 끝났습니다. 다시 로그인하세요."));
+  if (!document.getElementById("view")) return;
+  start(state.saving
+    ? tr("Your session has ended and the last change was not saved. Please sign in again and repeat it.", "세션이 끝나 마지막 변경을 저장하지 못했습니다. 다시 로그인한 뒤 변경을 반복하세요.")
+    : tr("Your session has ended. Please sign in again.", "세션이 끝났습니다. 다시 로그인하세요."));
 });
 
 if ("serviceWorker" in navigator && !isMobileApp) navigator.serviceWorker.register("/sw.js").catch(() => {});

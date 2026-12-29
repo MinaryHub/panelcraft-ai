@@ -20,6 +20,7 @@ from pypdf.errors import PyPdfError
 from backend.config import MIB
 from backend.engine.calculator import POWER_SYSTEM_SPECS
 from backend.models import CustomCatalogItem, LoadUnit, ProjectSettings
+from backend.part_text import stated_icu_ka
 
 MAX_ROWS = 5000
 MAX_COLUMNS = 60
@@ -107,6 +108,9 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s_\-/·.()\[\]]+", "", text.lower())
 
 
+_WHOLE_WORDS = ("icu", "amp")  # short names that other words contain
+
+
 class _Table:
     """Data rows addressed by column names instead of positions."""
 
@@ -115,6 +119,7 @@ class _Table:
         if len(rows) < 2:
             raise ImportFileError("The table needs a header row and at least one data row.")
         self.header = [_normalize(cell) for cell in rows[0]]
+        self.titles = [cell.lower() for cell in rows[0]]
         self.rows = rows[1:]
         self.index: dict[str, int] = {}
         # An exact header wins over one that only contains the name, and no column is used twice.
@@ -126,7 +131,10 @@ class _Table:
     def _assign(self, key: str, names: tuple[str, ...], exact: bool) -> None:
         for name in names:
             for i, header in enumerate(self.header):
-                if i not in self.index.values() and (header == name if exact else name in header):
+                found = header == name if exact else name in header
+                if found and name in _WHOLE_WORDS and not re.search(rf"(?<![a-z]){name}(?![a-z])", self.titles[i]):
+                    continue  # "Particulars" is not a breaking capacity
+                if found and i not in self.index.values():
                     self.index[key] = i
                     return
 
@@ -141,6 +149,14 @@ _NUMBER = re.compile(r"-?\d+(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
 def _number(text: str) -> Optional[float]:
     match = _NUMBER.search(text)
     return float(match.group().replace(",", "")) if match else None
+
+
+def _breaking_capacity_ka(text: str) -> Optional[float]:
+    """``36``, ``36 kA``, ``415V 36kA`` or ``50/36/25``, of which the smallest one is safe at every voltage."""
+    stated = stated_icu_ka(text)
+    if stated is None and re.fullmatch(r"[\d.\s]+(?:/[\d.\s]+)+", text.strip()):
+        stated = stated_icu_ka(f"{text} kA")
+    return _number(text) if stated is None else stated
 
 
 def _power_kw(text: str) -> Optional[float]:
@@ -280,6 +296,7 @@ CATEGORY_ALIASES: dict[str, str] = {
     "mc": "MC", "contactor": "MC", "접촉기": "MC", "전자접촉기": "MC", "전자개폐기": "MC",
     "inverter": "INVERTER", "vfd": "INVERTER", "인버터": "INVERTER",
     "servo": "SERVO", "서보": "SERVO",
+    "transformer": "TRANSFORMER", "변압기": "TRANSFORMER", "트랜스": "TRANSFORMER",
     "smps": "SMPS", "powersupply": "SMPS", "전원공급기": "SMPS", "파워서플라이": "SMPS",
 }
 
@@ -289,7 +306,8 @@ _CATALOG_COLUMNS: dict[str, tuple[str, ...]] = {
     "manufacturer": ("manufacturer", "vendor", "maker", "제조사", "메이커"),
     "price": ("price", "단가", "가격", "krw"),
     "lead": ("leadtime", "lead", "납기"),
-    "rated": ("rated", "rating", "정격", "용량", "전류", "kw", "amp"),
+    "icu": ("icu", "차단용량", "breakingcapacity"),  # before "용량", which it contains
+    "rated": ("rated", "rating", "정격", "용량", "전류", "kw", "kva", "amp"),
     "spec": ("spec", "규격", "사양", "설명"),
 }
 
@@ -311,19 +329,20 @@ def parse_catalog_file(filename: str, data: bytes) -> tuple[list[CustomCatalogIt
         rated_text = table.cell(row, "rated")
         rated = _power_kw(rated_text) if category in ("INVERTER", "SERVO") else _number(rated_text)
         if not rated or rated <= 0:
-            warnings.append(f"Row {number} skipped: no rated value (A or kW) above 0 ({part})")
+            warnings.append(f"Row {number} skipped: no rated value (A, kW or kVA) above 0 ({part})")
             continue
         maker = table.cell(row, "manufacturer") or "사내표준"
         # The same part always gets the same id, and two different parts never share one.
         digest = hashlib.sha256(f"{category}|{maker}|{part}".casefold().encode()).hexdigest()[:16]
         lead = _number(table.cell(row, "lead"))
+        icu = _breaking_capacity_ka(table.cell(row, "icu")) if category == "MCCB" else None
         try:
             item = CustomCatalogItem(
                 id=f"CUST-{category}-{digest}", category=category,  # type: ignore[arg-type]
                 manufacturer=maker, part_number=part, rated_value=rated,
                 spec=table.cell(row, "spec") or f"{maker} {category} {rated:g}",
                 unit_price_krw=round(_number(table.cell(row, "price")) or 0),
-                lead_time_days=3 if lead is None else round(lead),
+                lead_time_days=3 if lead is None else round(lead), icu_ka=icu,
             )
         except ValidationError as exc:
             warnings.append(f"Row {number} skipped: {_reason(exc)}")
@@ -390,10 +409,11 @@ def export_load_template_csv() -> str:
 
 def export_catalog_template_csv() -> str:
     return _template([
-        ["분류(Category)", "제조사(Manufacturer)", "파트넘버(PartNumber)", "정격값(A 또는 kW)", "규격(Spec)", "단가(KRW)", "납기(Days)"],
-        ["MCCB", "LS Electric", "ABS50c-CUST-30A", "30", "사내표준 MCCB 3P 50AF/30AT", "49000", "2"],
-        ["MC", "LS Electric", "MC-18b-STD-24V", "18", "사내표준 전자접촉기 18A DC24V", "26500", "1"],
-        ["INVERTER", "LS Electric", "LSLV0015G100-STD", "1.5", "사내표준 인버터 3P 380V 1.5kW", "295000", "3"],
-        ["SERVO", "Mitsubishi Electric", "MR-J5-70G-STD", "0.75", "사내표준 서보 드라이브 750W", "590000", "5"],
-        ["SMPS", "MeanWell", "NDR-240-24-STD", "10", "사내표준 SMPS DC24V 10A", "61000", "2"],
+        ["분류(Category)", "제조사(Manufacturer)", "파트넘버(PartNumber)", "정격값(A, kW 또는 kVA)", "차단용량(Icu, kA)", "규격(Spec)", "단가(KRW)", "납기(Days)"],
+        ["MCCB", "LS Electric", "ABS50c-CUST-30A", "30", "14", "사내표준 MCCB 3P 50AF/30AT", "49000", "2"],
+        ["MC", "LS Electric", "MC-18b-STD-24V", "18", "", "사내표준 전자접촉기 18A DC24V", "26500", "1"],
+        ["INVERTER", "LS Electric", "LSLV0015G100-STD", "1.5", "", "사내표준 인버터 3P 380V 1.5kW", "295000", "3"],
+        ["SERVO", "Mitsubishi Electric", "MR-J5-70G-STD", "0.75", "", "사내표준 서보 드라이브 750W", "590000", "5"],
+        ["SMPS", "MeanWell", "NDR-240-24-STD", "10", "", "사내표준 SMPS DC24V 10A", "61000", "2"],
+        ["TRANSFORMER", "-", "TR-3K-380-220-STD", "3", "", "사내표준 변압기 3kVA 380/220V", "350000", "7"],
     ])

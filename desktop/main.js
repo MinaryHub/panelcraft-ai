@@ -161,6 +161,19 @@ function createWindow() {
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   });
   mainWindow.on("closed", () => (mainWindow = null));
+  // The page objects to closing while a change is not saved. Without an answer here the window would just stay open.
+  mainWindow.webContents.on("will-prevent-unload", (event) => {
+    const leave = !server?.ready || dialog.showMessageBoxSync(mainWindow, {
+      type: "warning",
+      title: "PanelCraft AI",
+      message: tr("The last change is not saved yet.", "마지막 변경이 아직 저장되지 않았습니다."),
+      buttons: [tr("Close without saving", "저장하지 않고 닫기"), tr("Cancel", "취소")],
+      defaultId: 1,
+      cancelId: 1,
+    }) === 0;
+    if (leave) event.preventDefault(); // here this means: unload the page
+    else quitting = false;
+  });
   if (server?.ready) mainWindow.loadURL(server.url);
   else mainWindow.loadFile(SPLASH);
 }

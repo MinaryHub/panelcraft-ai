@@ -1,4 +1,4 @@
-/** All projects of the organization: find, open, duplicate, back up and delete them. */
+/** All projects of the organization: find, open, duplicate, save as a file and delete them. */
 
 import { confirmDialog, html, mount, on, openDialog, saveBlob, toast } from "../dom.js";
 import { dateTime, tr } from "../i18n.js";
@@ -47,17 +47,17 @@ async function restoreBackup(file) {
     content = null;
   }
   if (content?.format !== FORMAT || !Array.isArray(content.project?.loads)) {
-    throw new Error(tr("This file is not a project backup.", "프로젝트 백업 파일이 아닙니다."));
+    throw new Error(tr("This is not a project file of PanelCraft AI.", "PanelCraft AI 프로젝트 파일이 아닙니다."));
   }
   await createProject(created(content.project)); // the server checks every value
-  toast(tr(`Imported "${content.project.name}" as a new project.`, `"${content.project.name}"을(를) 새 프로젝트로 가져왔습니다.`), { type: "success" });
+  toast(tr(`Opened "${content.project.name}" as a new project.`, `"${content.project.name}"을(를) 새 프로젝트로 열었습니다.`), { type: "success" });
 }
 
 export function openProjects() {
   const editable = can("edit_project");
   let words = [];
   const dialog = openDialog({
-    title: tr("Projects", "프로젝트 목록"),
+    title: tr("Open a project", "프로젝트 열기"),
     wide: true,
     cancel: tr("Close", "닫기"),
     body: html`
@@ -75,7 +75,7 @@ export function openProjects() {
         p.client || "–", p.loads.length, dateTime(p.updated_at),
         html`<span class="row-actions">
           ${editable && html`<button type="button" class="btn-link" data-duplicate="${p.id}">${tr("Duplicate", "복제")}</button>`}
-          <button type="button" class="btn-link" data-backup="${p.id}">${tr("Back up", "백업")}</button>
+          <button type="button" class="btn-link" data-backup="${p.id}">${tr("Save as a file", "파일로 저장")}</button>
           ${editable && html`<button type="button" class="btn-link danger" data-delete="${p.id}" aria-label="${tr("Delete", "삭제")} ${p.name}">${tr("Delete", "삭제")}</button>`}</span>`,
       ]),
       { empty: tr("No project found.", "찾는 프로젝트가 없습니다."), scroll: "projects" },
@@ -100,7 +100,7 @@ export function openProjects() {
   }));
   if (!editable) return;
   mount(dialog.el.querySelector(".modal-extra"), html`
-    <label class="btn btn-secondary file-button">${tr("Import a backup", "백업 가져오기")}<input type="file" name="backup" accept=".json" /></label>`);
+    <label class="btn btn-secondary file-button">${tr("Open a file", "파일에서 열기")}<input type="file" name="backup" accept=".json" /></label>`);
   on(dialog.el, "change", "[name=backup]", (el) => {
     const file = el.files[0];
     if (file) andClose(() => restoreBackup(file)).finally(() => (el.value = ""));

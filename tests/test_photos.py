@@ -34,12 +34,12 @@ class AddressTableTest(unittest.TestCase):
     def test_an_exact_photo_is_for_one_part_number_only(self) -> None:
         for photo in MAKER_PHOTOS:
             if not photo.shows:
-                self.assertIsNone(re.search(r"\\[dw]|\(|\[|\+|\*", photo.parts), photo.parts)
+                self.assertIsNone(re.search(r"\\[dw]|(?<!\\)\(|\[|\+|\*", photo.parts), photo.parts)
 
     def test_series_have_limits(self) -> None:
         self.assertEqual(shows("ls electric", " xgi-cpuun "), "")
-        self.assertEqual(shows("LS Electric", "ABS50c 3P 30A"), "Metasol MCCB")
-        self.assertEqual(shows("LS Electric", "MT-32 (7.5A)"), "Metasol MT")
+        self.assertEqual(shows("LS Electric", "ABS53c/30"), "Metasol MCCB")
+        self.assertEqual(shows("LS Electric", "MT-32/3K 6~9A"), "Metasol MT")
         for maker, part in (
             ("Omron", "J7KC-50-11 DC24V"), ("Omron", "3G3MX2-A40220-E"), ("Schneider Electric", "ATV320U0220N4C"),
             ("Mitsubishi Electric", "NF400-SV 3P 300A"), ("Siemens", "XGI-CPUUN"), ("LS Electric", "XGI-D24A"),

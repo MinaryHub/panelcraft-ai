@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from backend.catalog import Size
+from backend.outlines import Size
 
 Zone = Literal["POWER", "DRIVE", "CONTROL", "TERMINAL"]
 
@@ -42,6 +42,8 @@ class PanelDevice:
     clearance_mm: float = 0.0
     """Free height for cooling air above and below."""
     unit_tag: str = ""
+    block: str = ""
+    """Devices of the same block, such as the modules on one PLC rack, are mounted side by side."""
 
 
 def strip_blocks(
@@ -50,7 +52,7 @@ def strip_blocks(
 ) -> list[PanelDevice]:
     """Rail-mounted pieces of the same kind, split into blocks that fit on one rail."""
     per_block = int(max_width_mm // pitch_mm)
-    blocks = []
+    blocks: list[PanelDevice] = []
     for index, start in enumerate(range(0, count, per_block)):
         pieces = min(per_block, count - start)
         blocks.append(

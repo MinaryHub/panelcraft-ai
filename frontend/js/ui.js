@@ -32,15 +32,23 @@ export function supplyOf(powerSystem) {
   return { voltage: volts, phases };
 }
 
-export const panel = ({ title, subtitle, actions, body, content }) => html`
-  <section class="panel">
-    <header class="panel-header">
-      <div><h2 class="panel-title">${title}</h2>${subtitle && html`<p class="panel-subtitle">${subtitle}</p>`}</div>
-      ${actions && html`<div class="actions">${actions}</div>`}
-    </header>
-    ${body && html`<div class="panel-body stack">${body}</div>`}
-    ${content}
-  </section>`;
+/** With ``fold``, a name for the open state, the panel shows only its title and the ``result`` until it is opened. */
+export function panel({ title, subtitle, actions, body, content, fold, result }) {
+  const heading = html`<div><h2 class="panel-title">${title}</h2>${subtitle && html`<p class="panel-subtitle">${subtitle}</p>`}</div>`;
+  const main = html`${body && html`<div class="panel-body stack">${body}</div>`}${content}`;
+  if (fold) {
+    return html`
+      <details class="panel fold" data-fold="${fold}">
+        <summary class="panel-header" data-key="fold-${fold}">${heading}${result}</summary>
+        ${actions && html`<div class="fold-actions actions">${actions}</div>`}${main}
+      </details>`;
+  }
+  return html`
+    <section class="panel">
+      <header class="panel-header">${heading}${actions && html`<div class="actions">${actions}</div>`}</header>
+      ${main}
+    </section>`;
+}
 
 /**
  * Columns are titles or [title, class, sort] lists; the class applies to the whole column. ``scroll`` names a
@@ -58,6 +66,9 @@ export function table(columns, rows, { empty = "–", scroll, footer } = {}) {
       </table>
     </div>`;
 }
+
+/** Device tags such as -K_S1. A line never breaks behind the hyphen of a tag. */
+export const tagList = (tags) => tags.map((tag, i) => html`${i > 0 && ", "}<span class="device-tag">${tag}</span>`);
 
 /** Column header that sorts. ``order`` is { by, descending } of the whole table. */
 export const sortable = (name, order) => ({

@@ -114,7 +114,8 @@ export const api = {
   exportFile: (id, format, params) => download(url(project(id, `/export/${format}`), params)),
 
   revisions: (id) => request(project(id, "/revisions")),
-  createRevision: (id, revision) => request(project(id, "/revisions"), post(revision)),
+  /** ``version`` is the updated_at of the design on the screen, so that nobody stores a design that was not seen. */
+  createRevision: (id, revision, version) => request(project(id, "/revisions"), { ...post(revision), headers: { "If-Match": `"${version}"` } }),
   setRevisionStatus: (id, revision, status, release_reason = "") =>
     request(project(id, `/revisions/${encodeURIComponent(revision)}/status`), { method: "PATCH", json: { status, release_reason } }),
   restoreRevision: (id, revision) => request(project(id, `/revisions/${encodeURIComponent(revision)}/restore`), { method: "POST" }),

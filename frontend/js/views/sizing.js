@@ -3,10 +3,11 @@
 import { html, mount, on, options } from "../dom.js";
 import { tr, wireSize, won } from "../i18n.js";
 import { bindPhotos, openMakerPhotos, openPhotoImport, photoCell, photosOf } from "../photos.js";
-import { badge, exportButton, facts, nextOrder, panel, sortable, table } from "../ui.js";
+import { badge, exportButton, facts, nextOrder, panel, sortable, table, tagList } from "../ui.js";
 import { can } from "../workspace.js";
 
 const unknown = () => tr("unknown", "미확인");
+const price = (value) => (value ? won(value) : "–"); // 0 means that no price is known
 const icu = (ka) => (ka ? `Icu ${ka} kA` : `Icu ${unknown()}`);
 
 const itemName = (item) =>
@@ -34,8 +35,8 @@ function powerPanel({ project, power_summary: s }) {
       [tr("Connected / demand power", "설비 용량 / 수용 용량"), html`${s.total_connected_kw} kW / <strong>${s.total_demand_kw} kW</strong>`],
       [tr("Rated / demand current", "정격 전류 / 수용 전류"), html`${s.total_rated_current_a} A / <strong>${s.total_demand_current_a} A</strong>`],
       [tr("Main breaker (-Q0)", "주 차단기 (-Q0)"), html`<strong>${s.main_breaker_part}</strong> (${s.main_breaker_rating_a} A, ${icu(s.main_breaker_icu_ka)})`],
-      [tr("Lowest breaker capacity (Icu)", "차단기 최소 차단용량 (Icu)"), s.panel_sccr_ka ? `${s.panel_sccr_ka} kA` : unknown()],
-      [tr("Main cable", "인입 케이블"), html`<strong>${wireSize(s.main_wire_sq, s.main_wire_parallel)}</strong> (${s.main_wire_awg}, Iz ${s.main_wire_ampacity_a} A)`],
+      [tr("Short-circuit rating of the panel", "제어반 단락 정격 (SCCR)"), html`<strong>${s.panel_sccr_ka ? `${s.panel_sccr_ka} kA` : unknown()}</strong> <span class="muted">${s.sccr_basis}</span>`],
+      [tr("Main cable", "인입 케이블"), html`<strong>${wireSize(s.main_wire_sq, s.main_wire_parallel)}</strong> (${s.main_wire_awg}, Iz ${s.main_wire_ampacity_a} A, dU ${s.main_wire_voltage_drop_pct} %)${s.feeder_sq_assumed ? "" : html` <span class="muted">${tr("existing cable", "기존 케이블")}</span>`}`],
       [tr("Step-down transformer (-T1)", "강압 변압기 (-T1)"), s.transformer_part ? html`<strong>${s.transformer_part}</strong> (${s.transformer_kva} kVA, ${s.transformer_phases}~)` : tr("Not required", "불필요")],
       [tr("24 V DC supply", "DC 24V 전원"), html`<strong>${s.smps_count > 1 && `${s.smps_count}× `}${s.smps_selected_part}</strong> (${s.total_dc24v_current_a} / ${s.smps_capacity_a} A, ${smpsLoad} %)`],
     ]),
@@ -66,7 +67,12 @@ function thermalPanel({ project, power_summary: s }) {
 
 function selectivityPanel({ power_summary: s }) {
   const level = { TOTAL: ["INFO", tr("Selective", "완전 협조")], PARTIAL: ["WARNING", tr("Partial", "부분 협조")], NON_SELECTIVE: ["ERROR", tr("Not selective", "협조 불가")] };
+  const low = s.selectivity_checks.filter((c) => c.downstream_icu_ka && !c.breaking_ok).length;
+  const open = s.selectivity_checks.filter((c) => c.coordination_status !== "TOTAL").length;
   return panel({
+    fold: "selectivity",
+    result: low ? badge("ERROR", tr(`${low} × breaking capacity too low`, `차단용량 부족 ${low}건`))
+      : open ? badge("WARNING", tr(`${open} × selectivity to check`, `협조 확인 ${open}건`)) : badge("INFO", "OK"),
     title: tr("Short circuit and selectivity (IEC 60909)", "단락전류 및 보호협조 (IEC 60909)"),
     subtitle: tr(
       `Main busbar: Ik3 ${s.ik3_main_ka} kA, peak ${s.ip_peak_ka} kA, minimum Ik1 ${s.ik1_min_ka} kA`,
@@ -78,7 +84,7 @@ function selectivityPanel({ power_summary: s }) {
         ["Ik3", "num"], [tr("Ratio", "정격비"), "num"], tr("Selectivity", "협조"), tr("Breaking capacity", "차단용량"), tr("Note", "비고"),
       ],
       s.selectivity_checks.map((c) => [
-        c.tag, c.name, `${c.upstream_part} (${c.upstream_rating_a} A)`, `${c.downstream_part} (${c.downstream_rating_a} A, ${icu(c.downstream_icu_ka)})`,
+        c.tag, c.name, `${c.upstream_tag} ${c.upstream_part} (${c.upstream_rating_a} A)`, `${c.downstream_part} (${c.downstream_rating_a} A, ${icu(c.downstream_icu_ka)})`,
         `${c.ik3_branch_ka} kA`, `${c.selectivity_ratio}×`, badge(...level[c.coordination_status]),
         !c.downstream_icu_ka ? badge("WARNING", unknown()) : c.breaking_ok ? badge("INFO", "OK") : badge("ERROR", tr("Too low", "부족")), c.note,
       ]),
@@ -89,14 +95,14 @@ function selectivityPanel({ power_summary: s }) {
 
 const statusName = (text) =>
   ({
-    Active: tr("Active", "정상"),
+    "Catalog part": tr("Catalog part", "카탈로그 품목"),
     "Confirm part number": tr("Confirm part number", "품번 확인 필요"),
     Unresolved: tr("To be selected", "미선정"),
     "Estimated length": tr("Estimated length", "추정 길이"),
   })[text] || text;
 
 function status(text) {
-  if (text === "Active") return "";
+  if (text === "Catalog part") return ""; // the usual case needs no label
   return badge({ Unresolved: "ERROR", "Confirm part number": "WARNING" }[text] || "INFO", statusName(text));
 }
 
@@ -160,8 +166,9 @@ function bomPanel(design) {
         column(tr("Lead time", "납기"), "lead", "num"),
       ],
       items.map((b) => [
-        b.line_no, photoCell(b, photoOf(b)), html`<strong>${b.category}</strong>`, b.iec_tags.join(", "), b.manufacturer, b.part_number, b.spec, status(b.lifecycle_status),
-        `${b.quantity}${b.unit === "EA" ? "" : ` ${b.unit.toLowerCase()}`}`, won(b.unit_price_krw), won(b.total_price_krw), tr(`${b.lead_time_days} d`, `${b.lead_time_days}일`),
+        b.line_no, photoCell(b, photoOf(b)), html`<strong>${b.category}</strong>`, tagList(b.iec_tags), b.manufacturer, b.part_number, b.spec, status(b.lifecycle_status),
+        `${b.quantity}${b.unit === "EA" ? "" : ` ${b.unit.toLowerCase()}`}`, price(b.unit_price_krw), price(b.total_price_krw),
+        b.lead_time_days ? tr(`${b.lead_time_days} d`, `${b.lead_time_days}일`) : "–",
       ]),
       {
         empty: bom.length ? tr("No item matches the filter.", "조건에 맞는 품목이 없습니다.") : "–",
@@ -192,18 +199,41 @@ function renderBom(container, design) {
   on(root, "click", "[data-photos]", (el) => (el.dataset.photos === "makers" ? openMakerPhotos : openPhotoImport)(tenantId, design.bom));
 }
 
+function supplyPanel({ power_summary: s }) {
+  return panel({
+    fold: "supplies",
+    title: tr("Supply circuits inside the panel", "내부 기기 전원 회로"),
+    subtitle: tr("Transformer, 24 V supply, PLC, cooling and safety contactors", "변압기·DC 24V 전원·PLC·냉각 장치·안전 접촉기"),
+    content: table(
+      [
+        [tr("Device", "기기"), "mono"], tr("Purpose", "용도"), [tr("Supplied from", "전원"), "mono"], [tr("Voltage", "전압"), "num"], [tr("Current", "전류"), "num"],
+        [tr("Breaker / contactor", "차단기 / 접촉기"), "mono"], [tr("Wire", "전선"), "num"],
+      ],
+      [
+        ...s.supply_circuits.map((c) => [c, [c.device_tag], c.name, `${c.breaker_tag} ${c.breaker_part} (${c.breaker_rating_a} A)`]),
+        ...s.safety_groups.map((g) => [g, g.switch_tags, tr("Safety contactors, main contacts", "안전 접촉기 주접점"), `${g.contactor_part} (${g.contactor_rating_a} A)`]),
+      ].map(([c, tags, name, part]) => [
+        tagList(tags), name, c.source_tag, `${c.voltage_v} V ${c.phases}~`, `${c.current_a} A`, part,
+        html`${wireSize(c.wire_sq, c.wire_parallel)}<br /><span class="muted">${c.wire_awg}</span>`,
+      ]),
+      { empty: tr("No supply circuits.", "전원 회로가 없습니다."), scroll: "supplies" },
+    ),
+  });
+}
+
 function calculationPanel({ load_calculations: calcs }) {
   return panel({
+    fold: "circuits",
     title: tr("Branch circuits", "분기 회로 계산"),
     subtitle: tr("Rated current, protection, wire and voltage drop with the applied formula", "정격전류·보호·전선·전압강하와 적용 수식"),
     content: table(
       [
-        [tr("Tag", "태그"), "mono"], tr("Load", "부하"), [tr("Devices", "기기"), "mono"], [tr("Rated", "정격"), "num"], [tr("Starting", "기동"), "num"],
+        [tr("Tag", "태그"), "mono"], tr("Load", "부하"), [tr("Devices / supply", "기기 / 전원"), "mono"], [tr("Rated", "정격"), "num"], [tr("Starting", "기동"), "num"],
         [tr("Breaker", "차단기"), "mono"], [tr("Drive / contactor", "드라이브 / 접촉기"), "mono"], [tr("Wire", "전선"), "num"], ["Iz", "num"],
         [tr("Voltage drop", "전압강하"), "num"], [tr("Heat", "발열"), "num"], [tr("Formula", "수식"), "mono small"], tr("EPLAN macro", "EPLAN 매크로"),
       ],
       calcs.map((c) => [
-        c.tag, c.name, c.iec_device_tag, `${c.rated_current_a} A`, c.phases ? `${c.starting_current_a} A` : "–",
+        c.tag, c.name, html`${tagList(c.iec_device_tag.split(", "))}<br /><span class="muted">${tagList([c.source_tag, ...c.safety_tags])}</span>`, `${c.rated_current_a} A`, c.phases ? `${c.starting_current_a} A` : "–",
         `${c.breaker_part} (${c.breaker_rating_a} A${c.breaker_icu_ka ? `, ${c.breaker_icu_ka} kA` : ""})`, c.drive_part || c.contactor_part || "–",
         html`${wireSize(c.wire_sq, c.wire_parallel)}<br /><span class="muted">${c.wire_awg}</span>`, `${c.wire_ampacity_a} A`, `${c.voltage_drop_pct} %`,
         `${c.heat_loss_w} W`, c.formula_trace,
@@ -218,6 +248,7 @@ export function renderSizing(container, design) {
   const root = mount(container, html`
     ${unresolvedPanel(design.power_summary.unresolved_parts)}
     <div class="grid-2">${powerPanel(design)}${thermalPanel(design)}</div>
-    ${selectivityPanel(design)}<div data-part="bom"></div>${calculationPanel(design)}`);
+    <div data-part="bom"></div>
+    ${selectivityPanel(design)}${calculationPanel(design)}${supplyPanel(design)}`);
   renderBom(root.querySelector("[data-part=bom]"), design);
 }

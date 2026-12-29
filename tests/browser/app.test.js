@@ -64,7 +64,7 @@ async function open(t, { env = {}, context = DESKTOP, script = null } = {}) {
     await page.waitForTimeout(50);
     await page.waitForFunction(() => /(saved|저장됨)$/.test(document.getElementById("saveState").textContent.trim()));
   };
-  return { page, url, saved, check: () => assert.deepEqual(problems, []) };
+  return { page, url, saved, check: (expected = /^$/) => assert.deepEqual(problems.filter((p) => !expected.test(p)), []) };
 }
 
 /** What Capacitor adds to the page. ``openDocuments`` is false on Android versions that protect the folder. */
@@ -120,6 +120,81 @@ describe("interface", { concurrency: 3 }, () => {
     await page.click("#sidebar [data-tab=loads]");
     assert.equal(await quantity.inputValue(), "9");
     check();
+  });
+
+  test("projects are created, saved, opened and kept as a file", async (t) => {
+    const { page, saved, check } = await open(t);
+    const title = page.locator("#main h2").first();
+    const example = await title.textContent();
+    await page.click("[data-command=new-project]");
+    await page.fill("dialog [name=name]", "Press line");
+    await page.click("dialog [data-action=empty]");
+    await page.waitForFunction(() => document.querySelector("#main h2").textContent === "Press line");
+
+    // Save also takes the value that is still being typed, but no wrong one.
+    const ambient = page.locator("[data-setting=ambient_temp_c]");
+    await ambient.fill("38");
+    await page.keyboard.press("Control+s");
+    await page.waitForSelector("#toast.toast-success");
+    await ambient.fill("99");
+    await page.click("[data-command=save]");
+    await page.waitForSelector("#toast.toast-error");
+    await page.reload();
+    assert.equal(await ambient.inputValue(), "38");
+
+    // Rarely needed conditions stay folded until somebody opens them, and then open while they are edited.
+    const feeder = page.locator("[data-setting=feeder_sq_mm2]");
+    assert.equal(await feeder.isVisible(), false);
+    await page.click("[data-fold=more-settings] summary");
+    await feeder.fill("25");
+    await feeder.press("Tab");
+    await saved();
+    assert.equal(await feeder.isVisible(), true);
+
+    await page.click("[data-command=projects]");
+    const row = page.locator("dialog tr", { hasText: "Press line" });
+    const [file] = await Promise.all([page.waitForEvent("download"), row.locator("[data-backup]").click()]);
+    await page.locator("dialog [data-open]", { hasText: example }).click();
+    await page.waitForFunction((name) => document.querySelector("#main h2").textContent === name, example);
+
+    await page.click("[data-command=projects]");
+    await page.setInputFiles("dialog [name=backup]", { name: "a.panelcraft.json", mimeType: "application/json", buffer: fs.readFileSync(await file.path()) });
+    await page.waitForFunction(() => document.querySelector("#main h2").textContent === "Press line");
+    assert.equal(await feeder.inputValue(), "25");
+    await page.click("[data-command=projects]");
+    assert.equal(await page.locator("dialog tr", { hasText: "Press line" }).count(), 2);
+    check();
+  });
+
+  test("a change survives a lost connection", async (t) => {
+    const { page, url, saved, check } = await open(t);
+    const name = page.locator("[data-setting=name]");
+    const id = await page.locator(".project-title .mono").textContent();
+    // Not page.route(): it misses requests as soon as the service worker has started.
+    await page.context().setOffline(true);
+    await name.fill("Typed without a connection");
+    await name.press("Tab");
+    await page.waitForFunction(() => /waiting for the server/.test(document.getElementById("saveState").textContent));
+    assert.equal(await name.inputValue(), "Typed without a connection");
+    await page.context().setOffline(false);
+    await saved();
+    const stored = async () => (await (await fetch(`${url}/api/projects/${id}/design`)).json()).project;
+    assert.equal((await stored()).name, "Typed without a connection");
+
+    // Somebody else changes and then deletes the project.
+    await fetch(`${url}/api/projects`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(await stored()), client: "Changed elsewhere" }),
+    });
+    await name.fill("Second");
+    await name.press("Tab");
+    await page.waitForSelector("#toast.toast-error:has-text('Someone else changed')");
+    assert.equal(await page.inputValue("[data-setting=client]"), "Changed elsewhere");
+    await fetch(`${url}/api/projects/${id}`, { method: "DELETE" });
+    await name.fill("Third");
+    await name.press("Tab");
+    await page.waitForSelector("#toast.toast-error:has-text('deleted this project')");
+    assert.equal((await fetch(`${url}/api/projects/${id}/design`)).status, 404);
+    check(/ERR_INTERNET_DISCONNECTED/);
   });
 
   test("text from users is never run as HTML", async (t) => {

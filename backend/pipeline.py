@@ -11,7 +11,7 @@ import threading
 
 from backend.engine import texts
 from backend.engine.calculator import compute_electrical_and_bom
-from backend.engine.io_plc import build_plc_and_io
+from backend.engine.io_plc import assign_relays, build_plc_and_io
 from backend.engine.layout import build_panel_layout
 from backend.engine.rules import run_design_verification
 from backend.engine.schematic import build_terminals, synthesize_schematics
@@ -42,7 +42,7 @@ def _wire_bom(project: Project, layout: PanelLayout, first_line: int) -> list[Bo
                 line_no=number,
                 category="판넬 내부 배선 (Panel Wire)",
                 iec_tags=["-W_INT"],
-                manufacturer="LS Cable / KIV",
+                manufacturer="-",
                 part_number=f"KIV-{wire.wire_sq}SQ",
                 spec=f"{kind}: {wire.purpose} ({wire.route_count} wires)",
                 quantity=int(wire.total_length_m),
@@ -64,6 +64,9 @@ def _translate(
         item.spec = texts.bom_spec(texts.remark(item.spec, language), language)
         item.lifecycle_status = texts.bom_status(item.lifecycle_status, language)
     summary.cooling_solution = texts.remark(summary.cooling_solution, language)
+    summary.sccr_basis = texts.remark(summary.sccr_basis, language)
+    for circuit in summary.supply_circuits:
+        circuit.name = texts.remark(circuit.name, language)
     summary.enclosure_size_mm = texts.remark(summary.enclosure_size_mm, language)
     for check in summary.selectivity_checks:
         check.note = texts.remark(check.note, language)
@@ -117,6 +120,7 @@ def _compute(
     plc_modules, plc_channels, st_code = build_plc_and_io(project)
     electrical = compute_electrical_and_bom(project, plc_modules, catalog, macros)
     summary, calcs = electrical.summary, electrical.calcs
+    assign_relays(plc_channels, calcs)
     layout = build_panel_layout(project, summary, calcs, plc_modules, electrical.placement)
     bom = electrical.bom + _wire_bom(project, layout, len(electrical.bom) + 1)
     _translate(project.settings.document_language, bom, summary, calcs, layout)
@@ -133,7 +137,7 @@ def _compute(
         plc_modules=plc_modules,
         plc_channels=plc_channels,
         plc_st_code=st_code,
-        terminals=build_terminals(calcs, plc_channels),
+        terminals=build_terminals(calcs, plc_channels, summary.supply_circuits),
         rule_checks=rule_checks,
         schematic_sheets=synthesize_schematics(project, summary, calcs, plc_modules, plc_channels, tenant_name=tenant_name),
         panel_layout=layout,

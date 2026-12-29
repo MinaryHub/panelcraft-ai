@@ -1,7 +1,7 @@
 {
   "name": "panelcraft-ai-desktop",
   "productName": "PanelCraft AI",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "Control panel design automation for the desktop",
   "main": "main.js",
