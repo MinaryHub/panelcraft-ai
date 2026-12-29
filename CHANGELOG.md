@@ -2,6 +2,41 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
+## [0.10.0] - 2026-12-29
+This version joins two lines of development: the rewrite of version 0.9 and the parts data and calculations that were checked against the catalogues of the manufacturers. **Recalculate existing designs before you order**: parts, enclosure, cooling, breaking capacity, prices and findings can change.
+
+### Parts
+- Breakers, contactors, overload relays, drives, PLC modules, safety relays, surge protection, enclosures and cooling units have part numbers and ratings from the catalogues. Before, many were generated from a pattern and did not exist or belonged to another rating.
+- **The breaking capacity depends on the mains voltage.** Before, one value was used for all voltages and was too high at 440 V and 480 V. `ERC-005` can appear on designs that passed before.
+- Overload relays are chosen by their setting range, and the bill of materials states the setting.
+- PLC racks are complete: base unit or chassis, extension bases, front connectors, rail and power supplies.
+- Products without a known type name no manufacturer and stay marked until somebody chooses one.
+- Company parts can state their breaking capacity (new column `Icu`), and control transformers can be company parts.
+
+### Calculations
+- The equipment of the panel itself has supply circuits: step-down transformer, 24 V supplies, PLC racks, filter fans and coolers, with breaker, wire, terminals, drawing and layout.
+- PLC outputs switch contactors and valves through interposing relays, and the real power of the coils is part of the 24 V load.
+- The step-down transformer is sized for its most heavily loaded phase.
+- Wires are sized for the temperature inside the panel.
+- The output of coolers follows the ambient temperature, and filter fans count with dirty filter mats.
+- Existing incoming cable and tested short-circuit rating (SCCR) can be entered.
+
+### Panel layout
+- Devices have the sizes of their data sheets.
+- Enclosures wider than 1200 mm consist of bays, each with its own mounting plate. No device is placed across a joint, and `LAY-005` reports one that was moved there.
+- Free space is used better, so some panels need a smaller enclosure.
+
+### Interface
+- **New project**, **Open** and **Save** are next to each other. `Ctrl+S` also stores the value that is still being typed and says when a value cannot be used.
+- Conditions that are rarely needed and long calculation tables are folded, with their result in the title.
+- A change is kept and saved later when the server cannot be reached. The desktop app asks before it closes with a change that is not saved.
+
+### Fixed
+- Saving no longer brings back a project that somebody else has deleted.
+- A change that waits for the server can no longer end up in a project that was opened in the meantime.
+- A revision is refused when somebody changed the project after you looked at it.
+- An administrator of one organization can no longer create or change the account of a platform administrator.
+
 ## [0.9.0] - 2026-12-25
 ### Before you update
 - **Servers now require a sign-in.** With PostgreSQL, `PANELCRAFT_ENV=production` or `PANELCRAFT_AUTH_REQUIRED=true` every request needs an account. Set `PANELCRAFT_ADMIN_EMAIL` and `PANELCRAFT_ADMIN_PASSWORD` to create the first administrator. Demo accounts work only on the local computer.

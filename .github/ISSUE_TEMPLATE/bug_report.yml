@@ -7,7 +7,7 @@ body:
     id: version
     attributes:
       label: PanelCraft AI Version
-      placeholder: "0.9.0 (Settings › Version and support)"
+      placeholder: "0.10.0 (Settings › Version and support)"
     validations:
       required: true
   - type: dropdown

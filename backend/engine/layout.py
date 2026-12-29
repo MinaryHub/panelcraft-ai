@@ -9,7 +9,9 @@ from __future__ import annotations
 import html
 import math
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import groupby
 
 from backend.catalog import EnclosureSpec, sq_to_awg
 from backend.engine.devices import PanelDevice
@@ -81,6 +83,11 @@ class _Row:
     def height(self) -> float:
         return max(d.size[1] for d, _ in self.devices)
 
+    @property
+    def space(self) -> float:
+        """Height including the free space around the devices and the duct below."""
+        return 2 * self.gap + self.height + DUCT_H
+
 
 def _segments(enclosure: EnclosureSpec) -> list[tuple[float, float]]:
     """Usable x ranges, one per bay, in plate coordinates."""
@@ -89,40 +96,78 @@ def _segments(enclosure: EnclosureSpec) -> list[tuple[float, float]]:
 
 
 def _spacing(device: PanelDevice) -> float:
-    if device.tag.startswith("-A1."):
+    if device.block:
         return 0.0  # PLC modules plug into each other
+    if device.tag.startswith("-Q"):
+        return 8.0
     return 20.0 if device.clearance_mm >= 100 else 10.0
 
 
+# Order inside a zone: incoming supply, breakers, contactors, transformer; then 24 V, PLC, safety, relays. The first match counts.
+_TAG_ORDER = (
+    ("-Q0", 0), ("-F0", 1), ("-QT", 3), ("-QG", 3), ("-QA", 3), ("-QC", 3), ("-Q", 2), ("-K_SAF", 12), ("-K_S", 5),
+    ("-KY", 14), ("-KA", 14), ("-K", 4), ("-T", 6), ("-G", 10), ("-A", 11), ("-F", 13),
+)
+RELAY_STRIPS = ("-KY", "-KA")
+
+
 def _group(device: PanelDevice) -> int:
-    """Order inside a zone: incoming supply, breakers, contactors, transformer; then 24 V, PLC, safety, relays."""
-    prefixes = ("-Q0", "-F0", "-QT", "-Q", "-K_SAF", "-K_S", "-KY", "-K", "-T", "-G", "-A1", "-F")
-    ranks = (0, 1, 3, 2, 12, 5, 14, 4, 6, 10, 11, 13)
-    return next((rank for prefix, rank in zip(prefixes, ranks) if device.tag.startswith(prefix)), 99)
+    return next((rank for prefix, rank in _TAG_ORDER if device.tag.startswith(prefix)), 99)
 
 
 def _fill_rows(devices: list[PanelDevice], enclosure: EnclosureSpec) -> tuple[list[_Row], list[PanelDevice]]:
-    segments = _segments(enclosure)
-    rows: list[_Row] = []
-    too_wide: list[PanelDevice] = []
-    for zone in ZONES:
-        segment = len(segments)  # force a new row for every zone
-        x = 0.0
-        for device in sorted((d for d in devices if d.zone == zone), key=_group):
-            width = device.size[0]
-            if all(end - start < width for start, end in segments):
-                too_wide.append(device)
-                continue
-            if segment < len(segments) and x + width > segments[segment][1]:
-                segment += 1
-                if segment < len(segments):
-                    x = segments[segment][0]
-            if segment >= len(segments):
-                rows.append(_Row(zone, []))
-                segment, x = 0, segments[0][0]
-            rows[-1].devices.append((device, x))
-            x += width + _spacing(device)
+    """Rows from top to bottom, and the devices that are wider than a bay.
+
+    The transformer is often much higher than the contactors. It moves to the row of the drives when that saves height.
+    """
+    rows, too_wide = _rows_of(devices, enclosure, lambda device: device.zone)
+    if any(device.zone == "DRIVE" for device in devices):
+        other, _ = _rows_of(devices, enclosure, lambda device: "DRIVE" if device.tag == "-T1" else device.zone)
+        if sum(row.space for row in other) < sum(row.space for row in rows):
+            return other, too_wide
     return rows, too_wide
+
+
+class _ZonePacker:
+    """Fills the rows of one zone. Every row has one space per bay, and a device goes to the first space that takes it."""
+
+    def __init__(self, zone: str, segments: list[tuple[float, float]]) -> None:
+        self.zone = zone
+        self.segments = segments
+        self.rows: list[_Row] = []
+        self.free_x: list[float] = []
+
+    def place(self, unit: list[PanelDevice], first_space: int = 0) -> int:
+        """Put the devices side by side and return the number of the space, counted over rows and bays."""
+        width = sum(d.size[0] for d in unit)
+        ends = [end for _, end in self.segments] * len(self.rows)
+        space = next((i for i in range(first_space, len(ends)) if self.free_x[i] + width <= ends[i]), len(ends))
+        if space == len(ends):
+            self.rows.append(_Row(self.zone, []))
+            self.free_x += [start for start, _ in self.segments]
+        for d in unit:
+            self.rows[space // len(self.segments)].devices.append((d, self.free_x[space]))
+            self.free_x[space] += d.size[0] + _spacing(d)
+        return space
+
+
+def _rows_of(devices: list[PanelDevice], enclosure: EnclosureSpec, zone_of: Callable[[PanelDevice], str]) -> tuple[list[_Row], list[PanelDevice]]:
+    segments = _segments(enclosure)
+    widest = max(end - start for start, end in segments)
+    rows: list[_Row] = []
+    for zone in ZONES:
+        packer = _ZonePacker(zone, segments)
+        ordered = sorted((d for d in devices if zone_of(d) == zone and d.size[0] <= widest), key=_group)
+        for _, group in groupby(ordered, key=lambda d: d.block or d.tag):
+            unit = list(group)
+            if sum(d.size[0] for d in unit) <= widest:
+                packer.place(unit)  # a rack cannot be cut at the joint between two bays
+                continue
+            space = 0
+            for d in unit:  # wider than a bay: the modules continue in the next space, in the order of their slots
+                space = packer.place([d], space)
+        rows += packer.rows
+    return rows, [d for d in devices if d.size[0] > widest]
 
 
 def place_devices(devices: list[PanelDevice], enclosure: EnclosureSpec) -> Placement:
@@ -140,9 +185,8 @@ def place_devices(devices: list[PanelDevice], enclosure: EnclosureSpec) -> Place
     fitting: list[_Row] = []
     # Terminals are where the field cables arrive, so reserve their rows first.
     for row in sorted(rows, key=lambda r: r.zone != "TERMINAL"):
-        row_h = 2 * row.gap + row.height + DUCT_H
-        if needed + row_h <= usable_h + DUCT_H:
-            needed += row_h
+        if needed + row.space <= usable_h + DUCT_H:
+            needed += row.space
             fitting.append(row)
         else:
             placement.overflow += [device for device, _ in row.devices]
@@ -165,8 +209,11 @@ def place_devices(devices: list[PanelDevice], enclosure: EnclosureSpec) -> Place
     return placement
 
 
-def _detect_layout_issues(components: list[LayoutComponent], plate_w: int, plate_h: int) -> tuple[list[LayoutIssue], set[str]]:
-    """Collisions, components beyond the plate edge and missing cooling clearance."""
+def _detect_layout_issues(components: list[LayoutComponent], placement: Placement) -> tuple[list[LayoutIssue], set[str]]:
+    """Collisions, components beyond the plate edge or across two plates, and missing cooling clearance."""
+    plate_w, plate_h = placement.plate_w, placement.plate_h
+    bay_w = placement.enclosure.width / placement.enclosure.bays
+    plates = [(bay_w * i, bay_w * (i + 1) - PLATE_MARGIN_W) for i in range(placement.enclosure.bays)]
     issues: list[LayoutIssue] = []
     in_error: set[str] = set()
 
@@ -178,6 +225,15 @@ def _detect_layout_issues(components: list[LayoutComponent], plate_w: int, plate
                     severity="ERROR", code="LAY-002", targets=[c.tag],
                     message=f"{c.tag} extends beyond the mounting plate ({plate_w} × {plate_h} mm).",
                     message_ko=f"{c.tag}이(가) 중판({plate_w} × {plate_h} mm) 밖으로 나갑니다.",
+                )
+            )
+        elif not any(start <= c.x_mm and c.x_mm + c.w_mm <= end for start, end in plates):
+            in_error.add(c.tag)
+            issues.append(
+                LayoutIssue(
+                    severity="ERROR", code="LAY-005", targets=[c.tag],
+                    message=f"{c.tag} lies across the joint between two bays. Every bay has its own mounting plate.",
+                    message_ko=f"{c.tag}이(가) 외함 이음부에 걸쳐 있습니다. 면마다 중판이 따로 있습니다.",
                 )
             )
 
@@ -257,14 +313,23 @@ def _estimate_wires(
         units = by_unit[calc.tag]
         breakers = [c for c in units if c.tag.startswith("-Q")]
         switches = [c for c in units if c.tag.startswith(("-U", "-K"))]
-        source = transformer if transformer and calc.voltage_v < summary.system_voltage_v * 0.8 else main
+        source = transformer if calc.source_tag == "-T1" else main
         lines = (3 if calc.phases == 3 else 2) * calc.wire_parallel
         for breaker, switch in zip(breakers, switches):
             run(source, breaker, lines, calc.wire_sq, "Busbar to branch breaker")
             run(breaker, switch, lines, calc.wire_sq, "Breaker to drive or contactor")
             run(switch, power_strip, lines + 1, calc.wire_sq, "Drive or contactor to -X1")
-    run(main, by_tag.get("-QT1"), summary.phases if summary.phases == 3 else 2, 2.5, "Busbar to transformer")
-    run(by_tag.get("-QT1"), transformer, summary.phases if summary.phases == 3 else 2, 2.5, "Busbar to transformer")
+    for circuit in summary.supply_circuits:
+        lines = (3 if circuit.phases == 3 else 2) * circuit.wire_parallel
+        protection = by_tag.get(circuit.breaker_tag)
+        run(transformer if circuit.source_tag == "-T1" else main, protection, lines, circuit.wire_sq, "Supply of panel equipment")
+        if circuit.field:  # with the protective conductor
+            run(protection, power_strip, lines + 1, circuit.wire_sq, "Supply of panel equipment")
+        else:
+            run(protection, by_tag.get(circuit.device_tag), lines, circuit.wire_sq, "Supply of panel equipment")
+    for c in components:
+        if c.zone == "POWER" and c.tag.startswith("-K"):
+            run(control_strip, c, 2, CONTROL_WIRE_SQ, "Contactor coils")
 
     used = {f"-A1.{m.slot}": m.used_channels for m in plc_modules}
     for c in components:
@@ -273,7 +338,7 @@ def _estimate_wires(
         if c.tag in used:
             run(c, control_strip, used[c.tag], CONTROL_WIRE_SQ, "PLC I/O to -X2")
         elif c is not supply:
-            pieces = int(c.label.rsplit("×", 1)[1]) if c.tag.startswith("-KY") else 1
+            pieces = int(c.label.rsplit("×", 1)[1]) if c.tag.startswith(RELAY_STRIPS) else 1
             run(c, control_strip, 2 * pieces, CONTROL_WIRE_SQ, "Control devices to -X2")
         if c is not supply:
             run(supply, c, 2, CONTROL_WIRE_SQ, "DC 24 V distribution")
@@ -396,13 +461,14 @@ def _render_layout_svg(
                 f'<rect x="0" y="{-cl:.1f}" width="{width:.1f}" height="{height + 2 * cl:.1f}" fill="none" '
                 f'stroke="#f97316" stroke-width="0.6" stroke-dasharray="3,2" pointer-events="none"/>'
             )
+        shown = f"{comp.tag} ×{comp.label.rsplit('×', 1)[1]}" if comp.tag.startswith(RELAY_STRIPS) else comp.tag
         parts.append(
             f'<g class="sch-device layout-comp" transform="translate({sx(off_x + comp.x_mm):.1f},{sy(off_y + comp.y_mm):.1f})" '
             f'data-device="{esc(comp.tag)}" data-desc="{esc(description)}" data-x-mm="{comp.x_mm:.1f}" data-y-mm="{comp.y_mm:.1f}" '
             f'data-w-mm="{comp.w_mm:.1f}" data-h-mm="{comp.h_mm:.1f}">{clearance}'
             f'<rect x="0" y="0" width="{width:.1f}" height="{height:.1f}" rx="2" fill="{fill}" stroke="{stroke}" '
             f'stroke-width="{2.2 if comp.tag in in_error else 1.1}"/>'
-            f"{_component_label(comp.tag, f'{comp.heat_w:g} W' if thermal_mode else size, width, height)}</g>"
+            f"{_component_label(shown, f'{comp.heat_w:g} W' if thermal_mode else size, width, height)}</g>"
         )
 
     legend_x = int(left + enclosure.width * scale) + 28
@@ -454,7 +520,7 @@ def build_panel_layout(
             comp.x_mm, comp.y_mm = round(moved["x_mm"], 1), round(moved["y_mm"], 1)
 
     plate_w, plate_h = placement.plate_w, placement.plate_h
-    issues, in_error = _detect_layout_issues(components, plate_w, plate_h)
+    issues, in_error = _detect_layout_issues(components, placement)
     if placement.overflow:
         tags = [device.tag for device in placement.overflow]
         listed = ", ".join(tags[:8]) + (" …" if len(tags) > 8 else "")

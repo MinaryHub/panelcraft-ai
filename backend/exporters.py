@@ -118,17 +118,25 @@ def terminal_table(design: ComputedDesign) -> Table:
 
 def circuit_table(design: ComputedDesign) -> Table:
     header = [
-        "Tag", "Name", "Devices", "Voltage (V)", "Phases", "Rated A", "Breaker", "Breaker A", "Breaker Icu (kA)",
+        "Tag", "Name", "Devices", "Supplied From", "Voltage (V)", "Phases", "Rated A", "Breaker", "Breaker A", "Breaker Icu (kA)",
         "Contactor / Drive", "Wire", "Wire AWG", "Iz (A)", "Voltage Drop (%)", "Heat Loss (W)", "Calculation",
     ]
-    return header, [
+    rows: list[list[Any]] = [
         [
-            c.tag, c.name, c.iec_device_tag, c.voltage_v, c.phases, c.rated_current_a, c.breaker_part, c.breaker_rating_a,
+            c.tag, c.name, c.iec_device_tag, c.source_tag, c.voltage_v, c.phases, c.rated_current_a, c.breaker_part, c.breaker_rating_a,
             c.breaker_icu_ka or "unknown", c.drive_part or c.contactor_part or "", wire_label(c.wire_sq, c.wire_parallel),
             c.wire_awg, c.wire_ampacity_a, c.voltage_drop_pct, c.heat_loss_w, c.formula_trace,
         ]
         for c in design.load_calculations
     ]
+    rows += [
+        [
+            s.device_tag, s.name, s.device_tag, s.source_tag, s.voltage_v, s.phases, s.current_a, s.breaker_part, s.breaker_rating_a,
+            s.breaker_icu_ka or "unknown", "", wire_label(s.wire_sq, s.wire_parallel), s.wire_awg, "", "", "", "",
+        ]
+        for s in design.power_summary.supply_circuits
+    ]
+    return header, rows
 
 
 def export_bom_csv(design: ComputedDesign) -> str:
@@ -268,7 +276,14 @@ def export_eplan_aml(design: ComputedDesign) -> str:
             ("BreakerTag", c.breaker_tag, ""), ("BreakerPartNumber", c.breaker_part, ""),
         ]
         attributes += [(key, part, "") for key, part in (("DrivePartNumber", c.drive_part), ("ContactorPartNumber", c.contactor_part)) if part]
+        attributes += [("SuppliedFrom", c.source_tag, "")] + ([("InterposingRelay", c.relay_tag, "")] if c.relay_tag else [])
         aml.element(circuits, c.tag, attributes)
+    for sc in s.supply_circuits:
+        aml.element(circuits, sc.device_tag, [
+            ("Description", sc.name, ""), ("SuppliedFrom", sc.source_tag, ""), ("RatedCurrent", sc.current_a, "A"),
+            ("WireCrossSection", sc.wire_sq, "mm2"), ("ParallelConductors", sc.wire_parallel, ""),
+            ("BreakerTag", sc.breaker_tag, ""), ("BreakerPartNumber", sc.breaker_part, ""),
+        ])
 
     rack = aml.element(panel, f"PLC_Rack_{p.settings.plc_vendor}", [("PLCVendor", p.settings.plc_vendor, "")])
     for module in design.plc_modules:
@@ -438,7 +453,7 @@ def _html_table(header: list[str], rows: Iterable[Iterable[Any]], numeric: Itera
 
 
 _REPORT_STYLE = """body{font-family:sans-serif;margin:32px;color:#0f172a;font-size:13px}h1{font-size:22px;margin:0 0 4px}
-h2{font-size:16px;margin:28px 0 8px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px 8px;text-align:left;vertical-align:top}
+h2{font-size:16px;margin:28px 0 8px}h3{font-size:14px;margin:16px 0 8px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #cbd5e1;padding:5px 8px;text-align:left;vertical-align:top}
 th{background:#f1f5f9}td.n{text-align:right;white-space:nowrap}p.note{color:#475569}img{display:block;max-width:72px;max-height:72px;margin:auto}small{color:#475569}thead{display:table-header-group}tr{break-inside:avoid}
 @media print{body{margin:0}@page{size:A4 landscape;margin:12mm}}"""
 
@@ -455,6 +470,7 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
         (say("주 차단기", "Main breaker"), f"{s.main_breaker_part}, {s.main_breaker_rating_a} A, Icu {icu_label(s.main_breaker_icu_ka)}"),
         (say("인입 케이블", "Main cable"), main_wire),
         (say("단락전류 (IEC 60909)", "Short circuit (IEC 60909)"), f"Ik3 max {s.ik3_main_ka:g} kA, ip {s.ip_peak_ka:g} kA, Ik1 min {s.ik1_min_ka:g} kA"),
+        (say("제어반 단락 정격", "Panel short-circuit rating"), f"{icu_label(s.panel_sccr_ka)} ({s.sccr_basis})"),
         (say("변압기", "Transformer"), f"{s.transformer_part}, {s.transformer_kva:g} kVA" if s.transformer_part else say("불필요", "not required")),
         (say("DC 24 V 전원", "DC 24 V supply"),
          f"{s.smps_count} × {s.smps_selected_part}, {s.smps_capacity_a:g} A, {say('부하', 'load')} {s.total_dc24v_current_a:g} A"),
@@ -476,6 +492,12 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
         say("태그", "Tag"), say("부하", "Load"), say("기기", "Devices"), "In", say("전선", "Wire"), "Iz", "dU",
         say("차단기", "Breaker"), say("드라이브 / 접촉기", "Drive / contactor"),
     ]
+    supplies = [
+        (c.device_tag, c.name, c.source_tag, f"{c.voltage_v} V, {c.phases}P", f"{c.current_a:g} A", f"{wire_label(c.wire_sq, c.wire_parallel)} ({c.wire_awg})",
+         f"{c.breaker_tag} {c.breaker_part}, {c.breaker_rating_a} A")
+        for c in s.supply_circuits
+    ]
+    supply_header = [say("기기", "Device"), say("용도", "Purpose"), say("전원", "Supplied from"), say("전압", "Voltage"), "In", say("전선", "Wire"), say("차단기", "Breaker")]
     bom: list[tuple[Any, ...]] = [(b.line_no, b.category, b.part_number, b.manufacturer, b.spec, b.lifecycle_status, b.quantity, f"{b.total_price_krw:,}") for b in design.bom]
     bom_header = [
         "#", say("분류", "Category"), say("품번", "Part number"), say("제조사", "Manufacturer"), say("사양", "Specification"),
@@ -525,6 +547,7 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
 <h2>1. {say("기본 정보", "Panel data")}</h2>{_html_table([say("항목", "Item"), say("값", "Value")], facts)}
 {unresolved}
 <h2>2. {say("분기 회로", "Branch circuits")}</h2>{_html_table(circuit_header, circuits, [3, 5, 6])}
+<h3>{say("내부 기기 전원 회로", "Supply circuits of the panel equipment")}</h3>{_html_table(supply_header, supplies, [4])}
 <h2>3. {say("부품표", "Bill of materials")} ({design.bom_total_krw:,} KRW)</h2>{_html_table(bom_header, bom, [0, 7, 8] if photos else [0, 6, 7])}{photo_note}
 <h2>4. {say("설계 검증", "Verification")}</h2>{_html_table(check_header, checks)}
 </body></html>"""

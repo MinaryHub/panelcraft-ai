@@ -104,6 +104,9 @@ def register(body: AuthRegisterRequest) -> AuthTokenResponse:
     """
     if not config.signup_allowed():
         raise HTTPException(403, "Sign-up is disabled on this server. Ask an administrator for an account.")
+    if body.email.strip().lower() in config.platform_admin_emails():
+        # The address alone proves nothing. The operator creates this account with PANELCRAFT_ADMIN_EMAIL.
+        raise HTTPException(403, "Only a platform administrator can create or change this account.")
     tenant, user = create_organization_with_admin(
         body.organization_name, body.email, hash_password(body.password), body.full_name
     )
@@ -150,6 +153,7 @@ def members(principal: CurrentPrincipal, tenant_id: Optional[str] = None) -> lis
 def add_member(body: CreateUserRequest, principal: CurrentPrincipal, tenant_id: Optional[str] = None) -> UserPublic:
     actor = principal.require("manage_org")
     target = principal.resolve_tenant(tenant_id)
+    principal.protect_platform_admin(body.email)
     user = create_user(body.email, hash_password(body.password), body.full_name, body.role, target)
     record_audit_log(target, "ORG", "MEMBER_ADDED", f"Added {user['email']} as {user['role']}", actor=actor)
     return to_user_public(user)
@@ -161,6 +165,9 @@ def change_member_access(
 ) -> UserPublic:
     actor = principal.require("manage_org")
     target = principal.resolve_tenant(tenant_id)
+    account = get_user(user_id)
+    if account and account["tenant_id"] == target:
+        principal.protect_platform_admin(account["email"])
     user = update_user_access(user_id, target, body.role, body.is_active)
     if not user:
         raise HTTPException(404, "Member not found.")

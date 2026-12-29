@@ -152,7 +152,7 @@ export function renderLayout(container, design) {
     })}
     ${panel({
       title: tr("Components", "배치 기기"),
-      subtitle: tr("Position of the upper left corner. Dimensions are typical values; check them against the data sheets.", "좌상단 기준 좌표입니다. 외형 치수는 대표값이므로 데이터시트로 확인하세요."),
+      subtitle: tr("Position of the upper left corner. Dimensions follow the manufacturers' data, some are typical values; check them against the data sheets.", "좌상단 기준 좌표입니다. 외형 치수는 제조사 자료 기준이며 일부는 대표값입니다. 제작 전에 데이터시트로 확인하세요."),
       content: table(
         [
           [tr("Tag", "태그"), "mono"], tr("Zone", "구역"), tr("Component", "기기"), [tr("Part number", "품번"), "mono"], ["X (mm)", "num"], ["Y (mm)", "num"],

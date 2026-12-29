@@ -4,7 +4,7 @@ import { api } from "../api.js";
 import { confirmDialog, html, mount, on, openDialog, options, toast } from "../dom.js";
 import { dateTime, tr, won } from "../i18n.js";
 import { EXPORTS, badge, exportButton, failed, field, loading, panel, revisionStatusName, table } from "../ui.js";
-import { can, changeProject, invalidate, refresh, resource, state } from "../workspace.js";
+import { can, changeProject, invalidate, refresh, resource, saved, state } from "../workspace.js";
 
 const STATUSES = ["Draft", "In Review", "Released"];
 let compared = { projectId: "", base: "", target: "", result: null };
@@ -177,7 +177,10 @@ export function renderRevisions(container, design) {
       if (body.release_reason === null) return;
     }
     form.reset();
-    run(() => api.createRevision(project.id, body), tr(`Created ${body.version_tag}.`, `${body.version_tag}을(를) 만들었습니다.`));
+    run(async () => {
+      await saved(); // a change that is still on its way belongs to the revision
+      return api.createRevision(project.id, body, state.design.project.updated_at);
+    }, tr(`Created ${body.version_tag}.`, `${body.version_tag}을(를) 만들었습니다.`));
   });
   on(root, "change", "[data-status]", async (el) => {
     const revision = revisions.find((r) => r.id === el.dataset.status);

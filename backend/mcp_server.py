@@ -78,12 +78,12 @@ def _project_of(args: Args, principal: Principal) -> Project:
     return project
 
 
-def _save(project: Project, principal: Principal, action: str, detail: str) -> ComputedDesign:
+def _save(project: Project, principal: Principal, action: str, detail: str, *, new: bool = False) -> ComputedDesign:
     """Validate, compute, save and log a changed project. Nothing is saved if it cannot be computed."""
     actor = principal.require("edit_project")
     validated = Project.model_validate(project.model_dump())
     design = compute_full_design(validated)
-    save_project(validated)
+    save_project(validated, expected_updated_at=None if new else project.updated_at)
     record_audit_log(validated.tenant_id, validated.id, action, f"{detail} via MCP", actor=actor)
     return design
 
@@ -110,9 +110,13 @@ def _summary(design: ComputedDesign) -> dict[str, Any]:
             "main_breaker": f"{s.main_breaker_part} ({s.main_breaker_rating_a} A, Icu {s.main_breaker_icu_ka} kA)",
             "main_wire": f"{wire} ({s.main_wire_awg})",
             "panel_sccr_ka": s.panel_sccr_ka,
+            "sccr_basis": s.sccr_basis,
+            "supply_feeder_sq_mm2": s.feeder_sq_mm2,
+            "supply_feeder_assumed": s.feeder_sq_assumed,
             "transformer": f"{s.transformer_part} ({s.transformer_kva:g} kVA)" if s.transformer_part else None,
             "smps": f"{s.smps_count} x {s.smps_selected_part} ({s.total_dc24v_current_a} A of {s.smps_capacity_a} A)",
         },
+        "supply_circuits": [circuit.model_dump() for circuit in s.supply_circuits],
         "unresolved_parts": [part.model_dump() for part in s.unresolved_parts],
         "iec60909_short_circuit": {
             "ik3_main_ka": s.ik3_main_ka,
@@ -176,7 +180,7 @@ def _create_project(args: Args, principal: Principal) -> dict[str, Any]:
     project = parsed.suggested_project
     if args.get("client"):
         project.client = args["client"]
-    design = _save(project, principal, "MCP_RFP_CREATED", f"Created the project from a specification ({len(project.loads)} loads)")
+    design = _save(project, principal, "MCP_RFP_CREATED", f"Created the project from a specification ({len(project.loads)} loads)", new=True)
     return {"engine_used": parsed.engine_used, "extracted_notes": parsed.extracted_notes, "design_summary": _summary(design)}
 
 
@@ -215,6 +219,9 @@ def _change_settings(args: Args, principal: Principal) -> dict[str, Any]:
     changes = {key: value for key, value in args.items() if key != "project_id"}
     if not changes:
         raise McpError("Name at least one setting to change.")
+    for key in ("feeder_sq_mm2", "declared_sccr_ka"):
+        if changes.get(key) == 0:
+            changes[key] = None
     project.settings = ProjectSettings.model_validate({**project.settings.model_dump(), **changes})
     detail = ", ".join(f"{key}={value}" for key, value in changes.items())
     return _summary(_save(project, principal, "MCP_SETTINGS_UPDATED", f"Changed settings: {detail}"))
@@ -383,6 +390,8 @@ _TOOLS: dict[str, _Tool] = {
                 "supply_transformer_kva": _numeric("Rated power of the supply transformer.", 50, 5000),
                 "supply_impedance_pct": _numeric("Short-circuit voltage of the supply transformer in %.", 2, 12),
                 "feeder_length_m": _numeric("Length of the incoming cable.", 1, 500),
+                "feeder_sq_mm2": _numeric("Cross-section of one conductor of the existing incoming cable in mm2. 0: not known, the calculated size is used.", 0, 2000),
+                "declared_sccr_ka": _numeric("Tested or certified short-circuit rating of the panel in kA. 0: none, the lowest rating of the parts is used.", 0, 200),
                 "enclosure_install_type": {"type": "string", "enum": ["freestanding_all_open", "wall_mounted", "bayed_side_by_side"]},
                 "document_language": _choice(DocumentLanguage),
             },
@@ -403,7 +412,7 @@ _TOOLS: dict[str, _Tool] = {
         ),
         _Tool(
             "move_mounting_plate_component",
-            "Move a component on the mounting plate, or reset all positions. Returns collisions (LAY-001 to LAY-004) and wire lengths.",
+            "Move a component on the mounting plate, or reset all positions. Returns collisions (LAY-001 to LAY-005) and wire lengths.",
             _move_component,
             {
                 **_PROJECT_ID,

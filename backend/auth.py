@@ -78,6 +78,11 @@ class Principal:
             raise HTTPException(403, "Only a platform administrator can change this.")
         return self.require("manage_settings")
 
+    def protect_platform_admin(self, email: str) -> None:
+        """The administrator of one organization must not get hold of an account that has access to all of them."""
+        if email.strip().lower() in config.platform_admin_emails() and not self.all_tenants:
+            raise HTTPException(403, "Only a platform administrator can create or change this account.")
+
     def resolve_tenant(self, requested: Optional[str]) -> str:
         """Organization to act on: the requested one if allowed, otherwise the caller's own."""
         if not requested or requested == self.home_tenant_id:

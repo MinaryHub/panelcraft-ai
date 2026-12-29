@@ -165,6 +165,9 @@ function settingsPanel({ project }) {
     html`<input class="input" data-setting="${name}" data-key="set-${name}" value="${value}" maxlength="${max}" ${required && "required"} />`;
   const number = (name, value, min, max, step = 1) =>
     html`<input class="input mono" type="number" data-setting="${name}" data-key="set-${name}" value="${value}" min="${min}" max="${max}" step="${step}" required />`;
+  /** An empty field means that the value is not known. */
+  const optional = (name, value, min, max) =>
+    html`<input class="input mono" type="number" data-setting="${name}" data-key="set-${name}" value="${value ?? ""}" min="${min}" max="${max}" step="any" />`;
   const choice = (name, entries) => select(html`data-setting="${name}" data-key="set-${name}"`, entries, s[name]);
   return panel({
     title: tr("Panel settings", "제어반 기본 설정"),
@@ -175,6 +178,16 @@ function settingsPanel({ project }) {
       ${field(tr("Standard", "적용 규격"), choice("standard_profile", STANDARDS))}
       ${field(tr("Supply", "주전원"), choice("power_system", POWER_SYSTEMS))}
       ${field(tr("Ambient temperature (°C)", "주위 온도 (°C)"), number("ambient_temp_c", s.ambient_temp_c, 10, 55))}
+      ${field(tr("Language of the documents", "산출물 언어"), choice("document_language", DOCUMENT_LANGUAGES),
+        tr("Fixed labels in drawings are always English.", "도면의 고정 표기는 항상 영문입니다."))}
+    </div>
+    <details class="fold fold-inline" data-fold="more-settings">
+      <summary data-key="fold-more-settings">${tr("More conditions", "상세 조건")}
+        <span class="muted">${tr(
+          `Supply transformer ${s.supply_transformer_kva} kVA · cable ${s.feeder_length_m} m · internal ${s.max_internal_temp_c} °C · I/O spare ${Math.round(s.io_spare_ratio * 100)} %`,
+          `수전 변압기 ${s.supply_transformer_kva} kVA · 인입 ${s.feeder_length_m} m · 반 내부 ${s.max_internal_temp_c} °C · I/O 예비 ${Math.round(s.io_spare_ratio * 100)} %`,
+        )}</span></summary>
+      <div class="settings-grid">
       ${field(tr("Max. internal temperature (°C)", "반 내부 허용 온도 (°C)"), number("max_internal_temp_c", s.max_internal_temp_c, 25, 60))}
       ${field(tr("Enclosure installation", "외함 설치 형태"), choice("enclosure_install_type", [
         ["freestanding_all_open", tr("Freestanding", "자립형 (사방 개방)")],
@@ -185,9 +198,12 @@ function settingsPanel({ project }) {
       ${field(tr("Supply transformer (kVA)", "수전 변압기 (kVA)"), number("supply_transformer_kva", s.supply_transformer_kva, 50, 5000, "any"))}
       ${field(tr("Transformer impedance (%)", "변압기 임피던스 (%)"), number("supply_impedance_pct", s.supply_impedance_pct, 2, 12, "any"))}
       ${field(tr("Incoming cable length (m)", "인입 케이블 길이 (m)"), number("feeder_length_m", s.feeder_length_m, 1, 500, "any"))}
-      ${field(tr("Language of the documents", "산출물 언어"), choice("document_language", DOCUMENT_LANGUAGES),
-        tr("Fixed labels in drawings are always English.", "도면의 고정 표기는 항상 영문입니다."))}
-    </div>`,
+      ${field(tr("Incoming cable size (mm²)", "인입 케이블 굵기 (mm²)"), optional("feeder_sq_mm2", s.feeder_sq_mm2, 1.5, 2000),
+        tr("Only for an existing cable. Empty: the calculated size.", "이미 설치된 케이블이 있을 때만 입력합니다. 비우면 계산값을 씁니다."))}
+      ${field(tr("Tested short-circuit rating (kA)", "시험·인증된 단락 정격 (kA)"), optional("declared_sccr_ka", s.declared_sccr_ka, 0.1, 200),
+        tr("Only with a test or certificate. Empty: the lowest component rating.", "시험이나 인증을 받은 경우에만 입력합니다. 비우면 부품 중 가장 낮은 값을 씁니다."))}
+      </div>
+    </details>`,
   });
 }
 
@@ -259,7 +275,7 @@ function importPanels(catalog, photoOf) {
     photoCell(item, photoOf(item)),
     item.manufacturer,
     item.part_number,
-    `${item.rated_value} ${["INVERTER", "SERVO"].includes(item.category) ? "kW" : "A"}`,
+    html`${item.rated_value} ${{ INVERTER: "kW", SERVO: "kW", TRANSFORMER: "kVA" }[item.category] || "A"}${item.icu_ka && html`<br /><span class="muted">Icu ${item.icu_ka} kA</span>`}`,
     item.spec,
     won(item.unit_price_krw),
     html`<button type="button" class="btn-link danger" data-del-part="${item.id}" aria-label="${tr("Delete", "삭제")} ${item.part_number}">${tr("Delete", "삭제")}</button>`,
@@ -298,6 +314,7 @@ function macroPanels(macros, companyMacros) {
   const korean = getLang() === "ko";
   return html`
     ${panel({
+      fold: "macros",
       title: tr("Circuit macros", "표준 회로 매크로"),
       subtitle: tr("Insert a complete circuit with its loads, protection and I/O.", "부하·보호기기·I/O를 갖춘 회로 단위를 한 번에 추가합니다."),
       body: macros === undefined ? loading() : macros === null ? failed() : html`<div class="card-grid">${macros.map((m) => html`
@@ -309,6 +326,7 @@ function macroPanels(macros, companyMacros) {
         </article>`)}</div>`,
     })}
     ${panel({
+      fold: "company-macros",
       title: tr("Company EPLAN macros", "사내 EPLAN 매크로"),
       subtitle: tr("Assigns your own macro files to a load type, for drawings and the EPLAN exports.", "부하 종류별로 사내 매크로 파일을 지정합니다. 도면과 EPLAN 내보내기에 반영됩니다."),
       actions: html`
@@ -341,7 +359,7 @@ export function renderLoads(container, design) {
     <fieldset class="stack" ${!can("edit_project") && "disabled"}>${macroPanels(macros, companyMacros)}</fieldset>`);
 
   bindPhotos(root, org);
-  onEdit(root, "[data-setting]", (el) => editSetting(el.dataset.setting, el.type === "number" ? el.valueAsNumber : el.value.trim()));
+  onEdit(root, "[data-setting]", (el) => editSetting(el.dataset.setting, el.type !== "number" ? el.value.trim() : el.value ? el.valueAsNumber : null));
   onEdit(root, "[data-load]", (el) => {
     const value = el.type === "checkbox" ? el.checked : el.type === "number" ? el.valueAsNumber : el.value.trim();
     editLoad(el.dataset.load, el.dataset.field, value);

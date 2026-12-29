@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import sqlite3
 import unittest
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from backend import config
 from backend.models import MAX_LOADS
@@ -94,6 +96,19 @@ class AccountTest(ServerTestCase):
         owner = self.sign_up("owner@a.example", "A")
         owner_id = owner.get("/api/auth/me").json()["user"]["id"]
         self.assertEqual(owner.patch(f"/api/auth/users/{owner_id}", json={"role": "viewer"}).status_code, 409)
+
+    def test_the_platform_administrator_is_protected_from_organization_administrators(self) -> None:
+        owner = self.sign_up("owner@a.example", "A")
+        address = "Operator@Platform.example"
+        with mock.patch.dict(os.environ, {"PANELCRAFT_PLATFORM_ADMINS": address}):
+            body = {"email": address.lower(), "password": PASSWORD, "full_name": "Operator"}
+            self.assertEqual(owner.post("/api/auth/users", json={**body, "role": "admin"}).status_code, 403)
+            self.assertEqual(self.client().post("/api/auth/register", json={**body, "organization_name": "B"}).status_code, 403)
+        member = self.add_member(owner, address.lower(), "admin")
+        with mock.patch.dict(os.environ, {"PANELCRAFT_PLATFORM_ADMINS": address}):
+            url = f"/api/auth/users/{member.get('/api/auth/me').json()['user']['id']}"
+            self.assertEqual(owner.patch(url, json={"role": "viewer", "is_active": False}).status_code, 403)
+            self.assertEqual(member.patch(url, json={"role": "designer"}).status_code, 200)
 
     def test_repeated_wrong_passwords_are_slowed_down(self) -> None:
         self.sign_up("owner@a.example", "A")
@@ -191,6 +206,29 @@ class ProjectApiTest(ApiTestCase):
         self.assertEqual(first.status_code, 200)
         self.assertNotEqual(first.json()["project"]["updated_at"], stamp)
         self.assertEqual(self.http.post("/api/projects", json=self.project, headers={"If-Match": f'"{stamp}"'}).status_code, 409)
+
+    def test_saving_does_not_bring_a_deleted_project_back(self) -> None:
+        self.assertEqual(self.http.delete(self.base).status_code, 200)
+        answer = self.http.post("/api/projects", json=self.project, headers={"If-Match": f'"{self.project["updated_at"]}"'})
+        self.assertEqual(answer.status_code, 409)
+        self.assertEqual(self.http.get(f"{self.base}/design").status_code, 404)
+
+    def test_a_revision_holds_the_design_the_author_has_seen(self) -> None:
+        seen = {"If-Match": f'"{self.project["updated_at"]}"'}
+        newer = self.http.post("/api/projects", json={**self.project, "name": "Changed by a colleague"}).json()["project"]
+        body = {"version_tag": "Rev.A"}
+        self.assertEqual(self.http.post(f"{self.base}/revisions", json=body, headers=seen).status_code, 409)
+        self.assertEqual(self.http.get(f"{self.base}/revisions").json(), [])
+        current = {"If-Match": f'"{newer["updated_at"]}"'}
+        self.assertEqual(self.http.post(f"{self.base}/revisions", json=body, headers=current).status_code, 201)
+
+    def test_the_backup_brings_every_input_back(self) -> None:
+        settings = {**self.project["settings"], "feeder_sq_mm2": 35, "declared_sccr_ka": 30}
+        saved = self.http.post("/api/projects", json={**self.project, "settings": settings}).json()["project"]
+        content = {**saved, "id": "PRJ-COPY", "name": "Copy"}
+        copy = self.http.post("/api/projects", json=content).json()["project"]
+        for key in ("settings", "loads", "layout_overrides", "client"):
+            self.assertEqual(copy[key], saved[key], key)
 
     def test_invalid_values_are_refused(self) -> None:
         for change in ({"quantity": 0}, {"power_kw": -1}, {"phases": 2}, {"load_type": "laser"}, {"tag": ""}, {"power_kw": 1e9}):
@@ -349,6 +387,33 @@ class ProjectApiTest(ApiTestCase):
                 self.assertTrue(call("switch_panel_vendor_or_standard", project_id="PRJ-BAT01", **arguments)["isError"])
         self.assertEqual(self.http.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code, 202)
         self.assertEqual(self.http.post("/mcp", content=b"{").status_code, 400)
+
+
+@unittest.skipIf(TEST_DATABASE_URL, "The old database is an SQLite file")
+class TestVersionUpgradeTest(ApiTestCase):
+    """Photos and release reasons of a test version of 0.10 stay usable."""
+
+    def prepare_database(self, path: Path) -> None:
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE part_photos (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, part_key TEXT NOT NULL, manufacturer TEXT NOT NULL,
+                    part_number TEXT NOT NULL, media_type TEXT NOT NULL, content BLOB NOT NULL, size_bytes INTEGER NOT NULL, uploaded_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, shows TEXT NOT NULL DEFAULT '', source_page TEXT NOT NULL DEFAULT '');
+                CREATE INDEX part_photos_by_part ON part_photos (tenant_id, part_key);
+                INSERT INTO part_photos VALUES ('OLD', 'TENANT-KBAT', 'pilz|x 1', 'Pilz', 'X 1', 'image/jpeg', x'FFD8FF01', 4, 'kim', '2026-12-01', 0, '', '');
+                INSERT INTO part_photos VALUES ('NEW', 'TENANT-KBAT', 'pilz|x 1', 'Pilz', 'X 1', 'image/jpeg', x'FFD8FF02', 4, 'kim', '2026-12-02', 1, 'X 2', '');
+                """
+            )
+
+    def test_photos_are_kept(self) -> None:
+        client = self.local_client()
+        (photo,) = client.get("/api/parts/photos").json()
+        self.assertEqual((photo["id"], photo["part_number"], photo["shows"], photo["added_by"]), ("NEW", "X 1", "X 2", "kim"))
+        self.assertEqual(client.get("/api/parts/photos/NEW").content, b"\xff\xd8\xff\x02")
+        added = client.post("/api/parts/photos", data={"manufacturer": "pilz", "part_number": "x  1"}, files={"file": ("a.jpg", b"\xff\xd8\xffnew")})
+        self.assertEqual(added.status_code, 201, added.text)
+        self.assertEqual(len(client.get("/api/parts/photos").json()), 1)
 
 
 @unittest.skipIf(TEST_DATABASE_URL, "The old database is an SQLite file")

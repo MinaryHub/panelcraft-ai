@@ -12,6 +12,7 @@ from typing import Literal, NamedTuple
 
 from backend.catalog import voltage_matches, wire_label
 from backend.engine.calculator import NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V, UNCONFIRMED
+from backend.engine.plc_rack import plan_rack
 from backend.models import (
     AssumedField,
     BomItem,
@@ -121,8 +122,8 @@ def _check_parts(checks: _Checks, bom: list[BomItem]) -> None:
     if unconfirmed:
         checks.add(
             "BOM-001", "WARNING", "DRC", "Purchasing", "BOM",
-            Text(f"확인이 필요한 품번 {len(unconfirmed)}건", f"정격에 맞춰 만든 품번이라 제조사 자료와 대조해야 합니다: {_listed(unconfirmed)}", "발주 전에 제조사에서 품번을 확인하거나, 확인된 품번을 사내 부품으로 등록하세요."),
-            Text(f"{len(unconfirmed)} part numbers have to be confirmed", f"These numbers were composed from the rating and have to be compared with the manufacturer's data: {_listed(unconfirmed)}", "Confirm them with the manufacturer before ordering, or import confirmed numbers as company parts."),
+            Text(f"확인이 필요한 품번 {len(unconfirmed)}건", f"정격만 정해졌거나 제조사 자료로 확인하지 못한 품번입니다: {_listed(unconfirmed)}", "발주 전에 제조사와 형번을 정하거나, 확인된 품번을 사내 부품으로 등록하세요."),
+            Text(f"{len(unconfirmed)} part numbers have to be confirmed", f"Only the rating is fixed, or the number could not be confirmed with the manufacturer's data: {_listed(unconfirmed)}", "Choose the maker and type before ordering, or import confirmed numbers as company parts."),
         )
     unpriced = [item.part_number for item in bom if item.unit_price_krw <= 0 and item.part_number != "-"]
     if unpriced:
@@ -133,8 +134,13 @@ def _check_parts(checks: _Checks, bom: list[BomItem]) -> None:
         )
     checks.add(
         "BOM-003", "INFO", "DRC", "Purchasing", "BOM",
-        Text("부품표에 없는 자재", "DIN 레일, 배선 덕트, 접지 바, 명판, 압착단자, 도어 조작기기(주 스위치 핸들, 램프, 누름버튼), HMI, PLC 커넥터와 통신 케이블, 현장 케이블은 자동으로 산출하지 않습니다.", "제작 도면을 확정한 뒤 견적서와 발주서에 추가하세요."),
-        Text("Material that is not in the list", "DIN rails, wiring ducts, earth bars, nameplates, ferrules, door devices (main switch handle, lamps, push buttons), HMI, PLC connectors, communication and field cables are not calculated.", "Add them to the quotation and the order once the panel drawings are final."),
+        Text("부품표에 없는 자재", "DIN 레일, 배선 덕트, 부스바, 접지 바와 접지 단자, 명판, 압착단자, 도어 조작기기(주 스위치 핸들, 램프, 누름버튼), HMI, 접촉기 보조접점 블록(안전 접촉기의 미러 접점 포함), 통신 케이블, 현장 케이블은 자동으로 산출하지 않습니다.", "제작 도면을 확정한 뒤 견적서와 발주서에 추가하세요."),
+        Text("Material that is not in the list", "DIN rails, wiring ducts, busbars, earth bars and terminals, nameplates, ferrules, door devices (main switch handle, lamps, push buttons), HMI, auxiliary contact blocks (including mirror contacts of safety contactors), communication and field cables are not calculated.", "Add them to the quotation and the order once the panel drawings are final."),
+    )
+    checks.add(
+        "BOM-004", "INFO", "DRC", "Purchasing", "BOM",
+        Text("단가·납기는 추정값", "내장 부품의 품번과 정격은 제조사 카탈로그에서 옮겼지만 단가와 납기는 추정값이고, 단종 여부는 확인하지 않습니다.", "발주 전에 견적을 받고, 확정 단가를 사내 부품으로 등록하세요."),
+        Text("Prices and lead times are estimates", "Part numbers and ratings of the built-in parts come from the makers' catalogues. Prices and lead times are estimates, and discontinued parts are not detected.", "Ask for quotations before ordering and store confirmed prices as company parts."),
     )
 
 
@@ -163,6 +169,19 @@ def _check_safety(checks: _Checks, project: Project) -> None:
             "SAF-002", "WARNING", "SAFETY", "ISO 13849-1 / IEC 61800-5-2", low[0].tag,
             Text("서보 축의 안전 등급 확인 필요", "서보 축이 있는 설비에 PLc 이하의 안전 회로가 지정되었습니다.", "위험성 평가에서 PLd 이상이 요구되면 등급을 올리고 이중화 STO를 연결하세요."),
             Text("Check the safety level for the servo axes", "The machine has servo axes but its safety circuit is rated PLc or lower.", "If the risk assessment asks for PLd or higher, raise the level and wire the dual-channel STO inputs."),
+        )
+
+
+def _check_safety_scope(checks: _Checks, calcs: list[LoadCalculationResult]) -> None:
+    """The safety contactors open the mains circuits, which leaves out the drives behind the transformer."""
+    contactors = [calc.switch_tag for calc in calcs if calc.load_type == "safety_circuit" and calc.switch_tag]
+    behind_t1 = [calc.tag for calc in calcs if calc.load_type in ("motor_dol", "motor_inv", "servo") and calc.source_tag == "-T1"]
+    if contactors and behind_t1:
+        listed = ", ".join(contactors)
+        checks.add(
+            "SAF-004", "WARNING", "SAFETY", "IEC 60204-1 §9.2.3 / IEC 61800-5-2", _listed(behind_t1, 4),
+            Text("변압기 -T1 쪽 구동부의 비상정지 차단 확인", f"{_listed(behind_t1)}은(는) -T1에서 급전되므로 주회로의 안전 접촉기 {listed}(으)로 차단되지 않습니다. STO 배선은 도면에 그리지 않습니다.", "안전 릴레이 출력을 드라이브의 STO 입력에 이중으로 배선하거나 -T1 2차 측에 안전 접촉기를 추가하세요."),
+            Text("Check the emergency stop of the drives behind transformer -T1", f"{_listed(behind_t1)} is fed from -T1, so the safety contactors {listed} in the main circuit do not disconnect it. The drawings do not show STO wiring.", "Wire the outputs of the safety relay to both STO inputs of the drives, or add safety contactors on the secondary side of -T1."),
         )
 
 
@@ -195,6 +214,12 @@ def _check_supply(checks: _Checks, project: Project, summary: PowerSummary) -> N
                 "ERC-008", "ERROR", "ERC", "IEC 60204-1 §4.3", load.tag,
                 Text("단상 전원에 3상 부하", f"{load.name}은(는) 3상 부하이지만 주전원은 단상입니다.", "3상 전원으로 바꾸거나 부하의 입력을 단상으로 지정하세요."),
                 Text("Three-phase load on a one-phase supply", f"{load.name} is a three-phase load but the supply has one phase.", "Use a three-phase supply or set the load input to one phase."),
+            )
+        if load.load_type == "servo" and load.phases == 1 and load.power_kw >= 1.0:
+            checks.add(
+                "ERC-014", "WARNING", "ERC", "Drive data sheet", load.tag,
+                Text("단상 입력 서보의 출력 확인", f"{load.name}({load.power_kw:g} kW)은(는) 단상 입력입니다. 이 용량의 서보 드라이브는 단상에서 출력이 줄거나 3상만 허용하는 경우가 많습니다.", "드라이브 자료에서 단상 입력 시 정격을 확인하거나 3상 입력으로 바꾸세요."),
+                Text("Servo drive on one phase", f"{load.name} ({load.power_kw:g} kW) has a one-phase input. Many servo drives of this size deliver less on one phase or need three phases.", "Check the rating for one-phase input in the drive manual, or use a three-phase input."),
             )
     if summary.main_breaker_rating_a < summary.total_demand_current_a * 1.15:
         checks.add(
@@ -238,7 +263,27 @@ def _check_circuits(checks: _Checks, project: Project, summary: PowerSummary, ca
             )
 
 
+# What switches the coil of a contactor, and the 24 V DC its contact can make: Korean and English name, ampere
+_COIL_SWITCHES: dict[str, tuple[str, str, float]] = {
+    "safety_circuit": ("안전 릴레이", "safety relay", 5.0),
+    "motor_dol": ("중간 릴레이", "interposing relay", 10.0),
+    "heater": ("온도조절기", "temperature controller", 3.0),
+}
+
+
+def _check_coils(checks: _Checks, calcs: list[LoadCalculationResult]) -> None:
+    for calc in calcs:
+        name_ko, name_en, limit = _COIL_SWITCHES.get(calc.load_type, ("", "", math.inf))
+        if calc.coil_pull_in_a > limit:
+            checks.add(
+                "ERC-012", "WARNING", "ERC", "IEC 60947-5-1", calc.tag,
+                Text("접촉기 코일 투입 전류가 접점 용량보다 큼", f"{calc.contactor_part} 코일은 투입할 때 {calc.coil_pull_in_a:g} A(DC 24 V)를 쓰지만 {name_ko} 접점은 약 {limit:g} A까지 투입할 수 있습니다.", "전자식 코일의 접촉기를 쓰거나 보조 접촉기를 거쳐 구동하세요. 안전 회로에서는 보조 접촉기도 이중화하고 감시해야 합니다."),
+                Text("Contactor coil exceeds the contact rating", f"The coil of {calc.contactor_part} takes {calc.coil_pull_in_a:g} A (24 V DC) while it closes. The contact of the {name_en} can make about {limit:g} A.", "Use a contactor with an electronic coil, or switch it through an auxiliary contactor. In a safety circuit this one must be redundant and monitored as well."),
+            )
+
+
 MAGNETIC_TRIP = 10  # times the rated current, typical for thermal-magnetic breakers
+SMALLEST_MCB_ICU_KA = 4.5  # miniature breakers for distribution boards have at least this much
 
 
 def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult]) -> None:
@@ -261,6 +306,15 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary,
         )
 
     breaking("-Q0", summary.main_breaker_part, summary.main_breaker_icu_ka, summary.ik3_main_ka)
+    for circuit in summary.supply_circuits:
+        if circuit.breaker_icu_ka or circuit.fault_ka > SMALLEST_MCB_ICU_KA:
+            breaking(circuit.breaker_tag, circuit.breaker_part, circuit.breaker_icu_ka, circuit.fault_ka)
+    if summary.feeder_sq_assumed and summary.ik3_main_ka <= summary.main_breaker_icu_ka < summary.ik3_without_feeder_ka:
+        checks.add(
+            "ERC-013", "WARNING", "ERC", "IEC 60909-0", "-Q0",
+            Text("간선 굵기에 따라 단락전류가 커질 수 있음", f"간선을 {summary.feeder_sq_mm2:g} SQ로 보고 {summary.ik3_main_ka:g} kA로 계산했습니다. 실제 간선이 더 굵으면 최대 {summary.ik3_without_feeder_ka:g} kA까지 커져 주 차단기 Icu {summary.main_breaker_icu_ka} kA를 넘을 수 있습니다.", "프로젝트 설정에 실제 간선 굵기를 입력하세요."),
+            Text("The fault current depends on the incoming cable", f"The {summary.ik3_main_ka:g} kA are based on an incoming cable of {summary.feeder_sq_mm2:g} mm². With a larger cable it can reach {summary.ik3_without_feeder_ka:g} kA, above the Icu of the main breaker ({summary.main_breaker_icu_ka} kA).", "Enter the cross-section of the real incoming cable in the project settings."),
+        )
     for branch in summary.selectivity_checks:
         breaking(branch.tag, branch.downstream_part, branch.downstream_icu_ka, branch.ik3_branch_ka)
         if branch.coordination_status == "NON_SELECTIVE":
@@ -286,14 +340,19 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary,
             Text(f"Check the short-circuit rating of the conductors in {len(thin)} circuits", f"They are too thin for a breaker that trips after 10 ms without limiting the current: {_listed(thin)}", "Check that the I²t curve of the breaker stays below k²S² of the conductor."),
         )
     if project.settings.standard_profile == "UL 508A":
-        sccr = summary.panel_sccr_ka
-        shown_ko = f"표시된 {sccr} kA는 차단기 정격 중 최솟값입니다." if sccr else "차단용량을 알 수 없는 차단기가 있어 최솟값을 표시할 수 없습니다."
-        shown_en = f"The {sccr} kA shown is the lowest breaker rating." if sccr else "The rating of at least one breaker is unknown."
-        checks.add(
-            "UL-001", "WARNING", "ERC", "UL 508A Supplement SB", "=A1+P1",
-            Text("SCCR 별도 평가 필요", f"{shown_ko} 접촉기, 드라이브 등 모든 전력 부품의 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하세요. 표시가 없는 부품은 표 SB4.1의 기본값을 적용합니다."),
-            Text("SCCR needs a separate evaluation", f"{shown_en} Contactors, drives and other power components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure. Unmarked components take the default values of Table SB4.1."),
-        )
+        sccr = f"{summary.panel_sccr_ka:g} kA"
+        if summary.panel_sccr_ka < summary.ik3_main_ka:
+            checks.add(
+                "UL-002", "ERROR", "ERC", "UL 508A Supplement SB / NEC 409.22", "=A1+P1",
+                Text("SCCR이 설치점 단락전류보다 작음", f"제어반 SCCR {sccr}이(가) 예상 단락전류 {summary.ik3_main_ka:g} kA보다 작습니다.", "시험된 고 SCCR 조합이나 한류 퓨즈를 적용하고 그 값을 프로젝트 설정의 SCCR에 입력하거나, 전원 측 단락전류를 낮추세요."),
+                Text("SCCR below the available fault current", f"The panel SCCR of {sccr} is below the prospective fault current of {summary.ik3_main_ka:g} kA.", "Use a tested high-SCCR combination or current-limiting fuses and enter its value as SCCR in the project settings, or reduce the fault current of the supply."),
+            )
+        if project.settings.declared_sccr_ka is None:
+            checks.add(
+                "UL-001", "WARNING", "ERC", "UL 508A Supplement SB", "=A1+P1",
+                Text("SCCR 별도 평가 필요", f"표시된 {sccr}은(는) 표 SB4.1의 기본값과 차단기 정격 중 작은 값입니다. 각 부품에 표시된 SCCR은 반영되지 않았습니다.", "UL 508A SB4 절차로 제어반 SCCR을 평가하고 그 값을 프로젝트 설정에 입력하세요."),
+                Text("SCCR needs a separate evaluation", f"The {sccr} shown is the lower one of the default in Table SB4.1 and the breaker ratings. SCCR markings of the components are not included.", "Evaluate the panel SCCR with the UL 508A SB4 procedure and enter it in the project settings."),
+            )
 
 
 def _check_plc(checks: _Checks, project: Project, modules: list[PlcModule], channels: list[PlcChannel]) -> None:
@@ -304,6 +363,14 @@ def _check_plc(checks: _Checks, project: Project, modules: list[PlcModule], chan
             "ERC-004", "ERROR", "ERC", "IEC 61131-3", "PLC",
             Text("PLC 주소 중복", f"같은 주소가 두 번 이상 할당되었습니다: {listed}", "I/O 구성을 다시 확인하세요."),
             Text("Duplicate PLC addresses", f"Addresses assigned more than once: {listed}", "Check the I/O configuration."),
+        )
+    plan = plan_rack(project.settings.plc_vendor, modules)
+    if plan.extension_bases or plan.check_backplane_power:
+        count = sum(1 for module in modules if module.channels)
+        checks.add(
+            "DRC-003", "INFO", "DRC", "PLC system manual", "-A1",
+            Text("PLC 랙의 전원 용량 확인", f"I/O 모듈이 {count}대입니다. 백플레인 소비 전력과 증설 케이블 길이는 계산하지 않습니다.", "제조사의 구성 도구로 랙별 공급 전력을 확인하고 필요하면 시스템 전원을 추가하세요."),
+            Text("Check the power budget of the PLC racks", f"There are {count} I/O modules. The backplane power and the length of the extension cables are not calculated.", "Check the power budget of every rack with the manufacturer's configuration tool and add a system power supply if needed."),
         )
     # The spare ratio applies to all points of one type, not to every single module.
     for io_type in ("DI", "DO", "AI", "AO"):
@@ -365,6 +432,7 @@ def _check_layout(checks: _Checks, issues: list[LayoutIssue]) -> None:
         "LAY-002": ("중판 범위 초과", "Component beyond the plate"),
         "LAY-003": ("방열 간격 부족", "Cooling clearance too small"),
         "LAY-004": ("중판 공간 부족", "Not enough space on the plate"),
+        "LAY-005": ("외함 이음부에 걸친 부품", "Component across a bay joint"),
     }
     for issue in issues:
         title_ko, title_en = titles[issue.code]
@@ -385,9 +453,11 @@ def run_design_verification(
     _check_layout(checks, layout_issues)
     _check_tags(checks, project)
     _check_safety(checks, project)
+    _check_safety_scope(checks, calcs)
     _check_safety_level(checks, project)
     _check_supply(checks, project, summary)
     _check_circuits(checks, project, summary, calcs)
+    _check_coils(checks, calcs)
     _check_fault_level(checks, project, summary, calcs)
     _check_plc(checks, project, plc_modules, plc_channels)
     _check_thermal(checks, project, summary)

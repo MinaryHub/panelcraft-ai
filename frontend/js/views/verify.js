@@ -22,6 +22,8 @@ const LOAD_FIELDS = {
 const OTHER_PLACES = {
   "INP-001": ["loads", "add-motor_inv"], "SAF-001": ["loads", "add-safety_circuit"], "DRC-002": ["loads", "set-io_spare_ratio"],
   "THM-001": ["loads", "set-ambient_temp_c"], "THM-002": ["loads", "set-ambient_temp_c"], "ERC-004": ["plc"], "ERC-PASS": null,
+  "ERC-013": ["loads", "set-feeder_sq_mm2"], "UL-001": ["loads", "set-declared_sccr_ka"], "UL-002": ["loads", "set-declared_sccr_ka"],
+  "DRC-003": ["plc"],
 };
 
 /** [step, data-key of the field] where the user can correct a finding. */

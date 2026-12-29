@@ -192,7 +192,7 @@ class TestPanelCraftEngine(unittest.TestCase):
 
         # 3. Company Custom Catalog import & BOM priority override
         cat_items, _ = parse_catalog_file("catalog.csv", export_catalog_template_csv().encode("utf-8"))
-        self.assertEqual(len(cat_items), 5)
+        self.assertEqual(len(cat_items), 6)
 
         prj = self._sample_project()
         design_custom = compute_full_design(prj, custom_catalog=cat_items)
@@ -240,7 +240,7 @@ class TestPanelCraftEngine(unittest.TestCase):
             # Custom catalog persistence
             cat_items, _ = parse_catalog_file("cat.csv", export_catalog_template_csv().encode("utf-8"))
             upsert_custom_catalog_items(cat_items, tenant_id="TENANT-KBAT", db_path=db)
-            self.assertEqual(len(list_custom_catalog(tenant_id="TENANT-KBAT", db_path=db)), 5)
+            self.assertEqual(len(list_custom_catalog(tenant_id="TENANT-KBAT", db_path=db)), 6)
 
             # Revision & ECN Diff
             prj = self._sample_project()

@@ -125,7 +125,7 @@ def apply_macro(macro_id: str, project: AccessibleProject, principal: CurrentPri
         raise HTTPException(404, "Macro not found.")
     project.add_loads(units)
     design = compute_full_design(project)
-    save_project(project)
+    save_project(project, expected_updated_at=project.updated_at)
     record_audit_log(project.tenant_id, project.id, "MACRO_APPLIED", f"Inserted macro {macro_id} (+{len(units)} units)", actor=actor)
     return answer(design)
 
@@ -143,7 +143,7 @@ def move_components(
         raise HTTPException(400, f"Not on the mounting plate: {', '.join(unknown[:5])}")
     for tag, pos in body.positions.items():
         project.layout_overrides[tag] = {"x_mm": round(pos.x_mm, 1), "y_mm": round(pos.y_mm, 1)}
-    save_project(project)
+    save_project(project, expected_updated_at=project.updated_at)
     record_audit_log(project.tenant_id, project.id, "LAYOUT_MOVED", f"Moved {', '.join(body.positions)}", actor=actor)
     return answer(compute_full_design(project))
 
@@ -152,7 +152,7 @@ def move_components(
 def reset_layout(project: AccessibleProject, principal: CurrentPrincipal, answer: Answer) -> ComputedDesign:
     actor = principal.require("edit_project")
     project.layout_overrides = {}
-    save_project(project)
+    save_project(project, expected_updated_at=project.updated_at)
     record_audit_log(project.tenant_id, project.id, "LAYOUT_RESET", "Reset the mounting plate to automatic placement", actor=actor)
     return answer(compute_full_design(project))
 
@@ -177,7 +177,7 @@ def import_loads(
         project.loads = []
     project.add_loads(units)
     design = compute_full_design(project)
-    save_project(project)
+    save_project(project, expected_updated_at=project.updated_at)
     record_audit_log(project.tenant_id, project.id, "LOADS_IMPORTED", f"Imported {len(units)} loads from '{file.filename}' ({mode})", actor=actor)
     return ImportLoadsResponse(imported_count=len(units), skipped_rows=skipped, warnings=warnings, design=answer(design))
 
@@ -257,8 +257,14 @@ def revisions(project: AccessibleProject) -> list[RevisionRecord]:
 
 
 @router.post("/projects/{project_id}/revisions", response_model=RevisionRecord, status_code=201)
-def add_revision(body: CreateRevisionRequest, project: AccessibleProject, principal: CurrentPrincipal) -> RevisionRecord:
+def add_revision(
+    body: CreateRevisionRequest, project: AccessibleProject, principal: CurrentPrincipal, if_match: IfMatch = None
+) -> RevisionRecord:
+    """With ``If-Match: <updated_at>`` only the design the author has seen becomes a revision."""
     actor = principal.require("create_revision")
+    expected = check_expected_version(if_match)
+    if expected is not None and expected != project.updated_at:
+        raise HTTPException(409, "This project was changed or deleted by someone else in the meantime. Reload it and apply your change again.")
     design = compute_full_design(project)
     errors = sum(1 for r in design.rule_checks if r.severity == "ERROR")
     reason = ""
@@ -318,7 +324,7 @@ def restore_revision(rev_id: str, project: AccessibleProject, principal: Current
         project.loads = [LoadUnit.model_validate(unit) for unit in snapshot["loads"]]
     project.layout_overrides = snapshot.get("layout_overrides", {})
     design = compute_full_design(project)
-    save_project(project)
+    save_project(project, expected_updated_at=project.updated_at)
     record_audit_log(project.tenant_id, project.id, "REVISION_RESTORED", f"Rolled back project to {revision.version_tag}", actor=actor)
     return answer(design)
 
