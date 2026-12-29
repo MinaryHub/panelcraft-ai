@@ -2,102 +2,59 @@
 
 All notable changes to **PanelCraft AI** are documented in this file.
 
-## [0.10.0] - 2026-12-25
-The user interface was rebuilt to be simpler, projects can be created, opened and saved from the top bar and as files, the parts list shows product photos, and the built-in part numbers were corrected. **Recalculate existing designs before ordering**: parts, enclosure, cooling, breaking capacities, prices and warnings can change.
-### Added — projects
-- **New**, **Open** and **Save** buttons in the top bar. Open lists the saved projects with a search field; Save (`Ctrl+S`) also stores a value that is still being typed. Changes are still saved automatically.
-- **Save as another project** copies the open project under a new number. Its revisions are not copied.
-- **Save to a file** and **Open a file** (`*.panelcraft.json`): design conditions, loads and moved devices. Revisions, photos, prices and the company parts database are not in the file. If the number is already in use, the file opens as a separate project or, if you choose so, replaces the saved one. Company parts that are missing here are named.
-- The project that was open last opens again at the next start.
-### Fixed — projects
-- When the server cannot be reached, the typed values stay on the screen, the state shows `Not saved`, and they are saved as soon as it works again. Before, the change was lost. The app asks before unsaved changes are discarded, also when the window is closed.
-- If somebody else saved the project meanwhile, you can keep your unsaved version as a separate project.
-- A new project can no longer overwrite one that has the same number.
-- Saving no longer brings back a project that somebody else deleted meanwhile; you are asked whether to keep your version as a new project.
-- A refused save keeps what was typed, also at the first conflict and after signing in again. Before, the change was dropped.
-- One wrong value no longer blocks saving without a word: it gets a red border with the reason, and is not taken over.
-- Editing while another project loads can no longer mix two projects. The page is not redrawn while you type, choose from a list or have a menu open.
-- Loads that are added or deleted while the server cannot be reached appear at once.
-- Reading a specification keeps the design conditions entered before, unless the text states others.
-- Cancel and `Esc` stop a running specification draft; dialogs return the keyboard to where it was.
-### Fixed — revisions and permissions
-- A revision holds the design you have seen: unsaved input is saved first, and if somebody changed the project meanwhile the revision is refused with a message.
-- An administrator of one organization can no longer change the password or role of the platform administrator.
-- Buttons and fields that a role may not use are hidden or read-only. Before, viewers could type and were refused by the server.
-### Fixed — engineering
-- **Breakers and inverters have their real size in the layout.** Breakers up to 100 A of Schneider, Mitsubishi and Fuji and inverters of most makers, above all 5.5 and 7.5 kW, were drawn too narrow, so the enclosure could be too small. Breakers stand 8 mm apart.
-- **Contactor coils**: their real power is part of the 24 V load. PLC outputs switch contactors through interposing relays `-KA…`, and `ERC-013` reports a coil that the contact of a safety relay cannot switch.
-- **Step-down transformer**: sized for the most heavily loaded phase, three-phase only when the loads need it, and up to 30 kVA.
-- **Wires inside the panel** are sized for the temperature inside the panel; the correction factors are those for 70 °C PVC with 40 °C as reference.
-- **Breaking capacity** of the branch breakers is checked against the fault current at the busbar.
-- Parts whose delivery time is not known show `-` instead of 0 days.
-- Specification texts: fractions, counts such as `2 x 1.5 kW`, ambient temperature, and speeds in m/min are read correctly.
-### Fixed — desktop app
-- Updates and links point to the repository of this project. Before, the app looked for updates in another account.
-- The app and its installers have their own icon. Installer names have no spaces, so that the updater finds them on GitHub.
-### Changed — built-in part numbers
-Most breaker and drive numbers, and some contactor and PLC numbers, were generated from a pattern and did not exist or belonged to another rating. They are now written out one by one from the manufacturers' catalogues, with the rating printed there.
-- **Breakers**: all six ranges replaced (LS Metasol ABS, Schneider ComPacT NSX, Siemens 3VA, Mitsubishi NF-SV/SW, ABB Tmax XT, Fuji G-TWIN). Omron makes no moulded-case breakers, so LS Electric ones are listed under their own name.
-- **Breaking capacity depends on the voltage**: Icu is the catalogue value for the mains voltage of the circuit. Before, one value was used for all voltages, which was too high at 440 V and 480 V and for some types at 380 V. `ERC-005` can appear on designs that passed before.
-- **Contactors**: Siemens `3RT2046` is 95 A, not 150 A. Mitsubishi parts are the DC-operated `SD-T` (the `S-T` listed before has an AC coil). Omron is `J7KN`, up to 40 A with a 24 V DC coil.
-- **Drives**: every number replaced or checked, rated for 150 % overload. Schneider ATV320 and Omron MX2 end at 15 kW, the other inverters at 22 kW.
-- **Nothing is selected beyond what is listed**: the BOM shows `미선정`. This includes ABB servo drives, which ABB rates in amperes only.
-- **PLC**: Beckhoff CX5240 and Omron NX102 have no power supply module; their 24 V DC input is now part of the 24 V load. Slot and wire numbers of these two start one lower. Omron analog input is `NX-AD3208` (4-20 mA), LS analog output is `XGF-DV4S` (voltage).
-- Control transformers and circuit protectors no longer show an invented type or a manufacturer; the BOM asks for both.
-- **Enclosures**: the number for 800×1200×400 belongs to another depth (now `AX 1281.000`), and there is no single VX of 1600, 2400 or 3200 mm. These are now 2 to 4 bays `VX 8806.000` (800×2000×600), counted as such. The second size is `VX 8005.000`, 1000×2000×500. Side panels (`VX 8105.245`, `VX 8106.245`) and baying kit (`VX 8617.500`) are listed with their numbers. The BOM states IP66 or IP55 as listed.
-- **Layout of several bays**: every bay has its own mounting plate. Devices are no longer placed across the joint, `LAY-005` reports devices that were moved onto it, and both drawings show it.
-- **Cooling**: the outputs of the cooling units were wrong, some too high. They now depend on the ambient temperature (Blue e+ `SK 3479.800`, `3484.800`, `3485.830`, `3487.930` with refrigerant R-1234yf, listed at 35 °C and 50 °C). Filter fans are the current `SK 3241.700` and `3243.700` with the 60 Hz air flow and their outlet filter. **Their supply circuits are now part of the design**: breaker, wire, terminals, transformer load, schematic and layout.
-- **Surge protection**: `VAL-MS 320/3+0` for three phases without neutral and `320/1+1` for single phase, instead of `3+1` for everything.
-- **Safety relays**: Schneider `XPSUAF13AP` (the one before is for enabling switches) and ABB `Sentry SSR10` (`BSR23` is only an expansion relay).
-- **Overload relays** have a real type whose range contains the motor current, and the BOM lists the setting of every relay. Where no confirmed range fits, the series is shown with the setting.
-- `PLC-RSC-24DC/21` was listed as a surge suppressor but is a relay module; the BOM now asks for a flyback diode. The interposing relay line names its socket.
-- **PLC racks**: base or chassis, extension bases, front connectors, memory card, rail and end cover of all six makers are listed with their numbers and quantities, and every rack has its power supply and a breaker for it. Panel wire lines no longer mix KIV, HIV and UL 1015.
-- Prices, lead times and heat losses are still estimates.
-### Added
-- **Product photos in the parts list**: choose a file, take a photo with the phone, paste or drop a picture, or add many at once with the part number as file name. A photo is registered once per manufacturer and part number and appears in every project of the organization, in the company parts and in the printable report.
-- **Fill in makers' photos**: one button fetches the photos of all parts without one from the manufacturers' own sites (LS Electric, Mitsubishi Electric, Omron, Schneider Electric, Fuji Electric, Beckhoff, Rittal). A photo of another size of the same series is marked as a series photo and names the product shown; the photo dialog and the report give the source. Photos you added yourself are never replaced, and parts for which no checked photo is known are listed.
-- The photos belong to the manufacturers and are not part of the program; your server fetches them on request. A part without a photo shows an empty field, never a picture of a different kind of product.
-- Released revisions keep the photos they were released with, even if a photo is replaced or deleted later.
-### Changed
-- The top bar has one line: project, new, open, save, download and menu. Organization, language, AI engine, MCP, updates and account moved into the menu.
-- The left menu shows the work as **seven numbered steps**, and every step has a button to the next one.
-- Step 1 starts with the load list. Design conditions are one line that opens on demand, and every way to add a load is behind one button. An empty project asks how to start: specification, Excel file or by hand.
-- Each step shows its main result first. Selectivity, heat, formulas, wires, positions, terminals and the change log are folded sections with a one-line summary.
-- **Checks** lists errors before warnings, and each finding has a button that opens the place where it is fixed.
-- Company parts and EPLAN macros have their own page, because every project of the organization shares them.
-- Five large result tiles became one line, shown on every step.
-- The language follows the browser until you choose one. Dialogs that were only in English are now also in Korean.
-- Importing a load list into a project that already has loads now adds to them by default. Before, replacing was the default.
-- Screens work on phones without sideways scrolling of the page; wide tables scroll inside their frame.
-### Fixed
-- The layout drawing shows narrow parts at their real width. Before, they were widened and looked as if they overlapped.
-- Voltage drop of 24 V circuits is marked red only above the limit of the check (5%), not above 3%.
-- Drawings and results show `TBD` / `미확정` instead of `0kA` when no main breaker could be selected.
-- `ERC-007` names the kind of part that could not be selected.
-
 ## [0.9.0] - 2026-12-25
-Release for real project work. **Recalculate designs made with 0.8.0 or earlier before using them**: sizing, tags, PLC addresses and enclosure choice can change.
-### Changed — engineering
-- **Nothing undersized is selected any more**: when no catalog part is large enough the BOM shows `미선정` and `ERC-007` is an ERROR. Before, the largest available part was used silently.
-- Wire selection includes ambient and grouping derating, breaker coordination and voltage drop; short-circuit results include the supply feeder (size and length are inputs) and an upper bound for the breaking-capacity check.
-- Circuits are expanded by quantity: every breaker, drive, contactor, filter and terminal has its own unique tag in the BOM, schematics, terminal list and layout.
-- The mounting plate now contains transformer, EMI filters, relays, circuit protectors and all safety devices, so the enclosure is sized for them. Devices that do not fit are an ERROR (`LAY-004`).
-- PLC addresses and symbols are unique for all six vendors; ST code, PLCopen XML and I/O list use the same symbols.
-- New checks: missing or assumed input (`INP-xxx`), unverified or unpriced parts and materials outside the BOM (`BOM-xxx`), UL 508A SCCR (`ERC-012`), safety functions on the transformer branch (`SAF-004`).
-- Safety relays are listed with their real manufacturer.
-### Changed — input
-- Excel/CSV/PDF import reports every skipped row and every assumed value instead of filling in numbers. Assumptions are marked `[가정]` in the load notes until you confirm them.
-- AI drafts only keep figures that appear in the specification text. Specification texts leave the server only if an external LLM is configured; the default is the built-in parser.
-### Changed — security and data
-- `PANELCRAFT_AUTH_REQUIRED=true` runs a shared server: login for everything, strict separation of organizations, no demo accounts, first administrator from the environment, user administration and password change in the app.
-- Without login the server only answers the same computer. **`--host 0.0.0.0` without login no longer works.**
-- Two people editing the same project no longer overwrite each other: the second one gets a message and the current version.
-- Released revisions archive the computed design and can be exported again unchanged. Releasing with open ERRORs needs a written reason, which is printed on every document.
-- All user text is escaped in the UI, drawings, CSV and HTML exports; security headers, upload limits and sign-in limits were added.
-- The desktop app stores its database in the user's data folder. Before, it was lost on exit.
-- Docker Compose requires its secrets, uses HTTPS and does not publish the API port. macOS installers are Apple Silicon only.
-### Not verified
-- EPLAN `.ema`/AML, PLCopen XML and ST code have not been opened in the vendors' tools.
+### Before you update
+- **Servers now require a sign-in.** With PostgreSQL, `PANELCRAFT_ENV=production` or `PANELCRAFT_AUTH_REQUIRED=true` every request needs an account. Set `PANELCRAFT_ADMIN_EMAIL` and `PANELCRAFT_ADMIN_PASSWORD` to create the first administrator. Demo accounts work only on the local computer.
+- **Everyone has to sign in again.** Published example values are no longer accepted as `PANELCRAFT_JWT_SECRET`. Without the setting a random key is created and kept in the database.
+- **`docker compose` needs `POSTGRES_PASSWORD` in `.env`**, and its application service is now called `api`.
+- **Results change.** Corrected calculations can select other parts than version 0.8. Compare existing projects before you build from them.
+- **Import and copilot**: a specification without any load is now an error. Earlier versions created an invented example design.
+- **Revisions made before this version have no stored documents.** Their design can still be compared and restored.
+
+### Security
+- Projects, parts, macros, AI settings, revisions and MCP tools are isolated by organization, and every change is checked against the role of the user.
+- Failed sign-ins are limited, disabled accounts lose access at once, and changing the password ends other sessions.
+- All project texts are escaped in the interface, drawings, reports and spreadsheets. A strict content security policy is active.
+- AI keys are never sent back to the browser. Servers refuse AI addresses in their private network unless the operator allows them.
+- The container runs without root rights and with a read-only file system.
+
+### Engineering
+- When no catalog part is large enough, the design reports it as an error. It no longer takes a part that is too small.
+- Corrected short-circuit currents, breaking capacity checks, selectivity, transformer and 24 V supply sizing, enclosure surface and cooling selection.
+- PLC addresses follow the notation of each vendor. Structured Text and PLCopen XML use the real symbols of the project.
+- New drawings for power, safety and I/O with consistent device tags, and a layout with clearances, several enclosure sections and wire lengths in the bill of materials.
+- Documents in Korean or English, chosen for each project.
+- Values that a specification or import did not contain are marked until somebody confirms them, also in the documents. New checks report them, part numbers to confirm, and safety functions that need a validation.
+
+### Revisions
+- Each revision keeps its documents, with the photos, as they were when it was saved.
+- Releasing a design with open errors needs a written reason, which the documents show together with their status.
+
+### Photos of parts
+- Photos in the bill of materials, the company parts and the engineering report: one at a time, many at once by part number, or from the web sites of the manufacturers on request.
+
+### Interface
+- New interface with keyboard operation and phone layout, a sign-in page, member management, and a warning when somebody else changed the project.
+- Messages of the server and of file imports in English and Korean.
+- Links lead to a project and step, and the back button works.
+- Dark theme, a short guide for the first visit, and printing of every step.
+- Undo and redo for every change to a project, keyboard shortcuts (`?` shows them), and files can be dropped on the page.
+- Project list with search, duplicate, delete and backup files. Bill of materials with search and sorting.
+- Findings of the design checks open the field that solves them.
+- Components move with the arrow keys, drawings zoom with `Ctrl` and the mouse wheel.
+- Large projects open faster: answers are compressed, schematics are loaded when they are shown, and an unchanged design is not computed again. A project holds up to 300 loads.
+
+### Desktop, Android and releases
+- The desktop app keeps projects in the user folder. Earlier versions could lose them when the app was closed.
+- The desktop app starts only once, shows a start screen, keeps its window size, language and theme, and has a menu for the data folder, the log and updates.
+- When its server stops, the desktop app offers a restart. The server also ends when the app crashes.
+- The desktop app no longer downloads dictionaries from Google.
+- New icons for all systems, readable at small sizes.
+- Separate macOS installers for Apple silicon and Intel. The Android app connects to your server, saves exported files in *Documents/PanelCraft AI* and shares them.
+- Releases are tested first, also in a real browser and by starting the finished app on each system, and created as drafts with checksums. They are signed when certificates are set up.
+
+### Documentation
+- [User guide](docs/USER_GUIDE.md) in English and Korean, [privacy page](docs/PRIVACY.md), [security](SECURITY.md) and [texts for app stores](docs/STORE_LISTING.md).
 
 ## [0.8.0] - 2026-11-27
 ### Added

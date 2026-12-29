@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Bump PanelCraft AI semantic version consistently across VERSION, desktop, mobile, and PWA files.
+"""Set the version in every file that carries it. Add the entry in CHANGELOG.md by hand.
 
-Usage:
-    python3 scripts/bump_version.py 0.4.0
+Usage: python3 scripts/bump_version.py 0.9.0
 """
 
 from __future__ import annotations
@@ -16,27 +15,28 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> None:
-    if len(sys.argv) != 2 or not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$", sys.argv[1]):
-        print("Usage: python3 scripts/bump_version.py <semver>  (e.g., 0.4.0)")
-        sys.exit(1)
+    if len(sys.argv) != 2 or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?", sys.argv[1]):
+        sys.exit(__doc__)
+    version = sys.argv[1]
+    (ROOT / "VERSION").write_text(version + "\n", encoding="utf-8")
 
-    new_ver = sys.argv[1]
-    (ROOT / "VERSION").write_text(new_ver + "\n", encoding="utf-8")
+    for folder in ("desktop", "mobile"):
+        for name in ("package.json", "package-lock.json"):
+            path = ROOT / folder / name
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["version"] = version
+            if name == "package-lock.json":
+                data["packages"][""]["version"] = version
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    for pkg_rel in ("desktop/package.json", "mobile/package.json"):
-        pkg_path = ROOT / pkg_rel
-        if pkg_path.exists():
-            data = json.loads(pkg_path.read_text(encoding="utf-8"))
-            data["version"] = new_ver
-            pkg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # The new cache name makes browsers drop the files of the old version.
+    worker = ROOT / "frontend" / "sw.js"
+    text, count = re.subn(r'"panelcraft-ai-v[^"]+"', f'"panelcraft-ai-v{version}"', worker.read_text(encoding="utf-8"))
+    if count != 1:
+        sys.exit("The cache name in frontend/sw.js was not found.")
+    worker.write_text(text, encoding="utf-8")
 
-    sw_path = ROOT / "frontend/sw.js"
-    if sw_path.exists():
-        text = sw_path.read_text(encoding="utf-8")
-        text = re.sub(r'panelcraft-ai-v[0-9A-Za-z.\-]+', f"panelcraft-ai-v{new_ver}", text)
-        sw_path.write_text(text, encoding="utf-8")
-
-    print(f"Updated PanelCraft AI version to v{new_ver} across VERSION, desktop, mobile, and sw.js.")
+    print(f"Version {version} is set. Next: add it to CHANGELOG.md, commit, then tag v{version}.")
 
 
 if __name__ == "__main__":

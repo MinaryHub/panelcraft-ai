@@ -5,19 +5,19 @@ from __future__ import annotations
 import platform
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
-
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT_DIR / "VERSION"
 CHANGELOG_FILE = ROOT_DIR / "CHANGELOG.md"
 
 
+@lru_cache(maxsize=1)
 def get_app_version() -> str:
-    if VERSION_FILE.exists():
-        return VERSION_FILE.read_text(encoding="utf-8").strip()
-    return "0.3.0"
+    """The VERSION file is the only place the version is defined; every build must ship it."""
+    return VERSION_FILE.read_text(encoding="utf-8").strip()
 
 
 def parse_semver(version_str: str) -> tuple[int, int, int]:

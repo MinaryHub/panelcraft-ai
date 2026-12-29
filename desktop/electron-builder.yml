@@ -7,14 +7,13 @@ directories:
 
 files:
   - main.js
-  - preload.js
+  - splash.html
+  - icon.svg
 
 extraResources:
-  - from: ../dist/backend
+  - from: ../dist/backend/panelcraft-backend
     to: backend
-    filter:
-      - "**/*"
-  - from: ../assets/icons/icon-512.png
+  - from: ../assets/icons/icon-256.png
     to: icon.png
 
 publish:
@@ -22,41 +21,31 @@ publish:
     owner: MinaryHub
     repo: panelcraft-ai
 
-# Without spaces: GitHub renames such files, and the updater would not find them.
+# No spaces: GitHub renames such files, and the updater would not find them.
+# Without an architecture here, each runner builds for its own: the bundled server is a native program.
 artifactName: PanelCraft-AI-${version}-${os}-${arch}.${ext}
 
 win:
   icon: ../assets/icons/icon.ico
-  target:
-    - target: nsis
-      arch: [x64]
-    - target: portable
-      arch: [x64]
+  target: [nsis, portable]
 
 nsis:
-  artifactName: PanelCraft-AI-${version}-win-${arch}-setup.${ext}
   oneClick: false
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
-  createStartMenuShortcut: true
+  artifactName: PanelCraft-AI-${version}-win-${arch}-setup.${ext}
 
 portable:
   artifactName: PanelCraft-AI-${version}-win-${arch}-portable.${ext}
 
+# Signed only if a certificate is given, see .github/workflows/release.yml.
 mac:
-  icon: ../assets/icons/icon-1024.png
+  icon: ../assets/icons/icon-mac.png
   category: public.app-category.developer-tools
-  target:
-    - target: dmg
-      # The bundled backend is built for the runner's CPU only, so an x64 image would contain an arm64 backend.
-      arch: [arm64]
+  target: [dmg]
 
 linux:
   icon: ../assets/icons/icon-512.png
   maintainer: PanelCraft AI Contributors <dev@panelcraft.ai>
-  category: Development;Engineering
-  target:
-    - target: AppImage
-      arch: [x64]
-    - target: deb
-      arch: [x64]
+  category: Engineering
+  syncDesktopName: true
+  target: [AppImage, deb]

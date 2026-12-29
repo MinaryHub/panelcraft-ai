@@ -1,0 +1,24 @@
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = [
+    "E501",   # long lines are allowed in tables, drawings and texts
+    "UP007",  # Optional[X] and X | None are both used
+    "UP045",
+    "B905",   # zip() over lists that may differ in length on purpose
+    "S101",   # assert only narrows types; input is validated by pydantic
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"backend/storage.py" = ["S608"]  # only constant table and column names are inserted; values are parameters
+
+[tool.mypy]
+files = ["backend"]
+ignore_missing_imports = true

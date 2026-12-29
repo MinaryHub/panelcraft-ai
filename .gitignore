@@ -10,9 +10,7 @@ venv/
 *.db
 *.db-wal
 *.db-shm
-*.db.lock
 .env
-.panelcraft_jwt_secret
 
 # Node / Electron / Capacitor builds
 node_modules/

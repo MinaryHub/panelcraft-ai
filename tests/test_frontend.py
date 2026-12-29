@@ -1,50 +1,85 @@
-"""Static checks of the web page: texts, element ids and the offline file list have to match the scripts."""
+"""Checks of the web interface that do not need a browser. Run: python -m unittest tests.test_frontend"""
 
+from __future__ import annotations
+
+import ast
+import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
-PAGE = (FRONTEND / "index.html").read_text(encoding="utf-8")
-SCRIPTS = {p.relative_to(FRONTEND).as_posix(): p.read_text(encoding="utf-8") for p in (FRONTEND / "js").rglob("*.js")}
+#: Not shown in the interface: a start-up error, and a text that is part of "Please sign in again: …".
+INTERNAL = ("PANELCRAFT_JWT_SECRET is", "phases must be", "The account or session is no longer valid")
+#: Modules whose errors reach the user of the interface.
+USER_FACING = [
+    "backend/auth.py", "backend/importers.py", "backend/models.py", "backend/engine/macros.py", "backend/engine/llm_gateway.py",
+    "backend/api/auth_routes.py", "backend/api/deps.py", "backend/api/project_routes.py",
+    "backend/api/system_routes.py", "backend/api/workspace_routes.py",
+]
 
 
-def dictionary(lang: str) -> set[str]:
-    block = re.search(rf"^  {lang}: {{\n(.*?)^  }},", SCRIPTS["js/i18n.js"], re.S | re.M).group(1)
-    return set(re.findall(r"^    (\w+):", block, re.M))
+def server_messages() -> set[str]:
+    """Literal texts of raised errors and import remarks. A placeholder becomes "7"."""
+
+    def text_of(node: ast.AST) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.JoinedStr):
+            return "".join(str(v.value) if isinstance(v, ast.Constant) else "7" for v in node.values)
+        if isinstance(node, ast.BinOp):
+            return text_of(node.left)
+        return ""
+
+    found: set[str] = set()
+    for name in USER_FACING:
+        for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
+            raised = isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+            call = node.exc if raised else node  # type: ignore[union-attr]
+            remark = isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and ast.unparse(call.func) == "warnings.append"
+            if isinstance(call, ast.Call) and (raised or remark):
+                found.update(text for text in map(text_of, call.args) if " " in text and not text.startswith(INTERNAL))
+    return found
 
 
 class FrontendTest(unittest.TestCase):
-    def test_every_text_exists_in_both_languages(self):
-        en, ko = dictionary("en"), dictionary("ko")
-        self.assertEqual(en, ko)
-        used = set(re.findall(r'data-i18n(?:-ph)?="(\w+)"', PAGE))
-        for source in SCRIPTS.values():
-            used |= set(re.findall(r'\bt\("(\w+)"\)', source))
-        self.assertEqual(used - en, set())
-
-    def test_scripts_find_their_elements(self):
-        ids = re.findall(r'\bid="(\w+)"', PAGE)
-        self.assertEqual(len(ids), len(set(ids)), "duplicate id")
-        in_views = {i for name, source in SCRIPTS.items() if "components/" in name for i in re.findall(r'\bid="(\w+)"', source)}
-        for name, source in SCRIPTS.items():
-            wanted = set(re.findall(r'getElementById\("(\w+)"\)', source))
-            self.assertEqual(wanted - set(ids) - in_views, set(), name)
-
-    def test_offline_list_has_every_module(self):
+    def test_service_worker_knows_every_file(self) -> None:
         worker = (FRONTEND / "sw.js").read_text(encoding="utf-8")
-        for name in SCRIPTS:
-            self.assertIn(f'"/{name}"', worker)
+        shell = set(re.findall(r'^  "(/[^"]*)",$', worker, re.M))
+        modules = {f"/{path.relative_to(FRONTEND).as_posix()}" for path in (FRONTEND / "js").rglob("*.js")}
+        self.assertEqual({entry for entry in shell if entry.startswith("/js/")}, modules)
+        for entry in shell - {"/"}:
+            self.assertTrue((FRONTEND / entry[1:]).is_file(), entry)
 
-    def test_desktop_files_exist(self):
-        """electron-builder falls back to its own icon without an error when a file is missing."""
-        config = (ROOT / "desktop" / "electron-builder.yml").read_text(encoding="utf-8")
-        named = re.findall(r"^\s*(?:icon|- from): (\S+)$", config, re.M)
-        self.assertGreaterEqual(len(named), 4)
-        for name in named:
-            if name != "../dist/backend":  # made by PyInstaller
-                self.assertTrue((ROOT / "desktop" / name).is_file(), name)
+    def test_versions_agree(self) -> None:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(f'"panelcraft-ai-v{version}"', (FRONTEND / "sw.js").read_text(encoding="utf-8"))
+        for package in ("desktop/package.json", "mobile/package.json"):
+            self.assertEqual(json.loads((ROOT / package).read_text(encoding="utf-8"))["version"], version, package)
+
+    def test_page_works_with_the_content_security_policy(self) -> None:
+        page = (FRONTEND / "index.html").read_text(encoding="utf-8")
+        self.assertNotRegex(page, r"<script(?![^>]*\bsrc=)|\son\w+=|https?://")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_server_messages_have_a_korean_wording(self) -> None:
+        messages = sorted(server_messages())
+        self.assertGreater(len(messages), 40)
+        script = f"""
+            globalThis.localStorage = {{ getItem: () => "ko" }};
+            globalThis.document = {{ documentElement: {{}} }};
+            const {{ serverMessage }} = await import({json.dumps((FRONTEND / "js/messages.js").as_uri())});
+            console.log(JSON.stringify({json.dumps(messages)}.filter((m) => !/[가-힣]/.test(serverMessage(m)))));
+        """
+        run = subprocess.run(
+            ["node", "--input-type=module", "--no-warnings", "-e", script],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), [])
 
 
 if __name__ == "__main__":

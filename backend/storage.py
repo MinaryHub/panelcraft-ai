@@ -1,663 +1,469 @@
-"""SQLite Multi-Tenant SSOT persistence, custom company catalog, LLM/Update config, and ECN diff engine."""
+"""Persistence for organizations, users, projects, revisions, company libraries and the audit log.
+
+Rows that belong to an organization are never moved to another one: an upsert whose id is already
+used elsewhere raises :class:`ConflictError` instead of overwriting the other organization's row.
+"""
 
 from __future__ import annotations
 
 import json
-import logging
-import os
+import secrets
+import threading
+import time
 import uuid
-from datetime import datetime
+import zlib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from backend.auth import auth_required, check_password_policy, hash_password, verify_password
-from backend.db import DEFAULT_SQLITE_PATH, DatabaseSession, is_missing_table, is_unique_violation, startup_lock
+from backend import config
+from backend.db import DatabaseSession, is_postgres_enabled, sqlite_path
 from backend.models import (
+    ComputedDesign,
     CustomCatalogItem,
     CustomEplanMacro,
     LlmConfig,
-    LoadUnit,
     PartPhoto,
     Project,
-    ProjectSettings,
     RevisionRecord,
     TenantOrg,
     UpdateConfig,
 )
+from backend.security import hash_password
+from backend.seeds import DEMO_ACCOUNTS, demo_projects, demo_tenants
 
-
-DB_PATH = DEFAULT_SQLITE_PATH
-log = logging.getLogger("panelcraft.storage")
-
-# Sample accounts of the local/demo mode. Their passwords are public, so they never work on a shared server.
-DEMO_ACCOUNTS = [
-    ("admin@panelcraft.ai", "admin1234", "Alex Kim (Admin)", "admin", "TENANT-KBAT"),
-    ("reviewer@panelcraft.ai", "review1234", "Sarah Park (Lead Reviewer)", "reviewer", "TENANT-KBAT"),
-    ("designer@panelcraft.ai", "design1234", "J. Lee (Control Designer)", "designer", "TENANT-KBAT"),
-    ("viewer@panelcraft.ai", "view1234", "M. Choi (Client Viewer)", "viewer", "TENANT-KBAT"),
-]
+_initialized: set[str] = set()
+_init_lock = threading.RLock()
 
 
 class ConflictError(Exception):
-    """The stored record changed since the caller read it, or a rule protects it."""
+    """The write would overwrite someone else's data or a newer version."""
 
 
-def _now() -> str:
-    return datetime.now().isoformat(timespec="milliseconds")
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
-def _connect(db_path: Path = DB_PATH) -> DatabaseSession:
+def _new_id(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:12].upper()}"
+
+
+def _database_key(db_path: Optional[Path]) -> str:
+    return "postgresql" if is_postgres_enabled(db_path) else str(db_path or sqlite_path())
+
+
+def _connect(db_path: Optional[Path] = None) -> DatabaseSession:
+    if _database_key(db_path) not in _initialized:
+        init_db(db_path)
     return DatabaseSession(db_path)
 
 
-def init_db(db_path: Path = DB_PATH) -> None:
-    with startup_lock(db_path):
-        _init_db(db_path)
+# --- Schema ---
+
+_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        industry TEXT NOT NULL,
+        titleblock_company TEXT NOT NULL,
+        default_standard TEXT NOT NULL,
+        default_vendor TEXT NOT NULL,
+        default_plc TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
+        name TEXT NOT NULL,
+        client TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS revisions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        version_tag TEXT NOT NULL,
+        status TEXT NOT NULL,
+        author TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        bom_total_krw BIGINT NOT NULL,
+        total_io_points INTEGER NOT NULL,
+        error_count INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS custom_catalog (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
+        category TEXT NOT NULL,
+        manufacturer TEXT NOT NULL,
+        part_number TEXT NOT NULL,
+        rated_value DOUBLE PRECISION NOT NULL,
+        spec TEXT NOT NULL,
+        unit_price_krw INTEGER NOT NULL,
+        lead_time_days INTEGER NOT NULL,
+        lifecycle_status TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS custom_macros (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
+        macro_code TEXT NOT NULL,
+        eplan_file TEXT NOT NULL,
+        variant TEXT NOT NULL DEFAULT 'A',
+        representation_type TEXT NOT NULL DEFAULT 'Multi-line',
+        target_load_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        placeholder_vars_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS login_failures (
+        bucket TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL,
+        window_started_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS part_photos (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        part_key TEXT,
+        manufacturer TEXT NOT NULL,
+        part_number TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        content {binary} NOT NULL,
+        shows TEXT NOT NULL,
+        source_page TEXT NOT NULL,
+        added_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (tenant_id, part_key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS revision_documents (
+        revision_id TEXT PRIMARY KEY,
+        design {binary} NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS revision_photos (
+        revision_id TEXT NOT NULL,
+        line_no INTEGER NOT NULL,
+        photo_id TEXT NOT NULL,
+        PRIMARY KEY (revision_id, line_no)
+    )
+    """,
+)
+
+# Columns added after the first release: (table, column, definition).
+_ADDED_COLUMNS = (
+    ("projects", "tenant_id", "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"),
+    ("custom_catalog", "tenant_id", "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"),
+    ("users", "is_active", "INTEGER NOT NULL DEFAULT 1"),
+    ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("revisions", "release_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("revisions", "released_by", "TEXT NOT NULL DEFAULT ''"),
+    ("revisions", "released_at", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects (tenant_id, updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions (project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_revision_photos ON revision_photos (photo_id)",
+    "CREATE INDEX IF NOT EXISTS idx_catalog_tenant ON custom_catalog (tenant_id, category)",
+    "CREATE INDEX IF NOT EXISTS idx_macros_tenant ON custom_macros (tenant_id, updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs (tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_users_tenant ON users (tenant_id)",
+)
 
 
-def _init_db(db_path: Path) -> None:
-    conn = _connect(db_path)
-    with conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tenants (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                industry TEXT NOT NULL,
-                titleblock_company TEXT NOT NULL,
-                default_standard TEXT NOT NULL,
-                default_vendor TEXT NOT NULL,
-                default_plc TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
-                name TEXT NOT NULL,
-                client TEXT NOT NULL,
-                data_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS revisions (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                version_tag TEXT NOT NULL,
-                status TEXT NOT NULL,
-                author TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                bom_total_krw INTEGER NOT NULL,
-                total_io_points INTEGER NOT NULL,
-                error_count INTEGER NOT NULL,
-                snapshot_json TEXT NOT NULL,
-                waiver_reason TEXT NOT NULL DEFAULT '',
-                released_by TEXT NOT NULL DEFAULT '',
-                released_at TEXT NOT NULL DEFAULT '',
-                design_json TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS custom_catalog (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
-                category TEXT NOT NULL,
-                manufacturer TEXT NOT NULL,
-                part_number TEXT NOT NULL,
-                rated_value REAL NOT NULL,
-                spec TEXT NOT NULL,
-                unit_price_krw INTEGER NOT NULL,
-                lead_time_days INTEGER NOT NULL,
-                lifecycle_status TEXT NOT NULL,
-                icu_ka REAL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS custom_macros (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL DEFAULT 'TENANT-KBAT',
-                macro_code TEXT NOT NULL,
-                eplan_file TEXT NOT NULL,
-                variant TEXT NOT NULL DEFAULT 'A',
-                representation_type TEXT NOT NULL DEFAULT 'Multi-line',
-                target_load_type TEXT NOT NULL,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL,
-                placeholder_vars_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                project_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                full_name TEXT NOT NULL,
-                role TEXT NOT NULL,
-                tenant_id TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS part_photos (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                part_key TEXT NOT NULL,
-                manufacturer TEXT NOT NULL,
-                part_number TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                content {"BYTEA" if conn.dialect == "postgresql" else "BLOB"} NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                uploaded_by TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1,
-                shows TEXT NOT NULL DEFAULT '',
-                source_page TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS part_photos_by_part ON part_photos (tenant_id, part_key)")
-
-        _migrate_columns(conn)
-
-    fresh = conn.execute("SELECT COUNT(*) AS cnt FROM tenants").fetchone()["cnt"] == 0
-    if auth_required():
-        _bootstrap_production(db_path)
-    elif fresh:
-        _seed_demo(db_path)
-    conn.close()
-
-
-def _migrate_columns(conn: DatabaseSession) -> None:
-    """Add columns introduced after a database was created (SQLite and PostgreSQL)."""
-    wanted = {
-        "projects": {"tenant_id": "TEXT NOT NULL DEFAULT 'TENANT-KBAT'"},
-        "custom_catalog": {"tenant_id": "TEXT NOT NULL DEFAULT 'TENANT-KBAT'", "icu_ka": "REAL"},
-        "revisions": {
-            "waiver_reason": "TEXT NOT NULL DEFAULT ''",
-            "released_by": "TEXT NOT NULL DEFAULT ''",
-            "released_at": "TEXT NOT NULL DEFAULT ''",
-            "design_json": "TEXT NOT NULL DEFAULT ''",
-        },
-        "part_photos": {"shows": "TEXT NOT NULL DEFAULT ''", "source_page": "TEXT NOT NULL DEFAULT ''"},
-    }
-    for table, columns in wanted.items():
+def init_db(db_path: Optional[Path] = None) -> None:
+    """Create or upgrade the schema and add first-run data. Safe to call from several workers."""
+    with _init_lock:
+        conn = DatabaseSession(db_path)
         if conn.dialect == "sqlite":
-            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        else:
-            existing = {
-                r["column_name"]
-                for r in conn.execute(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?",
-                    (table,),
-                ).fetchall()
-            }
-        for name, ddl in columns.items():
-            if name not in existing:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            conn.execute("PRAGMA journal_mode = WAL")
+        with conn:
+            # Serialize concurrent workers, so that only one of them creates and seeds the tables.
+            if conn.dialect == "sqlite":
+                conn.execute("BEGIN IMMEDIATE")
+            else:
+                conn.execute("SELECT pg_advisory_xact_lock(727074001)")
+            _upgrade_schema(conn)
+            _migrate_shared_llm_config(conn)
+            _seed_first_run(conn)
+        _initialized.add(_database_key(db_path))
 
 
-def _seed_demo(db_path: Path) -> None:
-    """Sample organizations, accounts and projects for a brand-new local database (once, never re-created)."""
-    for tenant in _default_seed_tenants():
-        save_tenant(tenant, db_path=db_path)
-    for email, pw, name, role, tid in DEMO_ACCOUNTS:
-        try:
-            create_user(email, hash_password(pw), name, role, tid, db_path=db_path)
-        except Exception as exc:  # another process seeded the same file first
-            if not is_unique_violation(exc):
-                raise
-    for prj in _default_seed_projects():
-        save_project(prj, db_path=db_path)
+def _upgrade_schema(conn: DatabaseSession) -> None:
+    for ddl in _TABLES:
+        conn.execute(ddl.replace("{binary}", "BYTEA" if conn.dialect == "postgresql" else "BLOB"))
+    for table, column, definition in _ADDED_COLUMNS:
+        if conn.dialect == "postgresql":
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+        elif column not in {r["name"] for r in conn.fetchall(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    if conn.dialect == "postgresql":
+        conn.execute("ALTER TABLE revisions ALTER COLUMN bom_total_krw TYPE BIGINT")
+    for ddl in _INDEXES:
+        conn.execute(ddl)
 
 
-def _bootstrap_production(db_path: Path) -> None:
-    """Shared server: no sample data, no published passwords, first administrator from the environment."""
-    for email, pw, *_ in DEMO_ACCOUNTS:
-        row = get_user_by_email(email, db_path=db_path)
-        if row and verify_password(pw, row["password_hash"]):
-            update_user(row["id"], password_hash="!disabled", db_path=db_path)
-            log.warning("공개된 데모 비밀번호를 쓰던 계정 %s 을(를) 잠갔습니다. 관리자가 비밀번호를 다시 설정해야 합니다.", email)
-
-    if any(u["role"] == "admin" and u["active"] for u in _users_with_state(db_path)):
+def _migrate_shared_llm_config(conn: DatabaseSession) -> None:
+    """Up to v0.8 one LLM configuration was shared by every organization."""
+    legacy = conn.fetchone("SELECT value_json FROM app_settings WHERE key = 'llm_config'")
+    if not legacy:
         return
-    email = os.getenv("PANELCRAFT_ADMIN_EMAIL", "").strip()
-    password = os.getenv("PANELCRAFT_ADMIN_PASSWORD", "")
-    if not email or not password:
-        raise RuntimeError(
-            "PANELCRAFT_AUTH_REQUIRED=true 인데 사용할 수 있는 관리자 계정이 없습니다. "
-            "PANELCRAFT_ADMIN_EMAIL 과 PANELCRAFT_ADMIN_PASSWORD 를 설정해 첫 관리자를 만드세요."
+    for tenant in conn.fetchall("SELECT id FROM tenants"):
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            (_llm_key(tenant["id"]), legacy["value_json"]),
         )
-    check_password_policy(password)
-    tenants = list_tenants(db_path)
-    if not tenants:
-        org = os.getenv("PANELCRAFT_ORG_NAME", "").strip() or "My Company"
-        tenants = [save_tenant(TenantOrg(id=f"TENANT-{uuid.uuid4().hex[:8].upper()}", name=org), db_path=db_path)]
-    existing = get_user_by_email(email, db_path=db_path)
+    conn.execute("DELETE FROM app_settings WHERE key = 'llm_config'")
+
+
+def _count(conn: DatabaseSession, table: str) -> int:
+    row = conn.fetchone(f"SELECT COUNT(*) AS cnt FROM {table}")
+    return int(row["cnt"]) if row else 0
+
+
+def _seed_first_run(conn: DatabaseSession) -> None:
+    if config.seed_demo_data():
+        if _count(conn, "tenants") == 0:
+            for tenant in demo_tenants():
+                _write_tenant(conn, tenant)
+        if _count(conn, "users") == 0:
+            for email, password, name, role, tenant_id in DEMO_ACCOUNTS:
+                _insert_user(conn, email, hash_password(password), name, role, tenant_id)
+        if _count(conn, "projects") == 0:
+            for project in demo_projects():
+                _write_project(conn, project)
+    _bootstrap_admin(conn)
+
+
+def _bootstrap_admin(conn: DatabaseSession) -> None:
+    """Create the first administrator of a server from PANELCRAFT_ADMIN_EMAIL / _PASSWORD."""
+    email = config.env_str("PANELCRAFT_ADMIN_EMAIL").lower()
+    password = config.env_str("PANELCRAFT_ADMIN_PASSWORD")
+    if not email or conn.fetchone("SELECT id FROM users WHERE email = ?", (email,)):
+        return
+    if len(password) < 10:
+        raise config.ConfigError("PANELCRAFT_ADMIN_PASSWORD must have at least 10 characters.")
+    org_name = config.env_str("PANELCRAFT_ADMIN_ORG", "My Organization")
+    existing = conn.fetchone("SELECT id FROM tenants WHERE name = ?", (org_name,))
     if existing:
-        update_user(existing["id"], password_hash=hash_password(password), role="admin", db_path=db_path)
+        tenant_id = existing["id"]
     else:
-        create_user(email, hash_password(password), os.getenv("PANELCRAFT_ADMIN_NAME", "Administrator"), "admin", tenants[0].id, db_path=db_path)
-    log.info("첫 관리자 계정 %s 을(를) 만들었습니다.", email)
+        tenant_id = _write_tenant(conn, TenantOrg(id=_new_id("TENANT"), name=org_name)).id
+    _insert_user(conn, email, hash_password(password), "Administrator", "admin", tenant_id)
 
 
-def _users_with_state(db_path: Path) -> list[dict[str, Any]]:
-    conn = _connect(db_path)
-    rows = conn.execute("SELECT role, password_hash FROM users").fetchall()
-    conn.close()
-    return [{"role": r["role"], "active": r["password_hash"].startswith("pbkdf2_sha256$")} for r in rows]
+# --- Server secrets ---
+
+def get_or_create_secret(name: str, db_path: Optional[Path] = None) -> str:
+    key = f"secret:{name}"
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            (key, json.dumps(secrets.token_urlsafe(48))),
+        )
+        row = conn.fetchone("SELECT value_json FROM app_settings WHERE key = ?", (key,))
+    assert row is not None
+    return str(json.loads(row["value_json"]))
 
 
-def _default_seed_tenants() -> list[TenantOrg]:
-    return [
-        TenantOrg(
-            id="TENANT-KBAT",
-            name="K-Battery Automation",
-            industry="EV Battery & FA Equipment OEM",
-            titleblock_company="K-BATTERY AUTOMATION CO., LTD.",
-            default_standard="IEC 60204-1",
-            default_vendor="LS Electric",
-            default_plc="Mitsubishi Electric",
-        ),
-        TenantOrg(
-            id="TENANT-HSEMI",
-            name="H-Semicon Systems",
-            industry="Semiconductor Wet Process OEM",
-            titleblock_company="H-SEMICON SYSTEMS INC.",
-            default_standard="IEC 60204-1",
-            default_vendor="Schneider Electric",
-            default_plc="Siemens",
-        ),
-        TenantOrg(
-            id="TENANT-USLOG",
-            name="Apex Robotics & Logistics",
-            industry="Global Smart Logistics & Robotics (UL 508A)",
-            titleblock_company="APEX ROBOTICS & LOGISTICS LLC",
-            default_standard="UL 508A",
-            default_vendor="ABB",
-            default_plc="Rockwell Automation",
-        ),
-    ]
+# --- Organizations ---
+
+def list_tenants(db_path: Optional[Path] = None) -> list[TenantOrg]:
+    with _connect(db_path) as conn:
+        return [TenantOrg(**r) for r in conn.fetchall("SELECT * FROM tenants ORDER BY created_at, name")]
 
 
-def _default_seed_projects() -> list[Project]:
-    return [
-        Project(
-            id="PRJ-BAT01",
-            tenant_id="TENANT-KBAT",
-            name="EV Battery Module Transfer Main Panel",
-            client="K-Battery Tech (Plant 2)",
-            description="4x 1.5kW VFD conveyors, 2x 750W lift servos, 12x pneumatic clamps, 18x sensors, PLd redundant E-Stop",
-            settings=ProjectSettings(
-                standard_profile="IEC 60204-1",
-                power_system="3P_380V_60Hz",
-                preferred_vendor="LS Electric",
-                plc_vendor="Mitsubishi Electric",
-                io_spare_ratio=0.20,
-                ambient_temp_c=35.0,
-                max_internal_temp_c=45.0,
-            ),
-            loads=[
-                LoadUnit(id="l1", tag="CONV_MAIN", name="Main Conveyor VFD Motor", load_type="motor_inv", power_kw=1.5, quantity=4, voltage=380, phases=3, cable_length_m=22.0, has_emi_filter=True),
-                LoadUnit(id="l2", tag="LIFT_SRV", name="Vertical Lift AC Servo Axis", load_type="servo", power_kw=0.75, quantity=2, voltage=220, phases=1, cable_length_m=15.0),
-                LoadUnit(id="l3", tag="DUST_BLW", name="Dust Collector Blower Motor", load_type="motor_dol", power_kw=2.2, quantity=1, voltage=380, phases=3, cable_length_m=18.0),
-                LoadUnit(id="l4", tag="CLAMP_SOL", name="Stopper & Clamp Solenoids", load_type="solenoid_group", power_kw=0.0, quantity=12, voltage=24, phases=0, cable_length_m=12.0, has_surge_suppressor=True),
-                LoadUnit(id="l5", tag="DET_SEN", name="Pallet Photo/Proximity Sensors", load_type="sensor_group", power_kw=0.0, quantity=18, voltage=24, phases=0, cable_length_m=14.0),
-                LoadUnit(id="l6", tag="SAFETY_01", name="Line E-Stop & Safety Door Circuit", load_type="safety_circuit", power_kw=0.0, quantity=3, voltage=24, phases=0, safety_level="PLd"),
-            ],
-        ),
-        Project(
-            id="PRJ-SEMI02",
-            tenant_id="TENANT-HSEMI",
-            name="Wafer Clean & N2 Dry Chamber Panel",
-            client="H-Semicon Fab 4",
-            description="2x chemical pumps, 2x 4.5kW dry heaters, 3x wafer transfer servos, 16x valves, PLe EMO safety",
-            settings=ProjectSettings(
-                standard_profile="IEC 60204-1",
-                power_system="3P_380V_60Hz",
-                preferred_vendor="Schneider Electric",
-                plc_vendor="Siemens",
-                io_spare_ratio=0.25,
-                ambient_temp_c=30.0,
-                max_internal_temp_c=42.0,
-            ),
-            loads=[
-                LoadUnit(id="s1", tag="PUMP_CIRC", name="Chemical Circulation VFD Pump", load_type="motor_inv", power_kw=2.2, quantity=2, voltage=380, phases=3, cable_length_m=16.0, has_emi_filter=True),
-                LoadUnit(id="s2", tag="DRY_HTR", name="Chamber N2 Dry Heater Zone", load_type="heater", power_kw=4.5, quantity=2, voltage=380, phases=3, cable_length_m=12.0, power_factor=1.0, efficiency=1.0),
-                LoadUnit(id="s3", tag="ROBOT_SRV", name="Wafer Handling Servo Axis", load_type="servo", power_kw=0.4, quantity=3, voltage=220, phases=1, cable_length_m=10.0),
-                LoadUnit(id="s4", tag="VALVE_GRP", name="Diaphragm Valve Manifold", load_type="solenoid_group", quantity=16, voltage=24, phases=0, has_surge_suppressor=False),
-                LoadUnit(id="s5", tag="PROC_SEN", name="Level / Flow / Door Sensors", load_type="sensor_group", quantity=20, voltage=24, phases=0),
-                LoadUnit(id="s6", tag="SAFETY_01", name="Redundant EMO Safety Circuit", load_type="safety_circuit", quantity=2, voltage=24, phases=0, safety_level="PLe"),
-            ],
-        ),
-        Project(
-            id="PRJ-USLOG03",
-            tenant_id="TENANT-USLOG",
-            name="North America Palletizer Cell (UL 508A)",
-            client="Midwest Fulfillment Hub #7",
-            description="3P 480V UL 508A control cabinet with ABB drives, Rockwell ControlLogix 5580, 3x gantry servos, PLe safety",
-            settings=ProjectSettings(
-                standard_profile="UL 508A",
-                power_system="3P_480V_60Hz",
-                preferred_vendor="ABB",
-                plc_vendor="Rockwell Automation",
-                io_spare_ratio=0.20,
-                ambient_temp_c=35.0,
-                max_internal_temp_c=45.0,
-            ),
-            loads=[
-                LoadUnit(id="a1", tag="INFEED_VFD", name="High-Speed Infeed Conveyor", load_type="motor_inv", power_kw=2.2, quantity=3, voltage=480, phases=3, cable_length_m=24.0, has_emi_filter=True),
-                LoadUnit(id="a2", tag="GANTRY_SRV", name="3-Axis Palletizer Servo", load_type="servo", power_kw=1.5, quantity=3, voltage=220, phases=3, cable_length_m=18.0),
-                LoadUnit(id="a3", tag="VAC_BLW", name="Vacuum Gripper Blower", load_type="motor_dol", power_kw=3.7, quantity=1, voltage=480, phases=3, cable_length_m=15.0),
-                LoadUnit(id="a4", tag="GRIP_SOL", name="Gripper & Diverter Valves", load_type="solenoid_group", quantity=10, voltage=24, phases=0, has_surge_suppressor=True),
-                LoadUnit(id="a5", tag="CELL_SEN", name="Photoeye & Area Scanner I/O", load_type="sensor_group", quantity=16, voltage=24, phases=0),
-                LoadUnit(id="a6", tag="SAFETY_01", name="UL 508A Safety Curtain & E-Stop", load_type="safety_circuit", quantity=3, voltage=24, phases=0, safety_level="PLe"),
-            ],
-        ),
-    ]
+def get_tenant(tenant_id: str, db_path: Optional[Path] = None) -> Optional[TenantOrg]:
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    return TenantOrg(**row) if row else None
 
 
-# --- Multi-Tenant Organizations ---
-
-def list_tenants(db_path: Path = DB_PATH) -> list[TenantOrg]:
-    conn = _connect(db_path)
-    rows = conn.execute("SELECT * FROM tenants ORDER BY created_at ASC").fetchall()
-    conn.close()
-    return [TenantOrg(**dict(r)) for r in rows]
-
-
-def get_tenant(tenant_id: str, db_path: Path = DB_PATH) -> Optional[TenantOrg]:
-    conn = _connect(db_path)
-    try:
-        row = conn.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        row = None
-    finally:
-        conn.close()
-    return TenantOrg(**dict(row)) if row else None
-
-
-def save_tenant(tenant: TenantOrg, db_path: Path = DB_PATH) -> TenantOrg:
+def _write_tenant(conn: DatabaseSession, tenant: TenantOrg) -> TenantOrg:
     if not tenant.titleblock_company:
         tenant.titleblock_company = tenant.name.upper()
-    conn = _connect(db_path)
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO tenants (
-                id, name, industry, titleblock_company, default_standard,
-                default_vendor, default_plc, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                industry = excluded.industry,
-                titleblock_company = excluded.titleblock_company,
-                default_standard = excluded.default_standard,
-                default_vendor = excluded.default_vendor,
-                default_plc = excluded.default_plc
-            """,
-            (
-                tenant.id,
-                tenant.name,
-                tenant.industry,
-                tenant.titleblock_company,
-                tenant.default_standard,
-                tenant.default_vendor,
-                tenant.default_plc,
-                tenant.created_at,
-            ),
-        )
-    conn.close()
+    conn.execute(
+        """
+        INSERT INTO tenants (
+            id, name, industry, titleblock_company, default_standard,
+            default_vendor, default_plc, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            industry = excluded.industry,
+            titleblock_company = excluded.titleblock_company,
+            default_standard = excluded.default_standard,
+            default_vendor = excluded.default_vendor,
+            default_plc = excluded.default_plc
+        """,
+        (
+            tenant.id,
+            tenant.name,
+            tenant.industry,
+            tenant.titleblock_company,
+            tenant.default_standard,
+            tenant.default_vendor,
+            tenant.default_plc,
+            tenant.created_at,
+        ),
+    )
     return tenant
 
 
-# --- Projects (Tenant-Scoped) ---
-
-def list_projects(tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> list[Project]:
-    conn = _connect(db_path)
-    if tenant_id:
-        rows = conn.execute(
-            "SELECT data_json, tenant_id FROM projects WHERE tenant_id = ? ORDER BY updated_at DESC",
-            (tenant_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT data_json, tenant_id FROM projects ORDER BY updated_at DESC").fetchall()
-    conn.close()
-    items: list[Project] = []
-    for r in rows:
-        p = Project.model_validate_json(r["data_json"])
-        p.tenant_id = r["tenant_id"]
-        items.append(p)
-    return items
+def save_tenant(tenant: TenantOrg, db_path: Optional[Path] = None) -> TenantOrg:
+    with _connect(db_path) as conn:
+        return _write_tenant(conn, tenant)
 
 
-def get_project(project_id: str, db_path: Path = DB_PATH) -> Optional[Project]:
-    conn = _connect(db_path)
-    row = conn.execute("SELECT data_json, tenant_id FROM projects WHERE id = ?", (project_id,)).fetchone()
-    conn.close()
-    if not row:
-        return None
-    p = Project.model_validate_json(row["data_json"])
-    p.tenant_id = row["tenant_id"]
-    return p
+# --- Projects ---
 
-
-def save_project(project: Project, db_path: Path = DB_PATH, expected_updated_at: Optional[str] = None, create: bool = False) -> Project:
-    """Insert or update a project.
-
-    With ``expected_updated_at`` the update only happens when nobody saved the project in between; otherwise
-    ``ConflictError`` is raised. With ``create`` a project that already has this ID is left alone and reported as well.
-    A project never moves to another organization by being saved.
-    """
-    previous = project.updated_at
-    project.updated_at = _now()
-    values = (project.name, project.client, project.model_dump_json(), project.updated_at)
-    conn = _connect(db_path)
-    with conn:
-        if expected_updated_at is not None:
-            cur = conn.execute(
-                "UPDATE projects SET name = ?, client = ?, data_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?",
-                (*values, project.id, project.tenant_id, expected_updated_at),
-            )
-        elif create:
-            cur = conn.execute(
-                "INSERT INTO projects (name, client, data_json, updated_at, id, tenant_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (*values, project.id, project.tenant_id),
-            )
-        else:
-            cur = conn.execute(
-                """
-                INSERT INTO projects (name, client, data_json, updated_at, id, tenant_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    client = excluded.client,
-                    data_json = excluded.data_json,
-                    updated_at = excluded.updated_at
-                WHERE projects.tenant_id = excluded.tenant_id
-                """,
-                (*values, project.id, project.tenant_id),
-            )
-        saved = cur.rowcount > 0
-    conn.close()
-    if not saved:
-        project.updated_at = previous
-        if create:
-            raise ConflictError("이미 사용 중인 프로젝트 번호입니다. 다른 번호를 쓰세요.")
-        raise ConflictError("다른 사용자가 먼저 저장했습니다. 최신 내용을 불러온 뒤 다시 수정하세요.")
+def _project_from_row(row: dict[str, Any]) -> Project:
+    project = Project.model_validate_json(row["data_json"])
+    project.tenant_id = row["tenant_id"]
+    project.updated_at = row["updated_at"]
     return project
 
 
-def delete_project(project_id: str, db_path: Path = DB_PATH) -> bool:
-    """Delete a project and its drafts. Released revisions are records and block the deletion."""
-    conn = _connect(db_path)
-    with conn:
-        released = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM revisions WHERE project_id = ? AND status = 'Released'", (project_id,)
-        ).fetchone()["cnt"]
-        if released:
-            raise ConflictError(f"발행(Released)된 리비전이 {released}개 있어 프로젝트를 삭제할 수 없습니다.")
-        cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-        conn.execute("DELETE FROM revisions WHERE project_id = ?", (project_id,))
-        deleted = cur.rowcount > 0
-    conn.close()
-    return deleted
-
-
-# --- Product Photos (Tenant-Scoped) ---
-
-def part_key(manufacturer: str, part_number: str) -> str:
-    """Same part regardless of upper/lower case and spacing."""
-    return "|".join(" ".join(text.split()).casefold() for text in (manufacturer, part_number))
-
-
-def current_photos(tenant_id: str, db_path: Path = DB_PATH) -> dict[str, PartPhoto]:
-    """part_key -> the photo in use."""
-    conn = _connect(db_path)
-    try:
-        rows = conn.execute(
-            f"SELECT part_key, {', '.join(PartPhoto.model_fields)} FROM part_photos WHERE tenant_id = ? AND active = 1 ORDER BY created_at",
-            (tenant_id,),
-        ).fetchall()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        rows = []
-    finally:
-        conn.close()
-    return {r["part_key"]: PartPhoto(**{name: r[name] for name in PartPhoto.model_fields}) for r in rows}
-
-
-def _retire_photos(conn: DatabaseSession, tenant_id: str, key: str) -> None:
-    """Take photos out of use. Those shown in an archived revision are kept, so that it can be exported unchanged."""
-    for row in conn.execute("SELECT id FROM part_photos WHERE tenant_id = ? AND part_key = ? AND active = 1", (tenant_id, key)).fetchall():
-        archived = conn.execute("SELECT 1 AS hit FROM revisions WHERE design_json LIKE ? LIMIT 1", (f"%{row['id']}%",)).fetchone()
-        conn.execute("UPDATE part_photos SET active = 0 WHERE id = ?" if archived else "DELETE FROM part_photos WHERE id = ?", (row["id"],))
-
-
-def save_part_photo(
-    tenant_id: str, manufacturer: str, part_number: str, media_type: str, content: bytes, uploaded_by: str,
-    shows: str = "", source_page: str = "", db_path: Path = DB_PATH,
-) -> PartPhoto:
-    """Store a photo and use it from now on for this part, instead of an earlier one."""
-    photo = PartPhoto(
-        id=f"PHOTO-{uuid.uuid4().hex}", tenant_id=tenant_id, manufacturer=manufacturer.strip(), part_number=part_number.strip(),
-        media_type=media_type, size_bytes=len(content), uploaded_by=uploaded_by, created_at=_now(),
-        shows=shows, source_page=source_page,
-    )
-    key = part_key(manufacturer, part_number)
-    conn = _connect(db_path)
-    with conn:
-        _retire_photos(conn, tenant_id, key)
-        conn.execute(
-            """
-            INSERT INTO part_photos (id, tenant_id, part_key, manufacturer, part_number, media_type, content, size_bytes, uploaded_by, created_at, shows, source_page)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                photo.id, tenant_id, key, photo.manufacturer, photo.part_number, media_type, content, photo.size_bytes, uploaded_by,
-                photo.created_at, shows, source_page,
-            ),
+def list_projects(tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> list[Project]:
+    where, params = ("WHERE tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(
+            f"SELECT data_json, tenant_id, updated_at FROM projects {where} ORDER BY updated_at DESC", params
         )
-    conn.close()
-    return photo
+    return [_project_from_row(r) for r in rows]
 
 
-def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> Optional[tuple[PartPhoto, bytes]]:
-    conn = _connect(db_path)
-    row = conn.execute(
-        "SELECT * FROM part_photos WHERE id = ?" + (" AND tenant_id = ?" if tenant_id else ""),
-        (photo_id, tenant_id) if tenant_id else (photo_id,),
-    ).fetchone()
-    conn.close()
-    if not row:
-        return None
-    data = dict(row)
-    return PartPhoto(**{name: data[name] for name in PartPhoto.model_fields}), bytes(data["content"])
+def get_project(project_id: str, db_path: Optional[Path] = None) -> Optional[Project]:
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT data_json, tenant_id, updated_at FROM projects WHERE id = ?", (project_id,))
+    return _project_from_row(row) if row else None
 
 
-def remove_part_photo(photo: PartPhoto, db_path: Path = DB_PATH) -> None:
-    conn = _connect(db_path)
-    with conn:
-        _retire_photos(conn, photo.tenant_id, part_key(photo.manufacturer, photo.part_number))
-    conn.close()
+def _write_project(conn: DatabaseSession, project: Project, expected_updated_at: Optional[str] = None) -> None:
+    previous = project.updated_at
+    project.updated_at = utc_now()
+    params: tuple[Any, ...] = (
+        project.id, project.tenant_id, project.name, project.client, project.model_dump_json(), project.updated_at,
+    )
+    guard = "projects.tenant_id = excluded.tenant_id"
+    if expected_updated_at is not None:
+        guard += " AND projects.updated_at = ?"
+        params += (expected_updated_at,)
+    cur = conn.execute(
+        f"""
+        INSERT INTO projects (id, tenant_id, name, client, data_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            client = excluded.client,
+            data_json = excluded.data_json,
+            updated_at = excluded.updated_at
+        WHERE {guard}
+        """,
+        params,
+    )
+    if cur.rowcount == 0:
+        project.updated_at = previous
+        raise ConflictError(
+            "This project was changed by someone else in the meantime. Reload it and apply your change again."
+            if expected_updated_at is not None
+            else f"Project id '{project.id}' is already in use."
+        )
 
 
-# --- Custom Company Component Catalog (Tenant-Scoped) ---
+def save_project(
+    project: Project,
+    db_path: Optional[Path] = None,
+    expected_updated_at: Optional[str] = None,
+) -> Project:
+    """Insert or update. With ``expected_updated_at`` the write fails if the stored copy is newer."""
+    with _connect(db_path) as conn:
+        _write_project(conn, project, expected_updated_at)
+    return project
 
-def list_custom_catalog(tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> list[CustomCatalogItem]:
-    conn = _connect(db_path)
-    if tenant_id:
-        rows = conn.execute(
-            "SELECT * FROM custom_catalog WHERE tenant_id = ? ORDER BY category, rated_value",
-            (tenant_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM custom_catalog ORDER BY category, rated_value").fetchall()
-    conn.close()
-    return [CustomCatalogItem(**dict(r)) for r in rows]
+
+def new_project_id() -> str:
+    return _new_id("PRJ")
+
+
+def delete_project(project_id: str, db_path: Optional[Path] = None) -> bool:
+    with _connect(db_path) as conn:
+        for table in ("revision_documents", "revision_photos"):
+            conn.execute(f"DELETE FROM {table} WHERE revision_id IN (SELECT id FROM revisions WHERE project_id = ?)", (project_id,))
+        conn.execute("DELETE FROM revisions WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM part_photos WHERE part_key IS NULL AND id NOT IN (SELECT photo_id FROM revision_photos)")
+        return conn.execute("DELETE FROM projects WHERE id = ?", (project_id,)).rowcount > 0
+
+
+# --- Company component catalog ---
+
+def list_custom_catalog(tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> list[CustomCatalogItem]:
+    where, params = ("WHERE tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(f"SELECT * FROM custom_catalog {where} ORDER BY category, rated_value", params)
+    return [CustomCatalogItem(**r) for r in rows]
 
 
 def upsert_custom_catalog_items(
     items: list[CustomCatalogItem],
-    tenant_id: str = "TENANT-KBAT",
-    db_path: Path = DB_PATH,
+    tenant_id: str = config.DEFAULT_TENANT_ID,
+    db_path: Optional[Path] = None,
 ) -> list[CustomCatalogItem]:
-    conn = _connect(db_path)
-    with conn:
+    with _connect(db_path) as conn:
         for it in items:
             it.tenant_id = tenant_id
-            scoped_id = it.id if it.id.startswith(f"{tenant_id}-CUST-") else f"{tenant_id}-{it.id}"
-            # The same part imported again replaces the old row even if its id was built differently
-            conn.execute(
-                "DELETE FROM custom_catalog WHERE tenant_id = ? AND category = ? AND manufacturer = ? AND part_number = ? AND id <> ?",
-                (tenant_id, it.category, it.manufacturer, it.part_number, scoped_id),
-            )
-            conn.execute(
+            scoped_id = it.id if it.id.startswith(f"{tenant_id}-") else f"{tenant_id}-{it.id}"
+            cur = conn.execute(
                 """
                 INSERT INTO custom_catalog (
                     id, tenant_id, category, manufacturer, part_number, rated_value,
-                    spec, unit_price_krw, lead_time_days, lifecycle_status, icu_ka
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    spec, unit_price_krw, lead_time_days, lifecycle_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     category = excluded.category,
                     manufacturer = excluded.manufacturer,
@@ -666,170 +472,225 @@ def upsert_custom_catalog_items(
                     spec = excluded.spec,
                     unit_price_krw = excluded.unit_price_krw,
                     lead_time_days = excluded.lead_time_days,
-                    lifecycle_status = excluded.lifecycle_status,
-                    icu_ka = excluded.icu_ka
+                    lifecycle_status = excluded.lifecycle_status
                 WHERE custom_catalog.tenant_id = excluded.tenant_id
                 """,
                 (
-                    scoped_id,
-                    tenant_id,
-                    it.category,
-                    it.manufacturer,
-                    it.part_number,
-                    it.rated_value,
-                    it.spec,
-                    it.unit_price_krw,
-                    it.lead_time_days,
-                    it.lifecycle_status,
-                    it.icu_ka,
+                    scoped_id, tenant_id, it.category, it.manufacturer, it.part_number, it.rated_value,
+                    it.spec, it.unit_price_krw, it.lead_time_days, it.lifecycle_status,
                 ),
             )
-    conn.close()
+            if cur.rowcount == 0:
+                raise ConflictError(f"Catalog item id '{scoped_id}' is already in use.")
     return list_custom_catalog(tenant_id=tenant_id, db_path=db_path)
 
 
-def delete_custom_catalog_item(item_id: str, tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> bool:
-    conn = _connect(db_path)
-    with conn:
+def _delete_scoped(table: str, row_id: str, tenant_id: Optional[str], db_path: Optional[Path]) -> bool:
+    sql = f"DELETE FROM {table} WHERE id = ?"
+    params: tuple[str, ...] = (row_id,)
+    if tenant_id:
+        sql, params = f"{sql} AND tenant_id = ?", (row_id, tenant_id)
+    with _connect(db_path) as conn:
+        return conn.execute(sql, params).rowcount > 0
+
+
+def delete_custom_catalog_item(item_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> bool:
+    return _delete_scoped("custom_catalog", item_id, tenant_id, db_path)
+
+
+def clear_custom_catalog(tenant_id: str, db_path: Optional[Path] = None) -> int:
+    with _connect(db_path) as conn:
+        return conn.execute("DELETE FROM custom_catalog WHERE tenant_id = ?", (tenant_id,)).rowcount
+
+
+# --- Product photos ---
+
+_PHOTO_COLUMNS = ", ".join(PartPhoto.model_fields)
+
+
+def part_key(manufacturer: str, part_number: str) -> str:
+    """The same part, however its name was typed."""
+    return json.dumps([" ".join(text.split()).casefold() for text in (manufacturer, part_number)], ensure_ascii=False)
+
+
+def list_part_photos(tenant_id: str, db_path: Optional[Path] = None) -> dict[str, PartPhoto]:
+    """``part_key`` -> photo, without the pictures themselves."""
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(f"SELECT part_key, {_PHOTO_COLUMNS} FROM part_photos WHERE tenant_id = ? AND part_key IS NOT NULL", (tenant_id,))
+    return {row.pop("part_key"): PartPhoto(**row) for row in rows}
+
+
+def read_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> Optional[tuple[PartPhoto, str, bytes]]:
+    """Description, media type and picture. Also finds a replaced photo that a stored revision still shows."""
+    where, params = ("id = ? AND tenant_id = ?", (photo_id, tenant_id)) if tenant_id else ("id = ?", (photo_id,))
+    with _connect(db_path) as conn:
+        row = conn.fetchone(f"SELECT media_type, content, {_PHOTO_COLUMNS} FROM part_photos WHERE {where}", params)
+    return (PartPhoto(**row), row["media_type"], bytes(row["content"])) if row else None
+
+
+def save_part_photo(
+    tenant_id: str,
+    manufacturer: str,
+    part_number: str,
+    media_type: str,
+    content: bytes,
+    added_by: str,
+    shows: str = "",
+    source_page: str = "",
+    replace: bool = True,
+    db_path: Optional[Path] = None,
+) -> Optional[PartPhoto]:
+    """A new photo gets a new id, so that a browser never shows the old picture. ``None``: one exists and ``replace`` is off."""
+    photo = PartPhoto(
+        id=_new_id("PHOTO"), manufacturer=manufacturer, part_number=part_number, shows=shows, source_page=source_page,
+        added_by=added_by, created_at=utc_now(),
+    )
+    columns = ("id", "manufacturer", "part_number", "media_type", "content", "shows", "source_page", "added_by", "created_at")
+    on_conflict = "UPDATE SET " + ", ".join(f"{c} = excluded.{c}" for c in columns) if replace else "NOTHING"
+    key = part_key(manufacturer, part_number)
+    with _connect(db_path) as conn:
+        if replace:
+            _retire_photos(conn, "tenant_id = ? AND part_key = ?", (tenant_id, key))
         cur = conn.execute(
-            "DELETE FROM custom_catalog WHERE id = ?" + (" AND tenant_id = ?" if tenant_id else ""),
-            (item_id, tenant_id) if tenant_id else (item_id,),
+            f"""
+            INSERT INTO part_photos (tenant_id, part_key, {", ".join(columns)})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, part_key) DO {on_conflict}
+            """,
+            (
+                tenant_id, key, photo.id, photo.manufacturer, photo.part_number, media_type, content,
+                shows, source_page, added_by, photo.created_at,
+            ),
         )
-    conn.close()
-    return cur.rowcount > 0
+        return photo if cur.rowcount else None
 
 
-def clear_custom_catalog(tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> None:
-    conn = _connect(db_path)
-    with conn:
-        if tenant_id:
-            conn.execute("DELETE FROM custom_catalog WHERE tenant_id = ?", (tenant_id,))
-        else:
-            conn.execute("DELETE FROM custom_catalog")
-    conn.close()
+def delete_part_photo(photo_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> bool:
+    where, params = ("id = ? AND tenant_id = ?", (photo_id, tenant_id)) if tenant_id else ("id = ?", (photo_id,))
+    with _connect(db_path) as conn:
+        return _retire_photos(conn, f"part_key IS NOT NULL AND {where}", params) > 0
 
 
-# --- LLM & Update Config ---
+def _retire_photos(conn: DatabaseSession, where: str, params: tuple[str, ...]) -> int:
+    """Photos that a stored revision shows only lose their part, so that its documents never change."""
+    used = "SELECT photo_id FROM revision_photos"
+    deleted = conn.execute(f"DELETE FROM part_photos WHERE {where} AND id NOT IN ({used})", params).rowcount
+    return deleted + conn.execute(f"UPDATE part_photos SET part_key = NULL WHERE {where}", params).rowcount
 
-def get_llm_config(db_path: Path = DB_PATH) -> LlmConfig:
-    conn = _connect(db_path)
-    row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_config'").fetchone()
-    conn.close()
-    if row:
-        return LlmConfig.model_validate_json(row["value_json"])
+
+# --- Settings ---
+
+def _read_setting(key: str, db_path: Optional[Path]) -> Optional[str]:
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT value_json FROM app_settings WHERE key = ?", (key,))
+    return row["value_json"] if row else None
+
+
+def _write_setting(key: str, value_json: str, db_path: Optional[Path]) -> None:
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            (key, value_json),
+        )
+
+
+def _llm_key(tenant_id: str) -> str:
+    return f"llm_config:{tenant_id}"
+
+
+def default_llm_config() -> LlmConfig:
+    """Server-wide default from the environment, used until an organization saves its own."""
     return LlmConfig(
-        provider=os.getenv("PANELCRAFT_LLM_PROVIDER", "builtin"),  # type: ignore[arg-type]
-        base_url=os.getenv("PANELCRAFT_LLM_BASE_URL", "https://api.openai.com/v1"),
-        model=os.getenv("PANELCRAFT_LLM_MODEL", "gpt-4o-mini"),
-        api_key=os.getenv("PANELCRAFT_LLM_API_KEY", ""),
+        provider=config.env_str("PANELCRAFT_LLM_PROVIDER") or "builtin",  # type: ignore[arg-type]
+        base_url=config.env_str("PANELCRAFT_LLM_BASE_URL") or "https://api.openai.com/v1",
+        model=config.env_str("PANELCRAFT_LLM_MODEL") or "gpt-4o-mini",
+        api_key=config.env_str("PANELCRAFT_LLM_API_KEY"),
+        server_default=True,
     )
 
 
-def save_llm_config(cfg: LlmConfig, db_path: Path = DB_PATH) -> LlmConfig:
-    conn = _connect(db_path)
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO app_settings (key, value_json)
-            VALUES ('llm_config', ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
-            """,
-            (cfg.model_dump_json(),),
-        )
-    conn.close()
+def get_llm_config(tenant_id: str, db_path: Optional[Path] = None) -> LlmConfig:
+    """Includes the API key. Use ``LlmConfig.masked()`` for anything that leaves the server."""
+    stored = _read_setting(_llm_key(tenant_id), db_path)
+    return LlmConfig.model_validate_json(stored) if stored else default_llm_config()
+
+
+def save_llm_config(cfg: LlmConfig, tenant_id: str, db_path: Optional[Path] = None) -> LlmConfig:
+    saved = cfg.model_copy(update={"server_default": False, "has_api_key": bool(cfg.api_key)})
+    _write_setting(_llm_key(tenant_id), saved.model_dump_json(), db_path)
+    return saved
+
+
+def get_update_config(db_path: Optional[Path] = None) -> UpdateConfig:
+    stored = _read_setting("update_config", db_path)
+    if stored:
+        return UpdateConfig.model_validate_json(stored)
+    repo = config.env_str("PANELCRAFT_GITHUB_REPO")
+    return UpdateConfig(github_repo=repo) if repo else UpdateConfig()
+
+
+def save_update_config(cfg: UpdateConfig, db_path: Optional[Path] = None) -> UpdateConfig:
+    _write_setting("update_config", cfg.model_dump_json(), db_path)
     return cfg
 
 
-def get_update_config(db_path: Path = DB_PATH) -> UpdateConfig:
-    conn = _connect(db_path)
-    row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'update_config'").fetchone()
-    conn.close()
-    if row:
-        return UpdateConfig.model_validate_json(row["value_json"])
-    return UpdateConfig(
-        github_repo=os.getenv("PANELCRAFT_GITHUB_REPO", "MinaryHub/panelcraft-ai"),
-    )
+# --- Revisions ---
+
+def _revision_from_row(row: dict[str, Any]) -> RevisionRecord:
+    return RevisionRecord(**{**row, "snapshot_json": json.loads(row.get("snapshot_json") or "{}")})
 
 
-def save_update_config(cfg: UpdateConfig, db_path: Path = DB_PATH) -> UpdateConfig:
-    conn = _connect(db_path)
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO app_settings (key, value_json)
-            VALUES ('update_config', ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
-            """,
-            (cfg.model_dump_json(),),
-        )
-    conn.close()
-    return cfg
-
-
-# --- Revisions, Status Promotion & ECN Diff ---
-
-def _to_revision(r: Any) -> RevisionRecord:
-    return RevisionRecord(
-        id=r["id"],
-        project_id=r["project_id"],
-        version_tag=r["version_tag"],
-        status=r["status"],
-        author=r["author"],
-        summary=r["summary"],
-        created_at=r["created_at"],
-        bom_total_krw=r["bom_total_krw"],
-        total_io_points=r["total_io_points"],
-        error_count=r["error_count"],
-        snapshot_json=json.loads(r["snapshot_json"]),
-        waiver_reason=r["waiver_reason"],
-        released_by=r["released_by"],
-        released_at=r["released_at"],
-        has_design=bool(r["has_design"]),
-    )
-
-
+_REVISION_FIELDS = (
+    "id", "project_id", "version_tag", "status", "author", "summary", "created_at", "bom_total_krw", "total_io_points", "error_count",
+    "release_reason", "released_by", "released_at",
+)
 _REVISION_COLUMNS = (
-    "id, project_id, version_tag, status, author, summary, created_at, bom_total_krw, total_io_points, error_count, "
-    "snapshot_json, waiver_reason, released_by, released_at, CASE WHEN design_json <> '' THEN 1 ELSE 0 END AS has_design"
+    ", ".join(_REVISION_FIELDS) + ", (SELECT COUNT(*) FROM revision_documents d WHERE d.revision_id = revisions.id) AS has_documents"
 )
 
 
-def get_revision(revision_id: str, db_path: Path = DB_PATH) -> Optional[RevisionRecord]:
-    conn = _connect(db_path)
-    r = conn.execute(f"SELECT {_REVISION_COLUMNS} FROM revisions WHERE id = ?", (revision_id,)).fetchone()
-    conn.close()
-    return _to_revision(r) if r else None
+def get_revision(revision_id: str, db_path: Optional[Path] = None) -> Optional[RevisionRecord]:
+    with _connect(db_path) as conn:
+        row = conn.fetchone(f"SELECT {_REVISION_COLUMNS}, snapshot_json FROM revisions WHERE id = ?", (revision_id,))
+    return _revision_from_row(row) if row else None
 
 
-def get_revision_design_json(revision_id: str, db_path: Path = DB_PATH) -> str:
-    """Computed design archived when the revision was created ('' for revisions older than v0.9)."""
-    conn = _connect(db_path)
-    r = conn.execute("SELECT design_json FROM revisions WHERE id = ?", (revision_id,)).fetchone()
-    conn.close()
-    return r["design_json"] if r else ""
+def list_revisions(
+    project_id: str, db_path: Optional[Path] = None, include_snapshot: bool = True
+) -> list[RevisionRecord]:
+    """Newest first. Snapshots hold the whole BOM, so leave them out when only listing."""
+    columns = f"{_REVISION_COLUMNS}, snapshot_json" if include_snapshot else _REVISION_COLUMNS
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(
+            f"SELECT {columns} FROM revisions WHERE project_id = ? ORDER BY created_at DESC, id", (project_id,)
+        )
+    return [_revision_from_row(r) for r in rows]
 
 
 def update_revision_status(
-    revision_id: str,
-    status: str,
-    db_path: Path = DB_PATH,
-    actor: str = "",
-    waiver_reason: str = "",
+    revision_id: str, status: str, db_path: Optional[Path] = None, released_by: str = "", release_reason: str = ""
 ) -> Optional[RevisionRecord]:
-    """Move a revision through its workflow. A Released revision is final."""
-    released = status == "Released"
-    conn = _connect(db_path)
-    with conn:
-        cur = conn.execute(
-            "UPDATE revisions SET status = ?, waiver_reason = ?, released_by = ?, released_at = ? WHERE id = ? AND status <> 'Released'",
-            (status, waiver_reason if released else "", actor if released else "", _now() if released else "", revision_id),
+    """Withdrawing a release also removes who released it and why."""
+    release = (release_reason, released_by, utc_now()) if status == "Released" else ("", "", "")
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE revisions SET status = ?, release_reason = ?, released_by = ?, released_at = ? WHERE id = ?",
+            (status, *release, revision_id),
         )
-        changed = cur.rowcount > 0
-    conn.close()
-    current = get_revision(revision_id, db_path)
-    if current and not changed:
-        raise ConflictError(f"{current.version_tag}은(는) 이미 발행되어 바꿀 수 없습니다. 새 리비전을 만드세요.")
-    return current
+    return get_revision(revision_id, db_path)
+
+
+def read_revision_documents(revision_id: str, db_path: Optional[Path] = None) -> Optional[tuple[ComputedDesign, dict[int, str]]]:
+    """The design as it was computed for the revision, and the photo id of each BOM line."""
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT design FROM revision_documents WHERE revision_id = ?", (revision_id,))
+        photos = conn.fetchall("SELECT line_no, photo_id FROM revision_photos WHERE revision_id = ?", (revision_id,))
+    if not row:
+        return None
+    return ComputedDesign.model_validate_json(zlib.decompress(bytes(row["design"]))), {p["line_no"]: p["photo_id"] for p in photos}
 
 
 def create_revision(
@@ -842,16 +703,19 @@ def create_revision(
     total_io_points: int,
     error_count: int,
     snapshot_json: dict[str, Any],
-    db_path: Path = DB_PATH,
-    waiver_reason: str = "",
-    design_json: str = "",
+    db_path: Optional[Path] = None,
+    released_by: str = "",
+    release_reason: str = "",
+    design: Optional[ComputedDesign] = None,
+    photos: Optional[dict[int, str]] = None,
 ) -> RevisionRecord:
+    """``design`` and the photo ids of its BOM lines are stored, so that the documents can be exported unchanged later."""
+    now = utc_now()
     released = status == "Released"
-    now = _now()
     rev = RevisionRecord(
-        id=f"REV-{uuid.uuid4().hex[:12].upper()}",
+        id=_new_id("REV"),
         project_id=project_id,
-        version_tag=version_tag.strip(),
+        version_tag=version_tag,
         status=status,  # type: ignore[arg-type]
         author=author,
         summary=summary,
@@ -859,228 +723,94 @@ def create_revision(
         bom_total_krw=bom_total_krw,
         total_io_points=total_io_points,
         error_count=error_count,
-        snapshot_json=snapshot_json,
-        waiver_reason=waiver_reason if released else "",
-        released_by=author if released else "",
+        release_reason=release_reason if released else "",
+        released_by=released_by if released else "",
         released_at=now if released else "",
-        has_design=bool(design_json),
+        has_documents=design is not None,
+        snapshot_json=snapshot_json,
     )
-    conn = _connect(db_path)
-    with conn:
-        if conn.dialect == "sqlite":
-            conn.execute("BEGIN IMMEDIATE")  # tag check and insert are one step
-        else:
-            conn.execute("SELECT id FROM projects WHERE id = ? FOR UPDATE", (project_id,))
-        if conn.execute(
-            "SELECT 1 AS hit FROM revisions WHERE project_id = ? AND LOWER(version_tag) = LOWER(?)", (project_id, rev.version_tag)
-        ).fetchone():
-            raise ConflictError(f"버전 태그 '{rev.version_tag}'은(는) 이미 있습니다. 다른 태그를 쓰세요.")
+    with _connect(db_path) as conn:
+        if conn.fetchone(
+            "SELECT id FROM revisions WHERE project_id = ? AND version_tag = ?", (project_id, version_tag)
+        ):
+            raise ConflictError(f"Revision '{version_tag}' already exists for this project.")
         conn.execute(
-            """
-            INSERT INTO revisions (
-                id, project_id, version_tag, status, author, summary,
-                created_at, bom_total_krw, total_io_points, error_count, snapshot_json,
-                waiver_reason, released_by, released_at, design_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                rev.id,
-                rev.project_id,
-                rev.version_tag,
-                rev.status,
-                rev.author,
-                rev.summary,
-                rev.created_at,
-                rev.bom_total_krw,
-                rev.total_io_points,
-                rev.error_count,
-                json.dumps(rev.snapshot_json, ensure_ascii=False),
-                rev.waiver_reason,
-                rev.released_by,
-                rev.released_at,
-                design_json,
-            ),
+            f"INSERT INTO revisions ({', '.join(_REVISION_FIELDS)}, snapshot_json) VALUES ({'?, ' * len(_REVISION_FIELDS)}?)",
+            (*(getattr(rev, name) for name in _REVISION_FIELDS), json.dumps(rev.snapshot_json, ensure_ascii=False)),
         )
-    conn.close()
+        if design:
+            conn.execute(
+                "INSERT INTO revision_documents (revision_id, design) VALUES (?, ?)",
+                (rev.id, zlib.compress(design.model_dump_json().encode("utf-8"))),
+            )
+            for line_no, photo_id in (photos or {}).items():
+                conn.execute("INSERT INTO revision_photos (revision_id, line_no, photo_id) VALUES (?, ?, ?)", (rev.id, line_no, photo_id))
     return rev
 
 
-def list_revisions(project_id: str, db_path: Path = DB_PATH) -> list[RevisionRecord]:
-    conn = _connect(db_path)
-    rows = conn.execute(
-        f"SELECT {_REVISION_COLUMNS} FROM revisions WHERE project_id = ? ORDER BY created_at DESC",
-        (project_id,),
-    ).fetchall()
-    conn.close()
-    return [_to_revision(r) for r in rows]
-
-
-_LOAD_DIFF_FIELDS = {
-    "name": "Name", "load_type": "Type", "power_kw": "Power(kW)", "quantity": "Qty", "voltage": "Voltage", "phases": "Phases",
-    "cable_length_m": "Cable(m)", "power_factor": "PF", "efficiency": "Eff", "demand_factor": "Demand", "safety_level": "PL",
-    "has_emi_filter": "EMI filter", "has_surge_suppressor": "Surge suppressor", "notes": "Notes",
-}
-
-
-def _bom_totals(rev: RevisionRecord) -> dict[str, dict[str, Any]]:
-    totals: dict[str, dict[str, Any]] = {}
-    for b in rev.snapshot_json.get("bom", []):
-        entry = totals.setdefault(b["part_number"], {"spec": b["spec"], "quantity": 0})
-        entry["quantity"] += b["quantity"]
-    return totals
-
-
-def diff_revisions(base_rev: RevisionRecord, target_rev: RevisionRecord) -> dict[str, Any]:
-    base_loads = {l["tag"]: l for l in base_rev.snapshot_json.get("loads", [])}
-    targ_loads = {l["tag"]: l for l in target_rev.snapshot_json.get("loads", [])}
-
-    load_changes: list[dict[str, Any]] = []
-    for tag, item in targ_loads.items():
-        if tag not in base_loads:
-            load_changes.append({"type": "ADDED", "tag": tag, "detail": f"{item['name']} ({item['power_kw']}kW × {item['quantity']})"})
-            continue
-        b = base_loads[tag]
-        diffs = [
-            f"{label} {b.get(key)} → {item.get(key)}"
-            for key, label in _LOAD_DIFF_FIELDS.items()
-            if key in b and key in item and b[key] != item[key]
-        ]
-        if diffs:
-            load_changes.append({"type": "MODIFIED", "tag": tag, "detail": ", ".join(diffs)})
-    for tag, item in base_loads.items():
-        if tag not in targ_loads:
-            load_changes.append({"type": "REMOVED", "tag": tag, "detail": f"{item['name']} removed"})
-
-    base_set, targ_set = base_rev.snapshot_json.get("settings", {}), target_rev.snapshot_json.get("settings", {})
-    setting_changes = [
-        {"field": key, "before": base_set[key], "after": targ_set[key]}
-        for key in targ_set
-        if key in base_set and base_set[key] != targ_set[key]
-    ]
-
-    base_bom, targ_bom = _bom_totals(base_rev), _bom_totals(target_rev)
-    bom_changes: list[dict[str, Any]] = []
-    for pn, item in targ_bom.items():
-        before = base_bom.get(pn)
-        delta = item["quantity"] - (before["quantity"] if before else 0)
-        if not before:
-            bom_changes.append({"type": "ADDED", "part_number": pn, "spec": item["spec"], "qty_delta": f"+{item['quantity']}"})
-        elif delta:
-            bom_changes.append({"type": "MODIFIED", "part_number": pn, "spec": item["spec"], "qty_delta": f"{delta:+}"})
-    for pn, item in base_bom.items():
-        if pn not in targ_bom:
-            bom_changes.append({"type": "REMOVED", "part_number": pn, "spec": item["spec"], "qty_delta": f"-{item['quantity']}"})
-
-    return {
-        "base_version": base_rev.version_tag,
-        "target_version": target_rev.version_tag,
-        "bom_cost_delta_krw": target_rev.bom_total_krw - base_rev.bom_total_krw,
-        "io_points_delta": target_rev.total_io_points - base_rev.total_io_points,
-        "load_changes": load_changes,
-        "setting_changes": setting_changes,
-        "bom_changes": bom_changes,
-    }
-
+# --- Audit log ---
 
 def record_audit_log(
     tenant_id: str,
     project_id: str,
     action: str,
     detail: str,
-    actor: str = "Controls Engineer",
-    db_path: Path = DB_PATH,
+    actor: str = "System",
+    db_path: Optional[Path] = None,
 ) -> None:
-    conn = _connect(db_path)
-    try:
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO audit_logs (id, tenant_id, project_id, action, actor, detail, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    f"AUD-{uuid.uuid4().hex[:8].upper()}",
-                    tenant_id,
-                    project_id,
-                    action,
-                    actor,
-                    detail,
-                    _now(),
-                ),
-            )
-    finally:
-        conn.close()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (id, tenant_id, project_id, action, actor, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (_new_id("AUD"), tenant_id, project_id, action, actor, detail[:1000], utc_now()),
+        )
 
 
-def list_audit_logs(tenant_id: Optional[str] = None, limit: int = 30, db_path: Path = DB_PATH) -> list[dict[str, Any]]:
-    conn = _connect(db_path)
-    try:
-        if tenant_id:
-            rows = conn.execute(
-                "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
-                (tenant_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        rows = []
-    finally:
-        conn.close()
-    return [dict(r) for r in rows]
+def list_audit_logs(tenant_id: Optional[str] = None, limit: int = 30, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    where, params = ("WHERE tenant_id = ?", (tenant_id, limit)) if tenant_id else ("", (limit,))
+    with _connect(db_path) as conn:
+        return conn.fetchall(f"SELECT * FROM audit_logs {where} ORDER BY created_at DESC LIMIT ?", params)
 
 
-# --- SaaS Users & RBAC Accounts ---
+# --- Users ---
 
-def get_user_by_email(email: str, db_path: Path = DB_PATH) -> Optional[dict[str, Any]]:
-    conn = _connect(db_path)
-    try:
-        row = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email.strip(),)).fetchone()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        row = None
-    finally:
-        conn.close()
-    return dict(row) if row else None
+def get_user_by_email(email: str, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        return conn.fetchone("SELECT * FROM users WHERE email = ?", (email.strip().lower(),))
 
 
-def get_user_by_id(user_id: str, db_path: Path = DB_PATH) -> Optional[dict[str, Any]]:
-    conn = _connect(db_path)
-    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+def get_user(user_id: str, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        return conn.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
 
 
-def update_user(
-    user_id: str,
-    password_hash: Optional[str] = None,
-    role: Optional[str] = None,
-    full_name: Optional[str] = None,
-    db_path: Path = DB_PATH,
-) -> Optional[dict[str, Any]]:
-    changes = {k: v for k, v in (("password_hash", password_hash), ("role", role), ("full_name", full_name)) if v is not None}
-    if changes:
-        conn = _connect(db_path)
-        with conn:
-            conn.execute(
-                f"UPDATE users SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
-                (*changes.values(), user_id),
-            )
-        conn.close()
-    return get_user_by_id(user_id, db_path)
-
-
-def delete_user(user_id: str, db_path: Path = DB_PATH) -> bool:
-    conn = _connect(db_path)
-    with conn:
-        deleted = conn.execute("DELETE FROM users WHERE id = ?", (user_id,)).rowcount > 0
-    conn.close()
-    return deleted
+def _insert_user(
+    conn: DatabaseSession, email: str, password_hash: str, full_name: str, role: str, tenant_id: str
+) -> dict[str, Any]:
+    user = {
+        "id": _new_id("USR"),
+        "email": email.strip().lower(),
+        "password_hash": password_hash,
+        "full_name": full_name.strip(),
+        "role": role,
+        "tenant_id": tenant_id,
+        "created_at": utc_now(),
+        "is_active": 1,
+        "token_version": 0,
+    }
+    cur = conn.execute(
+        """
+        INSERT INTO users (id, email, password_hash, full_name, role, tenant_id, created_at, is_active, token_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(email) DO NOTHING
+        """,
+        tuple(user.values()),
+    )
+    if cur.rowcount == 0:
+        raise ConflictError("This email address is already registered.")
+    return user
 
 
 def create_user(
@@ -1089,95 +819,108 @@ def create_user(
     full_name: str,
     role: str,
     tenant_id: str,
-    db_path: Path = DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    uid = f"USR-{uuid.uuid4().hex[:8].upper()}"
-    created_at = _now()
-    conn = _connect(db_path)
-    with conn:
+    with _connect(db_path) as conn:
+        return _insert_user(conn, email, password_hash, full_name, role, tenant_id)
+
+
+def create_organization_with_admin(
+    org_name: str, email: str, password_hash: str, full_name: str, db_path: Optional[Path] = None
+) -> tuple[TenantOrg, dict[str, Any]]:
+    """Sign-up: both rows are written, or neither is."""
+    with _connect(db_path) as conn:
+        tenant = _write_tenant(conn, TenantOrg(id=_new_id("TENANT"), name=org_name))
+        return tenant, _insert_user(conn, email, password_hash, full_name, "admin", tenant.id)
+
+
+def set_password(user_id: str, password_hash: str, end_sessions: bool = True, db_path: Optional[Path] = None) -> None:
+    with _connect(db_path) as conn:
         conn.execute(
-            "INSERT INTO users (id, email, password_hash, full_name, role, tenant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (uid, email.strip().lower(), password_hash, full_name.strip(), role, tenant_id, created_at),
+            "UPDATE users SET password_hash = ?, token_version = token_version + ? WHERE id = ?",
+            (password_hash, 1 if end_sessions else 0, user_id),
         )
-    conn.close()
-    return {
-        "id": uid,
-        "password_hash": password_hash,
-        "email": email.strip().lower(),
-        "full_name": full_name.strip(),
-        "role": role,
-        "tenant_id": tenant_id,
-        "created_at": created_at,
-    }
 
 
-def list_users(tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> list[dict[str, Any]]:
-    conn = _connect(db_path)
-    try:
-        if tenant_id:
-            rows = conn.execute(
-                "SELECT id, email, full_name, role, tenant_id, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC",
-                (tenant_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT id, email, full_name, role, tenant_id, created_at FROM users ORDER BY created_at ASC"
-            ).fetchall()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        rows = []
-    finally:
-        conn.close()
-    return [dict(r) for r in rows]
-
-
-# --- Company EPLAN .ema Macro Library ---
-
-def list_custom_macros(tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> list[CustomEplanMacro]:
-    conn = _connect(db_path)
-    try:
-        if tenant_id:
-            rows = conn.execute(
-                "SELECT * FROM custom_macros WHERE tenant_id = ? ORDER BY updated_at DESC",
-                (tenant_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM custom_macros ORDER BY updated_at DESC").fetchall()
-    except Exception as exc:
-        if not is_missing_table(exc):
-            raise
-        rows = []
-    finally:
-        conn.close()
-    result: list[CustomEplanMacro] = []
-    for r in rows:
-        try:
-            pvars = json.loads(r["placeholder_vars_json"] or "{}")
-        except Exception:
-            pvars = {}
-        result.append(
-            CustomEplanMacro(
-                id=r["id"],
-                tenant_id=r["tenant_id"],
-                macro_code=r["macro_code"],
-                eplan_file=r["eplan_file"],
-                variant=r["variant"],
-                representation_type=r["representation_type"],
-                target_load_type=r["target_load_type"],
-                name=r["name"],
-                description=r["description"],
-                placeholder_vars=pvars,
-                updated_at=r["updated_at"],
+def update_user_access(
+    user_id: str, tenant_id: str, role: str, is_active: bool, db_path: Optional[Path] = None
+) -> Optional[dict[str, Any]]:
+    """Change role or status. An organization always keeps at least one active administrator."""
+    with _connect(db_path) as conn:
+        user = conn.fetchone("SELECT * FROM users WHERE id = ? AND tenant_id = ?", (user_id, tenant_id))
+        if not user:
+            return None
+        if user["role"] == "admin" and user["is_active"] and (role != "admin" or not is_active):
+            others = conn.fetchone(
+                "SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 AND id <> ?",
+                (tenant_id, user_id),
             )
+            if not others or others["cnt"] == 0:
+                raise ConflictError("An organization needs at least one active administrator.")
+        conn.execute(
+            "UPDATE users SET role = ?, is_active = ?, token_version = token_version + ? WHERE id = ?",
+            (role, int(is_active), 0 if is_active else 1, user_id),
         )
-    return result
+        return conn.fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
 
 
-def upsert_custom_macro(item: CustomEplanMacro, db_path: Path = DB_PATH) -> CustomEplanMacro:
-    item.updated_at = _now()
-    conn = _connect(db_path)
-    with conn:
+def list_users(tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    where, params = ("WHERE tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
+    with _connect(db_path) as conn:
+        return conn.fetchall(
+            "SELECT id, email, full_name, role, tenant_id, created_at, is_active, token_version "
+            f"FROM users {where} ORDER BY created_at",
+            params,
+        )
+
+
+# --- Login throttling (shared by all workers through the database) ---
+
+LOGIN_WINDOW_SEC = 15 * 60
+LOGIN_MAX_FAILURES = 10
+
+
+def login_retry_after(bucket: str, db_path: Optional[Path] = None) -> int:
+    """Seconds until this bucket may try again; 0 when it may try now."""
+    with _connect(db_path) as conn:
+        row = conn.fetchone("SELECT * FROM login_failures WHERE bucket = ?", (bucket,))
+    if not row or row["failures"] < LOGIN_MAX_FAILURES:
+        return 0
+    return max(0, int(row["window_started_at"] + LOGIN_WINDOW_SEC - time.time()))
+
+
+def record_login_failure(bucket: str, db_path: Optional[Path] = None) -> None:
+    now = time.time()
+    with _connect(db_path) as conn:
+        conn.execute("DELETE FROM login_failures WHERE window_started_at < ?", (now - LOGIN_WINDOW_SEC,))
+        conn.execute(
+            """
+            INSERT INTO login_failures (bucket, failures, window_started_at) VALUES (?, 1, ?)
+            ON CONFLICT(bucket) DO UPDATE SET failures = login_failures.failures + 1
+            """,
+            (bucket, now),
+        )
+
+
+def clear_login_failures(bucket: str, db_path: Optional[Path] = None) -> None:
+    with _connect(db_path) as conn:
+        conn.execute("DELETE FROM login_failures WHERE bucket = ?", (bucket,))
+
+
+# --- Company EPLAN macro library ---
+
+def list_custom_macros(tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> list[CustomEplanMacro]:
+    where, params = ("WHERE tenant_id = ?", (tenant_id,)) if tenant_id else ("", ())
+    with _connect(db_path) as conn:
+        rows = conn.fetchall(f"SELECT * FROM custom_macros {where} ORDER BY updated_at DESC", params)
+    for row in rows:
+        row["placeholder_vars"] = json.loads(row.pop("placeholder_vars_json") or "{}")
+    return [CustomEplanMacro(**row) for row in rows]
+
+
+def upsert_custom_macro(item: CustomEplanMacro, db_path: Optional[Path] = None) -> CustomEplanMacro:
+    item.updated_at = utc_now()
+    with _connect(db_path) as conn:
         cur = conn.execute(
             """
             INSERT INTO custom_macros (
@@ -1197,35 +940,15 @@ def upsert_custom_macro(item: CustomEplanMacro, db_path: Path = DB_PATH) -> Cust
             WHERE custom_macros.tenant_id = excluded.tenant_id
             """,
             (
-                item.id,
-                item.tenant_id,
-                item.macro_code,
-                item.eplan_file,
-                item.variant,
-                item.representation_type,
-                item.target_load_type,
-                item.name,
-                item.description,
-                json.dumps(item.placeholder_vars, ensure_ascii=False),
-                item.updated_at,
+                item.id, item.tenant_id, item.macro_code, item.eplan_file, item.variant, item.representation_type,
+                item.target_load_type, item.name, item.description,
+                json.dumps(item.placeholder_vars, ensure_ascii=False), item.updated_at,
             ),
         )
-        saved = cur.rowcount > 0
-    conn.close()
-    if not saved:
-        raise ConflictError("같은 ID의 매크로가 다른 조직에 있습니다. 다른 ID를 쓰세요.")
+        if cur.rowcount == 0:
+            raise ConflictError(f"Macro id '{item.id}' is already in use.")
     return item
 
 
-def delete_custom_macro(macro_id: str, tenant_id: Optional[str] = None, db_path: Path = DB_PATH) -> bool:
-    conn = _connect(db_path)
-    with conn:
-        cur = conn.execute(
-            "DELETE FROM custom_macros WHERE id = ?" + (" AND tenant_id = ?" if tenant_id else ""),
-            (macro_id, tenant_id) if tenant_id else (macro_id,),
-        )
-    conn.close()
-    return cur.rowcount > 0
-
-
-
+def delete_custom_macro(macro_id: str, tenant_id: Optional[str] = None, db_path: Optional[Path] = None) -> bool:
+    return _delete_scoped("custom_macros", macro_id, tenant_id, db_path)

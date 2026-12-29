@@ -1,14 +1,8 @@
-.git
-.github
+# Only what the image needs
+*
+!requirements.txt
+!VERSION
+!CHANGELOG.md
+!backend
+!frontend
 **/__pycache__
-*.db
-*.db-*
-*.db.lock
-.env
-deploy/certs
-desktop
-mobile
-dist
-build
-screenshots
-tests
