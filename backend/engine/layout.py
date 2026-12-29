@@ -116,7 +116,7 @@ def _group(device: PanelDevice) -> int:
 
 
 def _fill_rows(devices: list[PanelDevice], enclosure: EnclosureSpec) -> tuple[list[_Row], list[PanelDevice]]:
-    """Rows from top to bottom, and the devices that are wider than a bay.
+    """Rows from top to bottom, and the devices or PLC racks that are wider than a bay.
 
     The transformer is often much higher than the contactors. It moves to the row of the drives when that saves height.
     """
@@ -137,37 +137,35 @@ class _ZonePacker:
         self.rows: list[_Row] = []
         self.free_x: list[float] = []
 
-    def place(self, unit: list[PanelDevice], first_space: int = 0) -> int:
-        """Put the devices side by side and return the number of the space, counted over rows and bays."""
+    def place(self, unit: list[PanelDevice]) -> None:
+        """Put the devices side by side into the first space, counted over rows and bays, that takes them."""
         width = sum(d.size[0] for d in unit)
         ends = [end for _, end in self.segments] * len(self.rows)
-        space = next((i for i in range(first_space, len(ends)) if self.free_x[i] + width <= ends[i]), len(ends))
+        space = next((i for i, end in enumerate(ends) if self.free_x[i] + width <= end), len(ends))
         if space == len(ends):
             self.rows.append(_Row(self.zone, []))
             self.free_x += [start for start, _ in self.segments]
         for d in unit:
             self.rows[space // len(self.segments)].devices.append((d, self.free_x[space]))
             self.free_x[space] += d.size[0] + _spacing(d)
-        return space
 
 
 def _rows_of(devices: list[PanelDevice], enclosure: EnclosureSpec, zone_of: Callable[[PanelDevice], str]) -> tuple[list[_Row], list[PanelDevice]]:
     segments = _segments(enclosure)
     widest = max(end - start for start, end in segments)
     rows: list[_Row] = []
+    too_wide: list[PanelDevice] = []
     for zone in ZONES:
         packer = _ZonePacker(zone, segments)
-        ordered = sorted((d for d in devices if zone_of(d) == zone and d.size[0] <= widest), key=_group)
+        ordered = sorted((d for d in devices if zone_of(d) == zone), key=_group)
         for _, group in groupby(ordered, key=lambda d: d.block or d.tag):
-            unit = list(group)
+            unit = list(group)  # one device, or a PLC rack, which cannot be cut at the joint between two bays
             if sum(d.size[0] for d in unit) <= widest:
-                packer.place(unit)  # a rack cannot be cut at the joint between two bays
-                continue
-            space = 0
-            for d in unit:  # wider than a bay: the modules continue in the next space, in the order of their slots
-                space = packer.place([d], space)
+                packer.place(unit)
+            else:
+                too_wide += unit
         rows += packer.rows
-    return rows, [d for d in devices if d.size[0] > widest]
+    return rows, too_wide
 
 
 def place_devices(devices: list[PanelDevice], enclosure: EnclosureSpec) -> Placement:
@@ -305,7 +303,8 @@ def _estimate_wires(
         entry.routes += conductors
         entry.purposes.add(purpose)
 
-    main, transformer = by_tag.get("-Q0"), by_tag.get("-T1")
+    # Where the circuits of a supply begin: at the main breaker, or at the breaker behind the transformer.
+    busbars = {"-Q0": by_tag.get("-Q0"), "-T1": by_tag.get("-QT2")}
     power_strip, control_strip, supply = by_tag.get("-X1"), by_tag.get("-X2"), by_tag.get("-G1")
     for calc in calcs:
         if calc.phases == 0:
@@ -313,16 +312,21 @@ def _estimate_wires(
         units = by_unit[calc.tag]
         breakers = [c for c in units if c.tag.startswith("-Q")]
         switches = [c for c in units if c.tag.startswith(("-U", "-K"))]
-        source = transformer if calc.source_tag == "-T1" else main
         lines = (3 if calc.phases == 3 else 2) * calc.wire_parallel
+        source = by_tag.get(calc.safety_tags[-1]) if calc.safety_tags else busbars.get(calc.source_tag)
         for breaker, switch in zip(breakers, switches):
             run(source, breaker, lines, calc.wire_sq, "Busbar to branch breaker")
             run(breaker, switch, lines, calc.wire_sq, "Breaker to drive or contactor")
             run(switch, power_strip, lines + 1, calc.wire_sq, "Drive or contactor to -X1")
+    for safety in summary.safety_groups:
+        path = [busbars.get(safety.source_tag), *(by_tag.get(tag) for tag in safety.switch_tags)]
+        for a, b in zip(path, path[1:]):
+            run(a, b, (3 if safety.phases == 3 else 2) * safety.wire_parallel, safety.wire_sq, "Main contacts of the safety contactors")
     for circuit in summary.supply_circuits:
         lines = (3 if circuit.phases == 3 else 2) * circuit.wire_parallel
         protection = by_tag.get(circuit.breaker_tag)
-        run(transformer if circuit.source_tag == "-T1" else main, protection, lines, circuit.wire_sq, "Supply of panel equipment")
+        source = by_tag.get("-T1") if circuit.breaker_tag == "-QT2" else busbars.get(circuit.source_tag)
+        run(source, protection, lines, circuit.wire_sq, "Supply of panel equipment")
         if circuit.field:  # with the protective conductor
             run(protection, power_strip, lines + 1, circuit.wire_sq, "Supply of panel equipment")
         else:
@@ -517,7 +521,7 @@ def build_panel_layout(
     for comp in components:
         moved = project.layout_overrides.get(comp.tag)
         if moved:
-            comp.x_mm, comp.y_mm = round(moved["x_mm"], 1), round(moved["y_mm"], 1)
+            comp.x_mm, comp.y_mm = round(moved.get("x_mm", comp.x_mm), 1), round(moved.get("y_mm", comp.y_mm), 1)
 
     plate_w, plate_h = placement.plate_w, placement.plate_h
     issues, in_error = _detect_layout_issues(components, placement)

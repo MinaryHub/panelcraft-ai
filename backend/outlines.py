@@ -87,14 +87,17 @@ _EMI_FILTERS: list[tuple[float, Size]] = [
 SAFETY_RELAY: Size = (45, 115, 110)
 CIRCUIT_PROTECTOR: Size = (36, 100, 80)
 SMALL_BREAKER: Size = (45, 100, 100)
+SMALL_BREAKER_3P: Size = (63, 100, 100)
 SURGE_PROTECTOR: Size = (72, 95, 65)
 PLC_SUPPLY: Size = (44, 124, 110)
+# Width of the CPU and of an I/O module. Other makers' modules are 27 to 35 mm wide.
+_PLC_MODULE_WIDTHS: dict[str, tuple[float, float]] = {"Omron": (72.0, 12.0), "Beckhoff": (142.0, 12.0)}
 RELAY_PITCH = 21.0  # socket and end stop share
 RELAY_HEIGHT, RELAY_DEPTH = 80.0, 65.0
 
 
 def _by_rating(table: list[tuple[float, Size]], rating: float) -> Size:
-    return next(size for limit, size in table if rating <= limit)
+    return next((size for limit, size in table if rating <= limit), table[-1][1])
 
 
 def breaker_size(rated_a: float, part_number: str = "") -> Size:
@@ -138,3 +141,8 @@ def terminal_pitch_mm(wire_sq: float) -> float:
         if wire_sq <= limit:
             return pitch
     return 36.0
+
+
+def plc_module_size(vendor: str, module_type: str) -> Size:
+    cpu_w, io_w = _PLC_MODULE_WIDTHS.get(vendor, (55.0, 35.0))
+    return cpu_w if module_type in ("PSU", "CPU") else io_w, 125, 115

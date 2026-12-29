@@ -115,6 +115,7 @@ BOM_SPECS = {
     "냉각기 전원용 차단기": "Breaker for the enclosure cooler",
     "필터팬 전원용": "For the filter fan,",
     "PLC 전원용": "For the PLC power supply,",
+    "변압기 2차 과부하 보호용": "Overload protection of the transformer secondary,",
 }
 
 SIGNALS = {
@@ -154,20 +155,24 @@ SIGNALS = {
 
 # Calculation remarks: English pattern and Korean text
 REMARKS = [
-    (r"Rating ratio ([\d.]+), fault current below the magnetic trip of -Q0", r"정격비 \1, 단락전류가 -Q0 순시 트립값 미만"),
+    (r"Rating ratio ([\d.]+), fault current below the magnetic trip of (-\w+)", r"정격비 \1, 단락전류가 \2 순시 트립값 미만"),
     (r"Rating ratio ([\d.]+)\. Above ([\d.]+) kA check the vendor's selectivity table", r"정격비 \1, \2 kA 초과 영역은 제조사 협조표 확인 필요"),
-    (r"Rating ratio ([\d.]+) is below 1\.6: -Q0 may trip as well", r"정격비 \1 (1.6 미만): -Q0가 함께 트립될 수 있음"),
+    (r"Rating ratio ([\d.]+) is below 1\.6: (-\w+) may trip as well", r"정격비 \1 (1.6 미만): \2도 함께 트립될 수 있음"),
     (r"Natural convection: (\S+ W) through (\S+ m²) covers (\S+ W)", r"자연 방열: 표면적 \2로 \1까지 방열 가능 (발열 \3)"),
     (r"Filter fan ([^:]+): (\S+ m³/h), (\S+ m³/h) required for (\S+ W)", r"필터 팬 \1: 풍량 \2 (필요 풍량 \3, 초과 발열 \4)"),
     (r"Panel cooler ([^:]+): (\S+ W), (\S+ W) required \((\S+ °C) without cooling\)", r"판넬 쿨러 \1: 냉각 능력 \2 (필요 \3, 냉각 전 \4)"),
-    (r"(PLc): single-channel shutdown, contactors for (\S+ A) of motion loads", r"\1: 단일 채널 차단, 구동 부하 \2용 접촉기"),
-    (r"(PL[cde]): dual-channel shutdown, contactors for (\S+ A) of motion loads", r"\1: 이중 채널 차단, 구동 부하 \2용 접촉기"),
+    (r"(PLc): single-channel shutdown, contactors for (.+?) of motion loads", r"\1: 단일 채널 차단, 구동 부하 \2용 접촉기"),
+    (r"(PL[cde]): dual-channel shutdown, contactors for (.+?) of motion loads", r"\1: 이중 채널 차단, 구동 부하 \2용 접촉기"),
     (r"\(DC 24 V, all on\), (\d+) circuit\(s\)", r"(DC 24 V, 전체 동작), 회로 \1개"),
+    (r"drive input (\S+ A) without reactor \(data sheet\)", r"드라이브 입력 \1 (제조사 자료, 리액터 없음)"),
+    (r"drive input (\S+ A) without reactor \(typical value\)", r"드라이브 입력 \1 (타사 자료의 최댓값, 리액터 없음)"),
     (r"\(wall-mounted\)", "(벽부형)"),
     (r"\(free-standing, (\d+) doors?\)", r"(자립형, 도어 \1짝)"),
     (r"\((\d+) bayed sections, (\d+ mm) each\)", r"(\1면 열반형, 각 \2)"),
     ("Busbar to branch breaker", "모선 → 분기 차단기"),
     ("Supply of panel equipment", "제어반 내부 기기 전원"),
+    ("Main contacts of the safety contactors", "안전 접촉기 주접점"),
+    (r"(\d+ V) busbar$", r"\1 모선"),
     ("Contactor coils", "접촉기 코일"),
     ("Step-down transformer", "강압 변압기"),
     ("24 V DC supply", "DC 24 V 전원장치"),

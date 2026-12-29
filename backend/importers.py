@@ -20,6 +20,7 @@ from pypdf.errors import PyPdfError
 from backend.config import MIB
 from backend.engine.calculator import POWER_SYSTEM_SPECS
 from backend.models import CustomCatalogItem, LoadUnit, ProjectSettings
+from backend.part_text import stated_icu_ka
 
 MAX_ROWS = 5000
 MAX_COLUMNS = 60
@@ -107,6 +108,9 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s_\-/·.()\[\]]+", "", text.lower())
 
 
+_WHOLE_WORDS = ("icu", "amp")  # short names that other words contain
+
+
 class _Table:
     """Data rows addressed by column names instead of positions."""
 
@@ -115,6 +119,7 @@ class _Table:
         if len(rows) < 2:
             raise ImportFileError("The table needs a header row and at least one data row.")
         self.header = [_normalize(cell) for cell in rows[0]]
+        self.titles = [cell.lower() for cell in rows[0]]
         self.rows = rows[1:]
         self.index: dict[str, int] = {}
         # An exact header wins over one that only contains the name, and no column is used twice.
@@ -126,7 +131,10 @@ class _Table:
     def _assign(self, key: str, names: tuple[str, ...], exact: bool) -> None:
         for name in names:
             for i, header in enumerate(self.header):
-                if i not in self.index.values() and (header == name if exact else name in header):
+                found = header == name if exact else name in header
+                if found and name in _WHOLE_WORDS and not re.search(rf"(?<![a-z]){name}(?![a-z])", self.titles[i]):
+                    continue  # "Particulars" is not a breaking capacity
+                if found and i not in self.index.values():
                     self.index[key] = i
                     return
 
@@ -141,6 +149,14 @@ _NUMBER = re.compile(r"-?\d+(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
 def _number(text: str) -> Optional[float]:
     match = _NUMBER.search(text)
     return float(match.group().replace(",", "")) if match else None
+
+
+def _breaking_capacity_ka(text: str) -> Optional[float]:
+    """``36``, ``36 kA``, ``415V 36kA`` or ``50/36/25``, of which the smallest one is safe at every voltage."""
+    stated = stated_icu_ka(text)
+    if stated is None and re.fullmatch(r"[\d.\s]+(?:/[\d.\s]+)+", text.strip()):
+        stated = stated_icu_ka(f"{text} kA")
+    return _number(text) if stated is None else stated
 
 
 def _power_kw(text: str) -> Optional[float]:
@@ -319,7 +335,7 @@ def parse_catalog_file(filename: str, data: bytes) -> tuple[list[CustomCatalogIt
         # The same part always gets the same id, and two different parts never share one.
         digest = hashlib.sha256(f"{category}|{maker}|{part}".casefold().encode()).hexdigest()[:16]
         lead = _number(table.cell(row, "lead"))
-        icu = _number(table.cell(row, "icu")) if category == "MCCB" else None
+        icu = _breaking_capacity_ka(table.cell(row, "icu")) if category == "MCCB" else None
         try:
             item = CustomCatalogItem(
                 id=f"CUST-{category}-{digest}", category=category,  # type: ignore[arg-type]

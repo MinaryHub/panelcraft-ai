@@ -27,6 +27,10 @@ Every change is saved at once. **Save** (`Ctrl`+`S`) also takes the value you ar
 | 6 Design checks | Errors, warnings and notes. **Show the place** opens the field that solves the finding |
 | 7 Revisions | Save, compare, submit, release and restore revisions |
 
+**Company parts** come first when their rating fits. Write the voltage, the number of poles and the coil voltage into the specification, for example `3P 32A 480V` or `coil DC24V`: a part that contradicts the circuit is not used. State the breaking capacity in the column `Icu`; without it the check reports that it is not known.
+
+An **existing incoming cable** is entered under *More conditions*. The checks then report when the main breaker does not protect it (`ERC-015`) or its voltage drop is high (`ERC-016`).
+
 Every change updates all steps. **Undo** and **Redo** work for all changes to a project.
 
 ## 3. Release a design
@@ -105,6 +109,10 @@ PanelCraft AI는 자격을 갖춘 엔지니어를 돕는 도구이며 대신하�
 | 5 중판 배치 | 기기를 끌거나 화살표 키로 옮기거나 좌표를 입력합니다. 충돌과 이격거리를 바로 검사합니다 |
 | 6 설계 검증 | 오류, 경고, 참고. **해당 위치로 이동**을 누르면 고칠 칸이 열립니다 |
 | 7 리비전 | 저장, 비교, 검토 요청, 승인, 복원 |
+
+**사내 부품**은 정격이 맞으면 먼저 선정됩니다. 사양 칸에 전압, 극수, 코일 전압을 적어 주세요(예: `3P 32A 480V`, `코일 DC24V`). 회로와 맞지 않는 부품은 쓰지 않습니다. 차단용량은 `Icu` 열에 적고, 비워 두면 알 수 없다고 표시합니다.
+
+**이미 설치된 인입 케이블**은 *상세 조건*에 입력합니다. 주 차단기가 케이블을 보호하지 못하면 `ERC-015`, 전압강하가 크면 `ERC-016`으로 알려 줍니다.
 
 변경은 모든 단계에 바로 반영됩니다. **실행 취소**와 **다시 실행**은 프로젝트의 모든 변경에 적용됩니다.
 

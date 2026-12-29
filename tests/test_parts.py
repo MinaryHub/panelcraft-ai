@@ -109,7 +109,7 @@ class CatalogTest(unittest.TestCase):
     def test_nothing_is_selected_beyond_the_range_of_the_manufacturer(self) -> None:
         for vendor, kind, kw in (
             ("Omron", "motor_inv", 18.5), ("Schneider Electric", "motor_inv", 18.5), ("LS Electric", "motor_inv", 30), ("ABB", "servo", 0.4),
-            ("Schneider Electric", "servo", 2.0), ("Siemens", "servo", 3.0), ("Omron", "motor_dol", 22), ("Mitsubishi Electric", "motor_dol", 55),
+            ("Schneider Electric", "servo", 2.0), ("Siemens", "servo", 3.0), ("Omron", "motor_dol", 75), ("Mitsubishi Electric", "motor_dol", 55),
         ):
             volts = {"voltage": 220, "phases": 1} if kind == "servo" and kw < 1 else {}
             design = compute(load("X", kind, power_kw=kw, **volts), SAFETY, preferred_vendor=vendor)
@@ -259,19 +259,20 @@ class EnclosureTest(unittest.TestCase):
     def test_bays_side_panels_and_kits_are_in_the_parts_list(self) -> None:
         design = compute(load("CONV", "motor_inv", power_kw=2.2, quantity=10), load("HTR", "heater", power_kw=6, quantity=6), SAFETY)
         layout = design.panel_layout
-        bays = layout.enclosure_w_mm // 800
+        bays = one(design, "제어반 외함").quantity
         self.assertGreater(bays, 1)
-        self.assertEqual((one(design, "제어반 외함").part_number, one(design, "제어반 외함").quantity), ("VX 8806.000", bays))
+        bay_w = layout.enclosure_w_mm // bays
+        self.assertEqual({800: "VX 8806.000", 1200: "VX 8206.000"}[bay_w], one(design, "제어반 외함").part_number)
         self.assertEqual((one(design, "외함 측판").quantity, one(design, "외함 연립 키트").quantity), (1, bays - 1))
         # Every bay has its own plate, so nothing is mounted across the gap between two of them.
         for c in layout.components:
             if c.zone != "TERMINAL":
-                bay = int(c.x_mm // 800)
-                self.assertLessEqual(c.x_mm + c.w_mm, 800 * (bay + 1) - PLATE_MARGIN_W, c.tag)
+                bay = int(c.x_mm // bay_w)
+                self.assertLessEqual(c.x_mm + c.w_mm, bay_w * (bay + 1) - PLATE_MARGIN_W, c.tag)
         self.assertEqual(layout.layout_issues, [])
 
         moved = project(load("CONV", "motor_inv", power_kw=2.2, quantity=10), load("HTR", "heater", power_kw=6, quantity=6), SAFETY)
-        moved.layout_overrides = {"-Q0": {"x_mm": 700, "y_mm": 70}}
+        moved.layout_overrides = {"-Q0": {"x_mm": bay_w - 100, "y_mm": 70}}
         self.assertIn("LAY-005", rules(compute_full_design(moved, custom_catalog=[], custom_macros=[])))
 
     def test_a_small_panel_gets_the_small_enclosure(self) -> None:

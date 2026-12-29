@@ -251,16 +251,15 @@ def build_plc_and_io(project: Project) -> tuple[list[PlcModule], list[PlcChannel
 
 
 def assign_relays(channels: list[PlcChannel], calcs: list[LoadCalculationResult]) -> None:
-    """Note on every output that switches an interposing relay which one it is."""
-    relays: dict[tuple[str, SignalRole], str] = {}
-    for calc in calcs:
-        tags = expand_tag(calc.relay_tag) if calc.relay_tag else []
-        role: SignalRole = "VALVE" if calc.load_type == "solenoid_group" else "RUN_COMMAND"
-        for number, relay in enumerate(tags, start=1):
-            single = role == "RUN_COMMAND" and calc.quantity == 1
-            relays[calc.tag if single else f"{calc.tag}_{number:02d}", role] = relay
-    for ch in channels:
-        ch.relay_tag = relays.get((ch.unit_tag, ch.role))
+    """Note on every output that switches an interposing relay which one it is.
+
+    Outputs and relays follow the order of the loads, so no unit tag is compared: two loads can have the same one by mistake.
+    """
+    roles: dict[str, SignalRole] = {"motor_dol": "RUN_COMMAND", "solenoid_group": "VALVE"}
+    for load_type, role in roles.items():
+        relays = [relay for calc in calcs if calc.load_type == load_type and calc.relay_tag for relay in expand_tag(calc.relay_tag)]
+        for ch, relay in zip([ch for ch in channels if ch.role == role], relays):
+            ch.relay_tag = relay
 
 
 # -- structured text ---------------------------------------------------------------

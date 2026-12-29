@@ -11,7 +11,8 @@ This version joins two lines of development: the rewrite of version 0.9 and the 
 - Overload relays are chosen by their setting range, and the bill of materials states the setting.
 - PLC racks are complete: base unit or chassis, extension bases, front connectors, rail and power supplies.
 - Products without a known type name no manufacturer and stay marked until somebody chooses one.
-- Company parts can state their breaking capacity (new column `Icu`), and control transformers can be company parts.
+- Company parts can state their breaking capacity (new column `Icu`), and control transformers can be company parts. The voltage, poles, phases and coil voltage in their text have to fit the circuit, and ratings such as 0.63 A or 12.5 A are kept.
+- Panels with Omron equipment get LS Electric contactors above 40 A, because Omron offers no larger ones with a 24 V DC coil.
 
 ### Calculations
 - The equipment of the panel itself has supply circuits: step-down transformer, 24 V supplies, PLC racks, filter fans and coolers, with breaker, wire, terminals, drawing and layout.
@@ -19,11 +20,15 @@ This version joins two lines of development: the rewrite of version 0.9 and the 
 - The step-down transformer is sized for its most heavily loaded phase.
 - Wires are sized for the temperature inside the panel.
 - The output of coolers follows the ambient temperature, and filter fans count with dirty filter mats.
-- Existing incoming cable and tested short-circuit rating (SCCR) can be entered.
+- Existing incoming cable and tested short-circuit rating (SCCR) can be entered. An existing cable that the main breaker does not protect is an error (`ERC-015`), a high voltage drop a warning (`ERC-016`).
+- **Circuits of drives are sized for the input current of the drive**, which is higher than the current of its motor. Breakers, wires, contactors and the transformer can become larger.
+- **Safety contactors switch the main circuit** of all motors and drives, with a set for the mains and one behind the step-down transformer. Their main contacts, wires and current are on a new sheet, in the tables and in the exports. The bill of materials can contain more contactors than before.
+- The step-down transformer has an overload protection on its secondary side (`-QT2`).
+- Breaking capacity and selectivity behind the transformer are judged at 220 V and against `-QT2`.
 
 ### Panel layout
 - Devices have the sizes of their data sheets.
-- Enclosures wider than 1200 mm consist of bays, each with its own mounting plate. No device is placed across a joint, and `LAY-005` reports one that was moved there.
+- Enclosures wider than 1200 mm consist of bays of 800 or 1200 mm, each with its own mounting plate. No device is placed across a joint, and `LAY-005` reports one that was moved there. A PLC rack stays on one plate.
 - Free space is used better, so some panels need a smaller enclosure.
 
 ### Interface
@@ -32,6 +37,8 @@ This version joins two lines of development: the rewrite of version 0.9 and the 
 - A change is kept and saved later when the server cannot be reached. The desktop app asks before it closes with a change that is not saved.
 
 ### Fixed
+- Two loads whose units get the same tag, such as two units of `CONV` and a load `CONV_01`, are reported, and their relays are no longer mixed up.
+- The import no longer reads a column such as "Particulars" as breaking capacity, and understands `415V 36kA` and `50/36/25 kA`.
 - Saving no longer brings back a project that somebody else has deleted.
 - A change that waits for the server can no longer end up in a project that was opened in the meantime.
 - A revision is refused when somebody changed the project after you looked at it.

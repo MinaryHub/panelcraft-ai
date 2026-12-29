@@ -106,7 +106,9 @@ A server offers the same tools at `POST /mcp` with the header `Authorization: Be
 - **Prices, lead times and heat losses** are estimates. A part without a price is marked and not part of the total.
 - **Missing parts**: when no part of the catalog is large enough, the design says so instead of choosing a smaller one. Such a project can only be released with a written reason.
 - **UL 508A**: the panel SCCR needs a separate evaluation. Without a tested rating the design uses the default values of supplement SB for unmarked components.
-- **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2.
+- **Input currents of drives** come from the data sheets where the manufacturer states them without a reactor. For Siemens G120C and V20 and most servo drives the design uses the highest value that other manufacturers state for the same power, and the formula of the circuit says so.
+- **Existing incoming cable**: the check assumes one conductor per phase in a duct. Compare other cables and installation methods with their data.
+- **Safety functions** are drawn for the chosen performance level but not validated according to ISO 13849-2. The safety contactors disconnect the supply of all motors and drives. The STO inputs of the drives are not drawn (`SAF-004`).
 - **EPLAN**: import the AutomationML file and the parts list. The `.ema` export is an XML description of the placeholders, not a native EPLAN macro.
 - **LS Electric analog modules**: compare the addresses with the module manual.
 - **AI keys** are stored in the database without encryption. Protect the database and its backups.

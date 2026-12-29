@@ -67,6 +67,9 @@ export function table(columns, rows, { empty = "–", scroll, footer } = {}) {
     </div>`;
 }
 
+/** Device tags such as -K_S1. A line never breaks behind the hyphen of a tag. */
+export const tagList = (tags) => tags.map((tag, i) => html`${i > 0 && ", "}<span class="device-tag">${tag}</span>`);
+
 /** Column header that sorts. ``order`` is { by, descending } of the whole table. */
 export const sortable = (name, order) => ({
   state: order.by === name && html`aria-sort="${order.descending ? "descending" : "ascending"}"`,

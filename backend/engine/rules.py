@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from typing import Literal, NamedTuple
 
 from backend.catalog import voltage_matches, wire_label
-from backend.engine.calculator import NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V, UNCONFIRMED
+from backend.engine.calculator import MOTION_LOADS, NOT_SELECTED, POWER_LOADS, POWER_SYSTEM_SPECS, SECONDARY_V, UNCONFIRMED
 from backend.engine.plc_rack import plan_rack
 from backend.models import (
     AssumedField,
@@ -145,18 +145,31 @@ def _check_parts(checks: _Checks, bom: list[BomItem]) -> None:
 
 
 def _check_tags(checks: _Checks, project: Project) -> None:
-    for tag, count in Counter(load.tag.strip().upper() for load in project.loads).items():
+    tags = Counter(load.tag.strip().upper() for load in project.loads)
+    for tag, count in tags.items():
         if count > 1:
             checks.add(
                 "DRC-001", "ERROR", "DRC", "IEC 81346-1", tag,
                 Text("기능 태그 중복", f"태그 '{tag}'가 {count}번 사용되었습니다. 도면, BOM, PLC 변수가 서로 충돌합니다.", "기능 유닛마다 고유한 태그(예: CONV_01, CONV_02)를 사용하세요."),
                 Text("Duplicate unit tag", f"Tag '{tag}' is used {count} times. Drawings, BOM and PLC variables would collide.", "Give every unit its own tag, for example CONV_01 and CONV_02."),
             )
+    # Loads with several units get numbered names such as CONV_01, which another load may already have as its tag.
+    for load in project.loads:
+        if load.quantity == 1 and load.load_type not in ("solenoid_group", "sensor_group", "safety_circuit"):
+            continue
+        own = load.tag.strip().upper()
+        taken = [name for name in (f"{own}_{number:02d}" for number in range(1, load.quantity + 1)) if name in tags]
+        if taken:
+            checks.add(
+                "DRC-001", "ERROR", "DRC", "IEC 81346-1", own,
+                Text("기능 태그 충돌", f"'{own}'의 {load.quantity}대에는 {own}_01처럼 번호가 붙는데, 다른 부하가 같은 태그를 쓰고 있습니다: {_listed(taken)}", "둘 중 한 부하의 태그를 바꾸세요."),
+                Text("Unit tags collide", f"The {load.quantity} units of '{own}' are numbered like {own}_01, and another load already has this tag: {_listed(taken)}", "Rename one of the two loads."),
+            )
 
 
 def _check_safety(checks: _Checks, project: Project) -> None:
     safety = [load for load in project.loads if load.load_type == "safety_circuit"]
-    motion = [load for load in project.loads if load.load_type in ("motor_dol", "motor_inv", "servo")]
+    motion = [load for load in project.loads if load.load_type in MOTION_LOADS]
     if motion and not safety:
         checks.add(
             "SAF-001", "ERROR", "SAFETY", "IEC 60204-1 §9.2 / ISO 13850", "PROJECT",
@@ -173,15 +186,14 @@ def _check_safety(checks: _Checks, project: Project) -> None:
 
 
 def _check_safety_scope(checks: _Checks, calcs: list[LoadCalculationResult]) -> None:
-    """The safety contactors open the mains circuits, which leaves out the drives behind the transformer."""
-    contactors = [calc.switch_tag for calc in calcs if calc.load_type == "safety_circuit" and calc.switch_tag]
-    behind_t1 = [calc.tag for calc in calcs if calc.load_type in ("motor_dol", "motor_inv", "servo") and calc.source_tag == "-T1"]
-    if contactors and behind_t1:
-        listed = ", ".join(contactors)
+    """The safety contactors disconnect the input of a drive, whose DC link still holds energy."""
+    drives = [calc for calc in calcs if calc.load_type in ("motor_inv", "servo") and calc.safety_tags]
+    if drives:
+        listed, contactors = _listed(calc.tag for calc in drives), _listed(sorted({tag for calc in drives for tag in calc.safety_tags}, key=lambda tag: (len(tag), tag)))
         checks.add(
-            "SAF-004", "WARNING", "SAFETY", "IEC 60204-1 §9.2.3 / IEC 61800-5-2", _listed(behind_t1, 4),
-            Text("변압기 -T1 쪽 구동부의 비상정지 차단 확인", f"{_listed(behind_t1)}은(는) -T1에서 급전되므로 주회로의 안전 접촉기 {listed}(으)로 차단되지 않습니다. STO 배선은 도면에 그리지 않습니다.", "안전 릴레이 출력을 드라이브의 STO 입력에 이중으로 배선하거나 -T1 2차 측에 안전 접촉기를 추가하세요."),
-            Text("Check the emergency stop of the drives behind transformer -T1", f"{_listed(behind_t1)} is fed from -T1, so the safety contactors {listed} in the main circuit do not disconnect it. The drawings do not show STO wiring.", "Wire the outputs of the safety relay to both STO inputs of the drives, or add safety contactors on the secondary side of -T1."),
+            "SAF-004", "WARNING", "SAFETY", "IEC 60204-1 §9.2.2 / IEC 61800-5-2", _listed((calc.tag for calc in drives), 4),
+            Text("드라이브의 STO 배선 확인", f"안전 접촉기 {contactors}은(는) {listed}의 입력 전원을 끊습니다. 드라이브 내부에 남은 에너지로 축이 잠시 더 움직일 수 있고, 도면에는 STO 배선이 없습니다.", "안전 릴레이 출력을 드라이브의 STO 입력에 이중으로 배선하고, 정지 시간을 위험성 평가에 반영하세요."),
+            Text("Check the STO wiring of the drives", f"The safety contactors {contactors} disconnect the input of {listed}. The energy left in a drive can still move the axis for a moment, and the drawings do not show STO wiring.", "Wire the outputs of the safety relay to both STO inputs of the drives, and include the stopping time in the risk assessment."),
         )
 
 
@@ -194,6 +206,9 @@ def _check_safety_level(checks: _Checks, project: Project) -> None:
             Text(f"달성 성능 등급({levels})은 별도 검증 필요", "목표 등급에 맞는 회로 구성을 제안할 뿐, MTTFd, DCavg, CCF로 달성 등급을 계산하지 않습니다.", "위험성 평가로 요구 등급을 정하고 SISTEMA 같은 도구로 안전 기능마다 계산하세요."),
             Text(f"The achieved performance level ({levels}) needs its own proof", "The circuit follows the target level, but the level is not calculated from MTTFd, DCavg and CCF.", "Set the required level with a risk assessment and calculate each safety function, for example with SISTEMA."),
         )
+
+
+MAIN_CABLE_DROP_PCT = 2.0
 
 
 def _check_supply(checks: _Checks, project: Project, summary: PowerSummary) -> None:
@@ -227,6 +242,20 @@ def _check_supply(checks: _Checks, project: Project, summary: PowerSummary) -> N
             Text("주 차단기 여유 부족", f"수용 전류 {summary.total_demand_current_a} A에 비해 주 차단기 {summary.main_breaker_rating_a} A의 여유가 15% 미만입니다.", "더 큰 정격을 선택하거나 부하를 나누세요."),
             Text("Main breaker margin too small", f"The main breaker ({summary.main_breaker_rating_a} A) is less than 15% above the demand current of {summary.total_demand_current_a} A.", "Choose a higher rating or split the loads."),
         )
+    if not summary.feeder_sq_assumed:
+        size = wire_label(summary.main_wire_sq, summary.main_wire_parallel)
+        if summary.main_wire_ampacity_a < summary.main_breaker_rating_a:
+            checks.add(
+                "ERC-015", "ERROR", "ERC", "IEC 60364-4-43 §433.1", "-Q0",
+                Text("기존 인입 케이블이 주 차단기로 보호되지 않음", f"인입 케이블 {size}의 허용전류 약 {summary.main_wire_ampacity_a:g} A가 주 차단기 정격 {summary.main_breaker_rating_a:g} A보다 작습니다(상당 도체 1가닥, 덕트 배선 기준).", "인입 케이블을 굵은 것으로 바꾸거나 부하를 줄이세요. 상당 여러 가닥이거나 허용전류가 더 큰 배선 방식이면 케이블 자료로 확인하세요."),
+                Text("The main breaker does not protect the existing incoming cable", f"The incoming cable of {size} may carry about {summary.main_wire_ampacity_a:g} A (one conductor per phase in a duct), less than the {summary.main_breaker_rating_a:g} A of the main breaker.", "Use a larger incoming cable or reduce the load. With several conductors per phase or another installation method, check the cable data."),
+            )
+        if summary.main_wire_voltage_drop_pct > MAIN_CABLE_DROP_PCT:
+            checks.add(
+                "ERC-016", "WARNING", "ERC", "IEC 60364-5-52 / KEC 232", "-Q0",
+                Text("인입 케이블의 전압강하가 큼", f"인입 케이블 {size}의 전압강하가 {summary.main_wire_voltage_drop_pct:g}%입니다. 분기 회로까지 합하면 허용값을 넘을 수 있어 인입에는 {MAIN_CABLE_DROP_PCT:g}%까지를 기준으로 합니다.", "인입 케이블을 굵게 하거나 전원에서 부하까지의 전체 전압강하를 확인하세요."),
+                Text("High voltage drop in the incoming cable", f"The drop in the incoming cable of {size} is {summary.main_wire_voltage_drop_pct:g}%. This design keeps it to {MAIN_CABLE_DROP_PCT:g}%, because the branch circuits add their own.", "Use a larger incoming cable, or check the total drop from the supply to the loads."),
+            )
     if summary.smps_capacity_a and summary.total_dc24v_current_a > summary.smps_capacity_a * 0.85:
         used = summary.total_dc24v_current_a / summary.smps_capacity_a * 100.0
         checks.add(
@@ -289,7 +318,7 @@ SMALLEST_MCB_ICU_KA = 4.5  # miniature breakers for distribution boards have at 
 def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary, calcs: list[LoadCalculationResult]) -> None:
     standard = "IEC 60909-0 / IEC 60947-2"
 
-    def breaking(tag: str, part: str, icu_ka: int, fault_ka: float) -> None:
+    def breaking(tag: str, part: str, icu_ka: float, fault_ka: float) -> None:
         if icu_ka >= fault_ka or part.startswith(NOT_SELECTED):
             return
         if icu_ka == 0:
@@ -309,22 +338,31 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary,
     for circuit in summary.supply_circuits:
         if circuit.breaker_icu_ka or circuit.fault_ka > SMALLEST_MCB_ICU_KA:
             breaking(circuit.breaker_tag, circuit.breaker_part, circuit.breaker_icu_ka, circuit.fault_ka)
-    if summary.feeder_sq_assumed and summary.ik3_main_ka <= summary.main_breaker_icu_ka < summary.ik3_without_feeder_ka:
-        checks.add(
-            "ERC-013", "WARNING", "ERC", "IEC 60909-0", "-Q0",
-            Text("간선 굵기에 따라 단락전류가 커질 수 있음", f"간선을 {summary.feeder_sq_mm2:g} SQ로 보고 {summary.ik3_main_ka:g} kA로 계산했습니다. 실제 간선이 더 굵으면 최대 {summary.ik3_without_feeder_ka:g} kA까지 커져 주 차단기 Icu {summary.main_breaker_icu_ka} kA를 넘을 수 있습니다.", "프로젝트 설정에 실제 간선 굵기를 입력하세요."),
-            Text("The fault current depends on the incoming cable", f"The {summary.ik3_main_ka:g} kA are based on an incoming cable of {summary.feeder_sq_mm2:g} mm². With a larger cable it can reach {summary.ik3_without_feeder_ka:g} kA, above the Icu of the main breaker ({summary.main_breaker_icu_ka} kA).", "Enter the cross-section of the real incoming cable in the project settings."),
-        )
+    if summary.feeder_sq_assumed:
+        mains = [("-Q0", summary.main_breaker_icu_ka)]
+        mains += [(c.breaker_tag, c.breaker_icu_ka) for c in summary.supply_circuits if c.source_tag == "-Q0"]
+        mains += [(c.breaker_tag, c.breaker_icu_ka) for c in calcs if c.load_type in POWER_LOADS and c.source_tag == "-Q0"]
+        weak = [(tag, icu_ka) for tag, icu_ka in mains if summary.ik3_main_ka <= icu_ka < summary.ik3_without_feeder_ka]
+        if weak:
+            listed, lowest = _listed((tag for tag, _ in weak), 6), min(icu_ka for _, icu_ka in weak)
+            checks.add(
+                "ERC-013", "WARNING", "ERC", "IEC 60909-0", _listed((tag for tag, _ in weak), 4),
+                Text("간선 굵기에 따라 단락전류가 커질 수 있음", f"간선을 {summary.feeder_sq_mm2:g} SQ로 보고 {summary.ik3_main_ka:g} kA로 계산했습니다. 실제 간선이 더 굵으면 최대 {summary.ik3_without_feeder_ka:g} kA까지 커져 {listed}의 Icu(최소 {lowest:g} kA)를 넘을 수 있습니다.", "프로젝트 설정에 실제 간선 굵기를 입력하세요."),
+                Text("The fault current depends on the incoming cable", f"The {summary.ik3_main_ka:g} kA are based on an incoming cable of {summary.feeder_sq_mm2:g} mm². With a larger cable it can reach {summary.ik3_without_feeder_ka:g} kA, above the Icu of {listed} (lowest: {lowest:g} kA).", "Enter the cross-section of the real incoming cable in the project settings."),
+            )
+    for upstream in dict.fromkeys(b.upstream_tag for b in summary.selectivity_checks):
+        poor = [b for b in summary.selectivity_checks if b.upstream_tag == upstream and b.coordination_status == "NON_SELECTIVE"]
+        if poor:
+            tags, rating = _listed(f"{b.tag} ({b.downstream_rating_a:g} A)" for b in poor), poor[0].upstream_rating_a
+            checks.add(
+                "ERC-006", "WARNING", "ERC", "IEC 60364-5-53 §536", _listed((b.tag for b in poor), 4),
+                Text("상위·분기 차단기 선택성 부족", f"{upstream}({rating:g} A)의 정격이 분기 차단기의 1.6배보다 작습니다: {tags}. 분기 사고에 {upstream}도 함께 트립할 수 있습니다.", "차단기 정격이나 지연 트립을 조정하고 제조사 선택성 표를 확인하세요."),
+                Text("Poor selectivity", f"{upstream} ({rating:g} A) is less than 1.6 times as large as these branch breakers: {tags}. A branch fault may trip {upstream} as well.", "Adjust the ratings or the trip delay, and check the vendor's selectivity table."),
+            )
     for branch in summary.selectivity_checks:
         breaking(branch.tag, branch.downstream_part, branch.downstream_icu_ka, branch.ik3_branch_ka)
-        if branch.coordination_status == "NON_SELECTIVE":
-            checks.add(
-                "ERC-006", "WARNING", "ERC", "IEC 60364-5-53 §536", branch.tag,
-                Text("주·분기 차단기 선택성 부족", f"주 차단기 {branch.upstream_rating_a} A와 분기 {branch.downstream_rating_a} A의 정격비가 {branch.selectivity_ratio}입니다. 분기 사고에 주 차단기도 함께 트립할 수 있습니다.", "주 차단기 정격이나 지연 트립을 조정하고 제조사 선택성 표를 확인하세요."),
-                Text("Poor selectivity", f"The rating ratio between the main breaker ({branch.upstream_rating_a} A) and this branch ({branch.downstream_rating_a} A) is {branch.selectivity_ratio}. A branch fault may trip the main breaker as well.", "Adjust the main rating or its trip delay, and check the vendor's selectivity table."),
-            )
         if branch.ik1_end_a is not None and branch.ik1_end_a < MAGNETIC_TRIP * branch.downstream_rating_a:
-            trip = MAGNETIC_TRIP * branch.downstream_rating_a
+            trip = f"{MAGNETIC_TRIP * branch.downstream_rating_a:g}"
             checks.add(
                 "ERC-010", "WARNING", "SAFETY", "IEC 60364-4-41 §411.3.2 / IEC 60204-1 §18.2", branch.tag,
                 Text("지락 시 순시 차단이 보장되지 않음", f"부하 측 최소 지락전류 약 {branch.ik1_end_a:.0f} A가 차단기 순시 동작 추정값 {trip} A(10 × In)보다 작습니다.", "전선을 굵게 하거나 누전차단기를 적용하고, 실제 트립 곡선으로 차단 시간을 확인하세요."),
@@ -333,6 +371,11 @@ def _check_fault_level(checks: _Checks, project: Project, summary: PowerSummary,
     # Adiabatic check with a trip after 10 ms that does not limit the current, k = 115 (copper, PVC).
     area = {calc.tag: calc.wire_sq * calc.wire_parallel for calc in calcs}
     thin = [b.tag for b in summary.selectivity_checks if b.ik3_branch_ka * 1000.0 * math.sqrt(0.01) / 115.0 > area.get(b.tag, math.inf)]
+    fault_ka = {b.upstream_tag: b.ik3_branch_ka for b in summary.selectivity_checks}
+    thin += [
+        g.switch_tags[0] for g in summary.safety_groups
+        if fault_ka.get("-QT2" if g.source_tag == "-T1" else "-Q0", 0.0) * 1000.0 * math.sqrt(0.01) / 115.0 > g.wire_sq * g.wire_parallel
+    ]
     if thin:
         checks.add(
             "ERC-011", "INFO", "ERC", "IEC 60364-4-43 §434.5.2", _listed(thin, 4),
@@ -437,10 +480,13 @@ def _check_layout(checks: _Checks, issues: list[LayoutIssue]) -> None:
     for issue in issues:
         title_ko, title_en = titles[issue.code]
         overflow = issue.code == "LAY-004"
+        ko, en = "부하를 두 개 이상의 제어반으로 나누세요.", "Divide the loads between two or more panels."
+        if any(tag.startswith("-A1.") for tag in issue.targets):
+            ko, en = "PLC 랙은 한 면의 중판에 이어서 설치해야 합니다. I/O 일부를 원격 I/O로 옮기거나 제어반을 나누세요.", "A PLC rack has to stay on one mounting plate. Move some of the I/O to a remote station, or divide the panel."
         checks.add(
             issue.code, issue.severity, "DRC", "Mounting plate layout", ", ".join(issue.targets[:6]),
-            Text(title_ko, issue.message_ko, "부하를 두 개 이상의 제어반으로 나누세요." if overflow else "2D 배치도에서 위치를 옮기거나 자동 배치로 되돌리세요."),
-            Text(title_en, issue.message, "Divide the loads between two or more panels." if overflow else "Move the component in the 2D layout or restore the automatic layout."),
+            Text(title_ko, issue.message_ko, ko if overflow else "2D 배치도에서 위치를 옮기거나 자동 배치로 되돌리세요."),
+            Text(title_en, issue.message, en if overflow else "Move the component in the 2D layout or restore the automatic layout."),
         )
 
 

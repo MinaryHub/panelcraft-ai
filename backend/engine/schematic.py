@@ -7,7 +7,7 @@ import math
 import unicodedata
 
 from backend.catalog import SPD_BY_PHASES, icu_label, wire_label
-from backend.engine.calculator import POWER_LOADS, SECONDARY_V
+from backend.engine.calculator import POWER_LOADS, SECONDARY_BUSBAR, SECONDARY_V
 from backend.engine.devices import expand_tag, field_conductors
 from backend.engine.dxf import DxfDrawing
 from backend.models import (
@@ -16,6 +16,7 @@ from backend.models import (
     PlcModule,
     PowerSummary,
     Project,
+    SafetyGroup,
     SchematicSheet,
     SupplyCircuit,
     TerminalRow,
@@ -166,6 +167,13 @@ def _line_names(phases: int) -> list[str]:
     return ["L1", "L2", "L3"] if phases == 3 else ["L", "N"]
 
 
+def _contactors_label(tags: list[str]) -> str:
+    """``-K_S1``, ``-K_S1, -K_S2`` or, with the contactors of several safety circuits in series, ``-K_S1/2/5/6``."""
+    if len(tags) <= 2:
+        return ", ".join(tags)
+    return "/".join([tags[0], *(tag.rsplit("S", 1)[1] for tag in tags[1:])])
+
+
 def _joined_tags(tags: list[str]) -> str:
     """``-G1``, or ``-G1..G3`` for several devices."""
     return tags[0] if len(tags) == 1 else f"{tags[0]}..{tags[-1][1:]}"
@@ -245,7 +253,7 @@ def _power_sheet(summary: PowerSummary) -> list[str]:
     )
     groups: list[list[SupplyCircuit]] = []
     for circuit in summary.supply_circuits:
-        if circuit.device_tag == "-T1":
+        if circuit.device_tag in ("-T1", SECONDARY_BUSBAR):
             continue
         if groups and (groups[-1][0].name, groups[-1][0].source_tag) == (circuit.name, circuit.source_tag):
             groups[-1].append(circuit)
@@ -254,26 +262,28 @@ def _power_sheet(summary: PowerSummary) -> list[str]:
     secondary: list[tuple[str, float]] = []
     primary = next((c for c in summary.supply_circuits if c.device_tag == "-T1"), None)
     if primary:
-        parts += tap(272, mains if primary.phases == 3 else mains[:2], 396)
-        parts += [breaker_box(272, 396, [primary]), _line(272, 444, 272, 470, INK)]
+        parts += tap(272, mains if primary.phases == 3 else mains[:2], 392)
+        parts += [breaker_box(272, 392, [primary]), _line(272, 440, 272, 454, INK)]
         parts.append(
             _device(
                 "-T1", f"Step-down transformer {summary.transformer_part}, {summary.transformer_kva:g} kVA, {summary.system_voltage_v}/{SECONDARY_V} V",
-                _box(182, 470, 180, 92, BLUE, "#eff6ff"),
-                f'<circle cx="208" cy="506" r="14" fill="none" stroke="{BLUE}" stroke-width="1.6"/><circle cx="208" cy="526" r="14" fill="none" stroke="{BLUE}" stroke-width="1.6"/>',
-                _text(234, 494, f"-T1 {summary.transformer_kva:g} kVA", 11, BLUE, bold=True, width=122),
-                _text(234, 512, f"{summary.system_voltage_v}/{SECONDARY_V} V, {summary.transformer_phases}P", 9.5, width=122),
-                _text(234, 530, summary.transformer_part or "", 9, MUTED, width=122),
+                _box(182, 454, 180, 70, BLUE, "#eff6ff"),
+                f'<circle cx="208" cy="480" r="13" fill="none" stroke="{BLUE}" stroke-width="1.6"/><circle cx="208" cy="498" r="13" fill="none" stroke="{BLUE}" stroke-width="1.6"/>',
+                _text(234, 474, f"-T1 {summary.transformer_kva:g} kVA", 11, BLUE, bold=True, width=122),
+                _text(234, 491, f"{summary.system_voltage_v}/{SECONDARY_V} V, {summary.transformer_phases}P", 9.5, width=122),
+                _text(234, 508, summary.transformer_part or "", 9, MUTED, width=122),
             )
         )
+        behind = next(c for c in summary.supply_circuits if c.device_tag == SECONDARY_BUSBAR)
+        parts += [_line(272, 524, 272, 536, INK), breaker_box(272, 536, [behind])]
         names = _line_names(summary.transformer_phases)
         secondary = [(name, 372.0 + i * 12) for i, name in enumerate(names)]
         for i, (name, y) in enumerate(secondary):
             x = 370 + (len(names) - 1 - i) * 8  # the lines turn upwards without crossing each other
-            color = LINE_COLORS[name]
-            parts += [_line(362, 490 + i * 12, x, 490 + i * 12, color, 1.4), _line(x, 490 + i * 12, x, y, color, 1.4), _line(x, y, 1080, y, color, 1.4)]
+            color, y_out = LINE_COLORS[name], 548 + i * 12
+            parts += [_line(356, y_out, x, y_out, color, 1.4), _line(x, y_out, x, y, color, 1.4), _line(x, y, 1080, y, color, 1.4)]
         parts.append(_text(1086, 388, f"{SECONDARY_V} V", 9, MUTED))
-        parts.append(_text(182, 580, f"Other {SECONDARY_V} V loads: see SH-02", 9, MUTED))
+        parts.append(_text(188, 602, f"Other {SECONDARY_V} V loads: see SH-02", 9, MUTED))
 
     count = f"{summary.smps_count}× " if summary.smps_count > 1 else ""
     for index, circuits in enumerate(groups):
@@ -329,24 +339,32 @@ def _load_symbol(calc: LoadCalculationResult) -> tuple[str, str, str, str]:
 
 
 def _drives_sheet(chunk: list[LoadCalculationResult], summary: PowerSummary) -> list[str]:
-    """Up to four branch circuits; loads behind -T1 hang on their own busbar."""
-    buses = [("mains", 58, _line_names(summary.phases), f"{summary.system_voltage_v} V")]
-    if any(c.source_tag == "-T1" for c in chunk):
-        buses.append(("T1", 112, _line_names(summary.transformer_phases), f"-T1 {SECONDARY_V} V"))
+    """Up to four branch circuits. Loads behind -T1 or behind the safety contactors hang on busbars of their own."""
+    groups = {g.source_tag: g for g in summary.safety_groups}
+    wanted = {(c.source_tag, bool(c.safety_tags)) for c in chunk} or {("-Q0", False)}
+    buses = [key for key in (("-Q0", False), ("-Q0", True), ("-T1", False), ("-T1", True)) if key in wanted]
+    pitch = 15 if len(buses) <= 2 else 9
     parts: list[str] = []
-    bus_lines: dict[str, list[tuple[str, float]]] = {}
-    for key, top, names, label in buses:
-        bus_lines[key] = [(name, top + i * 15) for i, name in enumerate(names)]
-        parts.append(_text(1092, top + 4, label, 8.5, MUTED, anchor="end"))
+    bus_lines: dict[tuple[str, bool], list[tuple[str, float]]] = {}
+    top = 56.0
+    for key in buses:
+        source, switched = key
+        phases, volts = (summary.transformer_phases, SECONDARY_V) if source == "-T1" else (summary.phases, summary.system_voltage_v)
+        names = _line_names(phases)
+        bus_lines[key] = [(name, top + i * pitch) for i, name in enumerate(names)]
+        parts.append(_text(990, top + 4, f"{'-T1 ' if source == '-T1' else ''}{volts} V", 8.5, MUTED, width=126))
+        if switched:
+            parts.append(_text(990, top + 14, f"via {_contactors_label(groups[source].switch_tags)}", 8.5, MUTED, width=126))
         for name, y in bus_lines[key]:
-            parts += [_line(70, y, 1020, y, LINE_COLORS[name], 1.6), _text(50, y + 3, name, 8.5, LINE_COLORS[name], bold=True)]
+            parts += [_line(70, y, 982, y, LINE_COLORS[name], 1.6), _text(50, y + 3, name, 8.5, LINE_COLORS[name], bold=True)]
+        top += len(names) * pitch + pitch * 0.6
     if not chunk:
         return parts + [_text(580, 340, "No power loads", 14, "#64748b", anchor="middle")]
 
     column = 1020 / LOADS_PER_SHEET
     for index, calc in enumerate(chunk):
         cx = 65 + index * column + column / 2
-        taps = bus_lines["T1" if calc.source_tag == "-T1" else "mains"]
+        taps = bus_lines[calc.source_tag, bool(calc.safety_tags)]
         taps = taps if calc.phases == 3 else taps[:2]
         spread = [cx + (i - (len(taps) - 1) / 2) * 18 for i in range(len(taps))]
         for x, (name, y) in zip(spread, taps):
@@ -393,7 +411,7 @@ def _drives_sheet(chunk: list[LoadCalculationResult], summary: PowerSummary) -> 
     return parts
 
 
-def _safety_sheet(project: Project, calc: LoadCalculationResult | None) -> list[str]:
+def _safety_sheet(project: Project, calc: LoadCalculationResult | None, groups: list[SafetyGroup]) -> list[str]:
     parts = [
         _line(80, 95, 1080, 95, RED, 2), _text(46, 99, "+24 V", 9.5, RED, bold=True),
         _line(80, 565, 1080, 565, "#2563eb", 2), _text(46, 569, "0 V", 9.5, "#2563eb", bold=True),
@@ -407,7 +425,8 @@ def _safety_sheet(project: Project, calc: LoadCalculationResult | None) -> list[
     load = next(load for load in project.loads if load.id == calc.unit_id)
     level = load.safety_level or "PLd"
     contactors = expand_tag(calc.switch_tag or "")
-    channels = len(contactors)
+    channels = 1 if level == "PLc" else 2
+    group_of = {tag: group for group in groups for tag in group.switch_tags}
     loop_xs = [210, 270][:channels]
     parts.append(
         _device(
@@ -430,23 +449,79 @@ def _safety_sheet(project: Project, calc: LoadCalculationResult | None) -> list[
             _line(330, 440, 330, 565, "#2563eb", 1.8),
         )
     )
-    parts.append(_line(490, 350, 640 + (channels - 1) * 170, 350, RED, 1.8))
+    # One output of the relay for each channel: it switches one contactor of every supply.
+    first_x, step = 575, 140
+    for channel in range(channels):
+        y = 330 + channel * 26
+        members = [first_x + index * step for index in range(len(contactors)) if index % channels == channel]
+        parts += [_line(490, y, members[-1], y, RED, 1.8), _text(496, y - 5, f"OUT {channel + 1}", 8, MUTED)]
+        parts += [_line(x, y, x, 410, RED, 1.8) for x in members] + [_dot(x, y, RED) for x in members[:-1]]
     for index, tag in enumerate(contactors):
-        x = 640 + index * 170
+        x = first_x + index * step
+        group = group_of.get(tag)
+        part = group.contactor_part if group else calc.contactor_part or ""
+        use = f"{group.voltage_v} V motors and drives" if group else "main contacts free"
         parts.append(
             _device(
-                tag, f"Safety contactor {calc.contactor_part}, disconnects all motion loads",
-                _line(x, 350, x, 410, RED, 1.8), _box(x - 65, 410, 130, 72, BLUE, "#eff6ff"),
-                _text(x, 437, tag, 12, BLUE, bold=True, anchor="middle"), _text(x, 457, calc.contactor_part or "", 9, MUTED, anchor="middle", width=122),
+                tag, f"Safety contactor {part}, {use}",
+                _box(x - 64, 410, 128, 72, BLUE, "#eff6ff"),
+                _text(x, 432, tag, 12, BLUE, bold=True, anchor="middle"), _text(x, 450, part, 9, anchor="middle", width=122),
+                _text(x, 468, use, 8, MUTED, anchor="middle", width=124),
                 _line(x, 482, x, 565, "#2563eb", 1.8),
             )
         )
+    if groups:
+        parts.append(_text(first_x - 64, 590, "Main contacts: see the last page of SH-03", 9, MUTED))
     feedback = " + ".join(f"{tag} NC" for tag in contactors)
     parts += [
-        _box(560, 155, 330, 70, GREEN, "#f0fdf4"), _text(725, 181, "CONTACTOR FEEDBACK (EDM)", 11, "#047857", bold=True, anchor="middle"),
-        _text(725, 203, f"{feedback} + reset button to S34", 9.5, anchor="middle", width=320),
+        _box(560, 155, 440, 70, GREEN, "#f0fdf4"), _text(780, 181, "CONTACTOR FEEDBACK (EDM)", 11, "#047857", bold=True, anchor="middle"),
+        _text(780, 203, f"{feedback} + reset button to S34", 9.5, anchor="middle", width=430),
         f'<path d="M 560 190 L 430 190 L 430 290" fill="none" stroke="{GREEN}" stroke-width="1.5" stroke-dasharray="5,3"/>',
     ]
+    return parts
+
+
+def _main_contacts_sheet(summary: PowerSummary, calcs: list[LoadCalculationResult]) -> list[str]:
+    """Main contacts of the safety contactors between each supply and the breakers of its motors and drives."""
+    parts = [_text(64, 66, "MAIN CONTACTS OF THE SAFETY CONTACTORS", 12, bold=True)]
+    for index, group in enumerate(summary.safety_groups):
+        cx = 300 + index * 540
+        names = _line_names(group.phases)
+        xs = [cx + (i - (len(names) - 1) / 2) * 40 for i in range(len(names))]
+        behind_t1 = group.source_tag == "-T1"
+        ahead = next((c.breaker_tag for c in summary.supply_circuits if c.device_tag == SECONDARY_BUSBAR), "") if behind_t1 else "-Q0"
+        wire = f"{wire_label(group.wire_sq, group.wire_parallel)} ({group.wire_awg})"
+        fed = [c for c in calcs if c.safety_tags and c.source_tag == group.source_tag]
+        step = min(92.0, 290.0 / len(group.switch_tags))
+        height = min(52.0, step - 14)
+        y_out = 134 + step * len(group.switch_tags)
+        parts += [
+            _text(cx, 92, f"{group.voltage_v} V busbar behind {ahead}", 10.5, bold=True, anchor="middle"),
+            _text(cx, 108, f"{group.current_a:g} A, {wire}", 9.5, MUTED, anchor="middle"),
+        ]
+        for i, (name, x) in enumerate(zip(names, xs)):
+            color, y_bus = LINE_COLORS[name], y_out + 12 + i * 12
+            parts += [_text(x + 5, 128, name, 8.5, color, bold=True), _line(x, 116, x, y_bus, color, 1.8), _dot(x, y_bus, color)]
+            parts += [_line(cx - 200, y_bus, cx + 200, y_bus, color, 1.8), _text(cx + 206, y_bus + 3, name, 8.5, color, bold=True)]
+        for number, tag in enumerate(group.switch_tags):
+            y = 134 + number * step
+            parts.append(
+                _device(
+                    tag, f"Safety contactor {group.contactor_part}, {group.contactor_rating_a:g} A, main contacts, {wire}",
+                    _box(cx - 78, y, 156, height, BLUE, "#eff6ff"),
+                    *(
+                        part for name, x in zip(names, xs)
+                        for part in (_line(x, y, x, y + height * 0.3, LINE_COLORS[name], 1.8), _line(x - 9, y + height * 0.3, x, y + height * 0.72, INK, 1.8), _line(x, y + height * 0.72, x, y + height, LINE_COLORS[name], 1.8))
+                    ),
+                    _text(cx + 88, y + height / 2 - 2, tag, 11.5, BLUE, bold=True), _text(cx + 88, y + height / 2 + 12, group.contactor_part, 9, MUTED, width=170),
+                )
+            )
+        shown = [f"{c.breaker_tag}  {c.tag}" for c in fed]
+        rows = 7
+        if len(shown) > rows * 2:
+            shown = [*shown[:rows * 2 - 1], f"+ {len(shown) - rows * 2 + 1} more, see SH-02"]
+        parts.append(_text(cx - 200, y_out + 56, "To the breakers of:", 9, MUTED))
+        parts += [_text(cx - 200 + (i // rows) * 205, y_out + 72 + (i % rows) * 15, text, 9, width=200) for i, text in enumerate(shown)]
     return parts
 
 
@@ -496,12 +571,15 @@ def synthesize_schematics(
     outputs = [c for c in channels if c.io_type in ("DO", "AO")]
     plc_pages = math.ceil(max(len(inputs), len(outputs)) / CHANNELS_PER_SHEET)
 
-    frame = _Frame(project, tenant_name, 1 + len(power_pages) + len(safety) + plc_pages)
+    safety_pages = len(safety) + bool(summary.safety_groups)
+    frame = _Frame(project, tenant_name, 1 + len(power_pages) + safety_pages + plc_pages)
     frame.add("SH-01", "Main Power Distribution", _power_sheet(summary))
     for i, chunk in enumerate(power_pages):
         frame.add(_paged("SH-02", i, len(power_pages)), f"Power Circuits ({i + 1}/{len(power_pages)})", _drives_sheet(chunk, summary))
     for i, calc in enumerate(safety):
-        frame.add(_paged("SH-03", i, len(safety)), "Safety Circuit", _safety_sheet(project, calc))
+        frame.add(_paged("SH-03", i, safety_pages), "Safety Circuit", _safety_sheet(project, calc, summary.safety_groups))
+    if summary.safety_groups:
+        frame.add(_paged("SH-03", len(safety), safety_pages), "Safety Contactors", _main_contacts_sheet(summary, calcs))
     for i in range(plc_pages):
         page = slice(i * CHANNELS_PER_SHEET, (i + 1) * CHANNELS_PER_SHEET)
         frame.add(_paged("SH-04", i, plc_pages), f"PLC I/O Wiring ({i + 1}/{plc_pages})", _plc_sheet(modules, inputs[page], outputs[page]))
@@ -533,8 +611,10 @@ def export_dxf(project: Project, summary: PowerSummary, calcs: list[LoadCalculat
         for index, calc in enumerate(chunk):
             x = left + 60.0 + index * 72.0
             dxf.line(x, 245, x, 215)
-            if calc.source_tag == "-T1":
-                dxf.text(x + 2, 228, f"via -T1 {SECONDARY_V} V", 2.4)
+            path = [f"-T1 {SECONDARY_V} V"] if calc.source_tag == "-T1" else []
+            path += [_contactors_label(calc.safety_tags)] if calc.safety_tags else []
+            for line, text in enumerate(path):
+                dxf.text(x + 2, 236 - line * 5, f"via {text}", 2.4)
             dxf.rect(x - 30, 192, 60, 23)
             dxf.text(x - 28, 207, calc.breaker_tag, 2.8)
             dxf.text(x - 28, 197, f"{calc.breaker_rating_a}A {calc.breaker_part}"[:34], 2.0)

@@ -329,6 +329,8 @@ textarea.input { resize: vertical; }
 .table-tall { max-height: 560px; overflow-y: auto; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .data-table th, .data-table td { padding: 7px 10px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
+.data-table td { word-break: keep-all; }
+.device-tag { white-space: nowrap; }
 .data-table thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-subtle); font-size: 12px; font-weight: 700; color: var(--ink-secondary); white-space: nowrap; }
 .data-table tbody tr:hover { background: var(--bg-subtle); }
 .data-table .num { text-align: right; font-family: var(--font-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }

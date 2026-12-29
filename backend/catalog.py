@@ -19,7 +19,7 @@ back to the largest part, because an undersized breaker or cable would look like
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 
@@ -27,9 +27,9 @@ from typing import Optional
 class BreakerSpec:
     vendor: str
     part_number: str
-    rated_a: int
+    rated_a: int | float
     poles: int
-    icu_ka: int
+    icu_ka: int | float
     spec: str
     price_krw: int
     lead_days: int
@@ -47,7 +47,7 @@ class BreakerSpec:
 class ContactorSpec:
     vendor: str
     part_number: str
-    rated_a: int
+    rated_a: int | float
     coil_v: str
     spec: str
     price_krw: int
@@ -69,6 +69,15 @@ class DriveSpec:
     verified: bool = True
     phases: tuple[int, ...] = (3,)
     """Supplies the drive can be connected to."""
+    input_a: dict[int, float] = field(default_factory=dict)
+    """Supply phases -> rated input current without a reactor, as stated by the maker."""
+    input_v: int = 0
+    """Supply voltage that belongs to ``input_a``."""
+
+    def input_current_a(self, phases: int, supply_v: float) -> float | None:
+        """Rated input current; at a lower supply voltage the same power takes more. None when the maker does not state it."""
+        stated = self.input_a.get(phases)
+        return stated * max(1.0, self.input_v / supply_v) if stated else None
 
 
 @dataclass(frozen=True)
@@ -158,8 +167,11 @@ SQ_TO_AWG: dict[float, str] = {
 
 
 def sq_to_awg(sq: float) -> str:
-    """AWG size taken for this cross-section: the usual equivalent, and from 50 mm2 upwards never a smaller one."""
-    return SQ_TO_AWG[sq]
+    """AWG size taken for this cross-section: the usual equivalent, and from 50 mm2 upwards never a smaller one.
+
+    An existing cable can have a size between the listed ones, which counts as the next smaller one.
+    """
+    return SQ_TO_AWG[max((size for size in SQ_TO_AWG if size <= sq), default=0.75)]
 
 
 # Smallest power conductor in mm2: IEC 60204-1 Table 5, KEC 231.3.1, UL 508A field wiring 14 AWG.
@@ -342,6 +354,9 @@ CONTACTORS: dict[str, list[ContactorSpec]] = {
     ],
 }
 
+# Omron has no larger contactor with a 24 V DC coil. As with the breakers, LS Electric ones follow, named as such.
+CONTACTORS["Omron"] += [c for c in CONTACTORS["LS Electric"] if c.rated_a > 40]
+
 
 # Coil power at 24 V DC in W: (pull-in, holding), from the makers' data sheets. LS states 110 V DC and calls the other
 # voltages similar; Mitsubishi states 100 V DC and has the current calculated from the same power.
@@ -390,6 +405,9 @@ class _DriveSeries:
     phases: tuple[int, ...]
     voltage_v: tuple[int, int]
     parts: dict[float, str]
+    input_v: int = 0
+    input_a: dict[int, dict[float, float]] = field(default_factory=dict)
+    """Supply phases -> motor power -> rated input current without a reactor at ``input_v``."""
 
 
 def _numbered(pattern: str, codes: dict[float, str]) -> dict[float, str]:
@@ -400,30 +418,40 @@ def _numbered(pattern: str, codes: dict[float, str]) -> dict[float, str]:
 _V400 = (380, 480)
 _V200 = (200, 240)
 
-# Motor power in kW for 150 % overload during 1 min (heavy duty / constant torque).
+
+def _inputs(phases: int, powers: str, currents: str) -> dict[int, dict[float, float]]:
+    """One row of a data sheet: motor powers in kW and the input currents below them."""
+    return {phases: dict(zip(map(float, powers.split()), map(float, currents.split()), strict=True))}
+
+
+# Motor power in kW for 150 % overload during 1 min (heavy duty / constant torque). The input currents are the ones without
+# a reactor: G100, FR-E800 and FRENIC-Ace at the voltage of their capacity rating, ATV320 at the lowest supply voltage,
+# ACS380 at 480 and 230 V. They are far above the motor current, because a rectifier draws short pulses.
 _INVERTERS: dict[str, tuple[_DriveSeries, ...]] = {
     "LS Electric": (
         _DriveSeries("G100", (3,), _V400, _numbered("LSLV{}G100-4EOFN", {
             0.4: "0004", 0.75: "0008", 1.5: "0015", 2.2: "0022", 4.0: "0040", 5.5: "0055", 7.5: "0075", 11.0: "0110", 15.0: "0150",
             18.5: "0185", 22.0: "0220",
-        })),
+        }), 440, _inputs(3, "0.4 0.75 1.5 2.2 4 5.5 7.5 11 15 18.5 22", "1.1 2.4 4.2 5.9 9.8 12.9 17.5 27.2 35.3 44.5 51.9")),
         _DriveSeries("G100", (3,), _V200, _numbered("LSLV{}G100-2EONN", {
             0.4: "0004", 0.75: "0008", 1.5: "0015", 2.2: "0022", 4.0: "0040", 5.5: "0055", 7.5: "0075", 11.0: "0110", 15.0: "0150",
             18.5: "0185", 22.0: "0220",
-        })),
+        }), 230, _inputs(3, "0.4 0.75 1.5 2.2 4 5.5 7.5 11 15 18.5 22", "2.2 4.9 8.4 11.8 18.5 25.8 34.9 53.2 68.4 85.5 101.6")),
     ),
     "Schneider Electric": (
         _DriveSeries("Altivar 320", (3,), _V400, {
             0.37: "ATV320U04N4C", 0.75: "ATV320U07N4C", 1.5: "ATV320U15N4C", 2.2: "ATV320U22N4C", 4.0: "ATV320U40N4C",
             5.5: "ATV320U55N4B", 7.5: "ATV320U75N4B", 11.0: "ATV320D11N4B", 15.0: "ATV320D15N4B",
-        }),
+        }, 380, _inputs(3, "0.37 0.75 1.5 2.2 4 5.5 7.5 11 15", "2.1 3.6 6.5 8.7 13.7 20.7 26.5 36.6 47.3")),
         _DriveSeries("Altivar 320", (3,), _V200, _numbered("ATV320{}M3C", {
             0.18: "U02", 0.37: "U04", 0.55: "U06", 0.75: "U07", 1.1: "U11", 1.5: "U15", 2.2: "U22", 3.0: "U30", 4.0: "U40",
             5.5: "U55", 7.5: "U75", 11.0: "D11", 15.0: "D15",
-        })),
+        }), 200, _inputs(
+            3, "0.18 0.37 0.55 0.75 1.1 1.5 2.2 3 4 5.5 7.5 11 15", "2.0 3.6 4.9 6.3 8.6 11.1 14.9 18.7 23.8 35.4 45.3 60.9 79.7",
+        )),
         _DriveSeries("Altivar 320", (1,), _V200, _numbered("ATV320{}M2C", {
             0.18: "U02", 0.37: "U04", 0.55: "U06", 0.75: "U07", 1.1: "U11", 1.5: "U15", 2.2: "U22",
-        })),
+        }), 200, _inputs(1, "0.55 0.75 1.1 1.5 2.2", "7.9 10.1 13.6 17.6 23.9")),
     ),
     # G120C order numbers with PROFINET (last letter F), V20 without line filter. No 3-phase 200 V type is listed here,
     # and the 1.1 kW V20 is left out: its present order number could not be confirmed.
@@ -441,49 +469,60 @@ _INVERTERS: dict[str, tuple[_DriveSeries, ...]] = {
     "Mitsubishi Electric": (
         _DriveSeries("FREQROL-E800", (3,), _V400, {
             kw: f"FR-E840-{kw:g}K-1" for kw in (0.4, 0.75, 1.5, 2.2, 3.7, 5.5, 7.5, 11.0, 15.0, 18.5, 22.0)
-        }),
+        }, 440, _inputs(3, "0.4 0.75 1.5 2.2 3.7 5.5 7.5 11 15 18.5 22", "2.7 4.4 6.7 9.5 14.1 17.8 24.7 32.1 41 50.8 57.3")),
         _DriveSeries("FREQROL-E800", (3,), _V200, {
             kw: f"FR-E820-{kw:g}K-1" for kw in (0.1, 0.2, 0.4, 0.75, 1.5, 2.2, 3.7, 5.5, 7.5, 11.0, 15.0, 18.5, 22.0)
-        }),
-        _DriveSeries("FREQROL-E800", (1,), _V200, {kw: f"FR-E820S-{kw:g}K-1" for kw in (0.1, 0.2, 0.4, 0.75, 1.5, 2.2)}),
+        }, 230, _inputs(
+            3, "0.1 0.2 0.4 0.75 1.5 2.2 3.7 5.5 7.5 11 15 18.5 22", "1.4 2.3 4.5 7 10.7 15 23.1 30.5 41 63.6 79.9 99 114.3",
+        )),
+        _DriveSeries(
+            "FREQROL-E800", (1,), _V200, {kw: f"FR-E820S-{kw:g}K-1" for kw in (0.1, 0.2, 0.4, 0.75, 1.5, 2.2)},
+            230, _inputs(1, "0.1 0.2 0.4 0.75 1.5 2.2", "2.3 4.1 7.9 11.2 17.9 25"),
+        ),
     ),
     "ABB": (
         _DriveSeries("ACS380", (3,), _V400, _numbered("ACS380-040S-{}-4", {
             0.37: "01A8", 0.55: "02A6", 0.75: "03A3", 1.1: "04A0", 1.5: "05A6", 2.2: "07A2", 3.0: "09A4", 4.0: "12A6",
             5.5: "17A0", 7.5: "25A0", 11.0: "032A", 15.0: "038A", 18.5: "045A", 22.0: "050A",
-        })),
+        }), 480, _inputs(
+            3, "0.37 0.55 0.75 1.1 1.5 2.2 3 4 5.5 7.5 11 15 18.5 22", "1.8 2.6 3.4 4.8 5.4 6.4 7.7 12.2 17.6 22.4 29.5 35.5 42.3 48",
+        )),
         _DriveSeries("ACS380", (3,), _V200, _numbered("ACS380-040S-{}-2", {
             0.25: "02A4", 0.37: "03A7", 0.55: "04A8", 0.75: "06A9", 1.1: "07A8", 1.5: "09A8", 2.2: "12A2", 3.0: "17A5", 3.7: "25A0",
             5.5: "032A", 7.5: "048A", 11.0: "055A",
-        })),
+        }), 230, _inputs(
+            3, "0.25 0.37 0.55 0.75 1.1 1.5 2.2 3 3.7 5.5 7.5 11", "2.7 3.6 5.6 7.2 10.4 11.7 14.7 17.1 24.6 34 36 52.3",
+        )),
         _DriveSeries("ACS380", (1,), _V200, _numbered("ACS380-040S-{}-1", {
             0.25: "02A4", 0.37: "03A7", 0.55: "04A8", 0.75: "06A9", 1.1: "07A8", 1.5: "09A8", 2.2: "12A2",
-        })),
+        }), 230, _inputs(1, "0.25 0.37 0.55 0.75 1.1 1.5 2.2", "3.8 5 7.8 10.1 14.5 16.4 20.6")),
     ),
     "Fuji Electric": (
         _DriveSeries("FRENIC-Ace", (3,), _V400, _numbered("FRN{}E2S-4GA", {
             0.4: "0002", 0.75: "0004", 1.5: "0006", 2.2: "0007", 3.7: "0012", 5.5: "0022", 7.5: "0029", 11.0: "0037", 15.0: "0044",
             18.5: "0059", 22.0: "0072",
-        })),
+        }), 400, _inputs(3, "0.4 0.75 1.5 2.2 3.7 5.5 7.5 11 15 18.5 22", "1.7 3.1 5.9 8.2 13 17.3 23.2 33 43.8 52.3 60.6")),
         _DriveSeries("FRENIC-Ace", (3,), _V200, _numbered("FRN{}E2S-2GA", {
             0.1: "0001", 0.2: "0002", 0.4: "0004", 0.75: "0006", 1.5: "0010", 2.2: "0012", 3.7: "0020", 5.5: "0030", 7.5: "0040",
             11.0: "0056", 15.0: "0069", 18.5: "0088", 22.0: "0115",
-        })),
+        }), 200, _inputs(
+            3, "0.1 0.2 0.4 0.75 1.5 2.2 3.7 5.5 7.5 11 15 18.5 22", "1.1 1.8 3.1 5.3 9.5 13.2 22.2 31.5 42.7 60.7 80 97 112",
+        )),
         _DriveSeries("FRENIC-Ace", (1,), _V200, _numbered("FRN{}E2S-7GA", {
             0.1: "0001", 0.2: "0002", 0.4: "0003", 0.75: "0005", 1.5: "0008", 2.2: "0011",
-        })),
+        }), 200, _inputs(1, "0.1 0.2 0.4 0.75 1.5 2.2", "1.8 3.3 5.4 9.7 16.4 24.8")),
     ),
     "Omron": (
         _DriveSeries("MX2", (3,), _V400, _numbered("3G3MX2-A4{}-EV2", {
             0.4: "004", 0.75: "007", 1.5: "015", 2.2: "022", 3.0: "030", 4.0: "040", 5.5: "055", 7.5: "075", 11.0: "110", 15.0: "150",
-        })),
+        }), 400, _inputs(3, "0.4 0.75 1.5 2.2 3 4 5.5 7.5 11 15", "1.8 3.6 5.2 6.5 7.7 11 16.9 18.8 29.4 35.9")),
         _DriveSeries("MX2", (3,), _V200, _numbered("3G3MX2-A2{}-EV2", {
             0.1: "001", 0.2: "002", 0.4: "004", 0.75: "007", 1.5: "015", 2.2: "022", 3.7: "037", 5.5: "055", 7.5: "075", 11.0: "110",
             15.0: "150",
-        })),
+        }), 200, _inputs(3, "0.1 0.2 0.4 0.75 1.5 2.2 3.7 5.5 7.5 11 15", "1 1.6 3.3 6 9 12.7 20.5 30.8 39.6 57.1 62.6")),
         _DriveSeries("MX2", (1,), _V200, _numbered("3G3MX2-AB{}-EV2", {
             0.1: "001", 0.2: "002", 0.4: "004", 0.75: "007", 1.5: "015", 2.2: "022",
-        })),
+        }), 200, _inputs(1, "0.1 0.2 0.4 0.75 1.5 2.2", "1.3 3 6.3 11.5 16.8 22")),
     ),
 }
 
@@ -496,7 +535,7 @@ _SERVO_DRIVES: dict[str, _DriveSeries] = {
     "Siemens": _DriveSeries("SINAMICS V90, PROFINET", (1, 3), _V200, {
         0.1: "6SL3210-5FB10-1UF2", 0.2: "6SL3210-5FB10-2UF2", 0.4: "6SL3210-5FB10-4UF1", 0.75: "6SL3210-5FB10-8UF0",
         1.0: "6SL3210-5FB11-0UF1", 1.5: "6SL3210-5FB11-5UF0", 2.0: "6SL3210-5FB12-0UF0",
-    }),
+    }, 200, {**_inputs(3, "0.1 0.2 0.4 0.75 1 1.5 2", "1.5 1.8 3 5 7 11 12"), **_inputs(1, "0.1 0.2 0.4 0.75", "2.5 3 5 10.4")}),
     "Mitsubishi Electric": _DriveSeries("MELSERVO-J5, CC-Link IE TSN", (1, 3), _V200, _numbered("MR-J5-{}G", {
         0.1: "10", 0.2: "20", 0.4: "40", 0.6: "60", 0.75: "70", 1.0: "100", 2.0: "200", 3.5: "350", 5.0: "500", 7.0: "700",
     })),
@@ -527,6 +566,7 @@ def _make_drives() -> dict[str, list[DriveSpec]]:
                 DriveSpec(
                     vendor, part, kind, kw, series.voltage_v, f"{series.name} {name} {supply} {kw:g}kW",
                     int((base + kw * per_kw) * factor), days, phases=series.phases,
+                    input_a={phases: by_kw[kw] for phases, by_kw in series.input_a.items() if kw in by_kw}, input_v=series.input_v,
                 )
                 for kw, part in series.parts.items()
             ]
@@ -534,6 +574,20 @@ def _make_drives() -> dict[str, list[DriveSpec]]:
 
 
 DRIVES = _make_drives()
+
+
+def typical_drive_input_a(kind: str, kw: float, supply_v: float, phases: int) -> float | None:
+    """Input current to expect of a drive whose maker does not state it: the highest one the other makers state for this power."""
+    highest = 0.0
+    for drives in DRIVES.values():
+        known = [
+            (d.rated_kw, d.input_current_a(phases, supply_v) or 0.0)
+            for d in drives if d.drive_kind == kind and phases in d.input_a and voltage_matches(int(supply_v), d.voltage_v)
+        ]
+        if known:
+            rated_kw, current_a = min((row for row in known if row[0] >= kw), default=max(known))
+            highest = max(highest, current_a * max(1.0, kw / rated_kw))
+    return highest or None
 
 
 SMPS_LIST: list[SmpsSpec] = [
@@ -639,7 +693,14 @@ ENCLOSURES: list[EnclosureSpec] = [
     EnclosureSpec("AX 1281.000", 800, 1200, 400, "wall-mounted", 620000, "IP66"),
     EnclosureSpec("VX 8005.000", 1000, 2000, 500, "free-standing, 1 door", 1280000),
     EnclosureSpec("VX 8206.000", 1200, 2000, 600, "free-standing, 2 doors", 1650000, doors=2),
-    *(EnclosureSpec("VX 8806.000", 800 * bays, 2000, 600, f"{bays} bayed sections, 800 mm each", 1175000, bays=bays) for bays in (2, 3, 4, 5, 6)),
+    # Rows of 800 mm bays up to 4.8 m, and rows of 1200 mm bays for devices such as a long PLC rack that need a wide plate
+    *sorted(
+        [
+            *(EnclosureSpec("VX 8806.000", 800 * bays, 2000, 600, f"{bays} bayed sections, 800 mm each", 1175000, bays=bays) for bays in (2, 3, 4, 5, 6)),
+            *(EnclosureSpec("VX 8206.000", 1200 * bays, 2000, 600, f"{bays} bayed sections, 1200 mm each", 1650000, bays=bays, doors=2) for bays in (2, 3, 4)),
+        ],
+        key=lambda e: e.width,
+    ),
 ]
 # VX enclosures are sold without side panels; one set covers both ends of a row. Every joint needs a baying kit.
 SIDE_PANELS = {500: "VX 8105.245", 600: "VX 8106.245"}
@@ -748,6 +809,22 @@ def select_wire(
             if ampacity >= required_ampacity_a and drop <= max_drop_pct:
                 return WireChoice(sq, parallel, round(ampacity, 1), drop)
     return None
+
+
+def existing_cable(
+    area_mm2: float, load_current_a: float, voltage_v: int, phases: int, length_m: float, ambient_temp_c: float, power_factor: float,
+) -> WireChoice:
+    """Permissible current and voltage drop of a cable that is already there, given by its cross-section per phase.
+
+    One conductor per phase is assumed up to the largest listed size. Sizes in between count as the next smaller one.
+    """
+    largest = WIRE_AMPACITY_TABLE[-1][0]
+    parallel = math.ceil(area_mm2 / largest)
+    sq = area_mm2 / parallel
+    base_a = next((amps for size, amps in reversed(WIRE_AMPACITY_TABLE) if size <= sq), 0.0)
+    ampacity = base_a * temperature_correction(ambient_temp_c) * GROUPING_FACTOR * parallel
+    drop = voltage_drop_pct(sq, load_current_a / parallel, voltage_v, phases, length_m, power_factor)
+    return WireChoice(round(sq, 2), parallel, round(ampacity, 1), drop)
 
 
 # Schaffner FN 3258 three-phase filters: rated current -> order number.

@@ -123,7 +123,7 @@ def circuit_table(design: ComputedDesign) -> Table:
     ]
     rows: list[list[Any]] = [
         [
-            c.tag, c.name, c.iec_device_tag, c.source_tag, c.voltage_v, c.phases, c.rated_current_a, c.breaker_part, c.breaker_rating_a,
+            c.tag, c.name, c.iec_device_tag, c.source_tag + (f" via {', '.join(c.safety_tags)}" if c.safety_tags else ""), c.voltage_v, c.phases, c.rated_current_a, c.breaker_part, c.breaker_rating_a,
             c.breaker_icu_ka or "unknown", c.drive_part or c.contactor_part or "", wire_label(c.wire_sq, c.wire_parallel),
             c.wire_awg, c.wire_ampacity_a, c.voltage_drop_pct, c.heat_loss_w, c.formula_trace,
         ]
@@ -135,6 +135,14 @@ def circuit_table(design: ComputedDesign) -> Table:
             s.breaker_icu_ka or "unknown", "", wire_label(s.wire_sq, s.wire_parallel), s.wire_awg, "", "", "", "",
         ]
         for s in design.power_summary.supply_circuits
+    ]
+    name = _wording(design)("안전 접촉기 주접점", "Main contacts of the safety contactors")
+    rows += [
+        [
+            ", ".join(g.switch_tags), name, ", ".join(g.switch_tags), g.source_tag, g.voltage_v, g.phases, g.current_a, "", "", "",
+            g.contactor_part, wire_label(g.wire_sq, g.wire_parallel), g.wire_awg, "", "", "", "",
+        ]
+        for g in design.power_summary.safety_groups
     ]
     return header, rows
 
@@ -277,12 +285,18 @@ def export_eplan_aml(design: ComputedDesign) -> str:
         ]
         attributes += [(key, part, "") for key, part in (("DrivePartNumber", c.drive_part), ("ContactorPartNumber", c.contactor_part)) if part]
         attributes += [("SuppliedFrom", c.source_tag, "")] + ([("InterposingRelay", c.relay_tag, "")] if c.relay_tag else [])
+        attributes += [("SafetyContactors", ", ".join(c.safety_tags), "")] if c.safety_tags else []
         aml.element(circuits, c.tag, attributes)
     for sc in s.supply_circuits:
         aml.element(circuits, sc.device_tag, [
             ("Description", sc.name, ""), ("SuppliedFrom", sc.source_tag, ""), ("RatedCurrent", sc.current_a, "A"),
             ("WireCrossSection", sc.wire_sq, "mm2"), ("ParallelConductors", sc.wire_parallel, ""),
             ("BreakerTag", sc.breaker_tag, ""), ("BreakerPartNumber", sc.breaker_part, ""),
+        ])
+    for group in s.safety_groups:
+        aml.element(circuits, ", ".join(group.switch_tags), [
+            ("Description", "Main contacts of the safety contactors", ""), ("SuppliedFrom", group.source_tag, ""), ("RatedCurrent", group.current_a, "A"),
+            ("WireCrossSection", group.wire_sq, "mm2"), ("ParallelConductors", group.wire_parallel, ""), ("ContactorPartNumber", group.contactor_part, ""),
         ])
 
     rack = aml.element(panel, f"PLC_Rack_{p.settings.plc_vendor}", [("PLCVendor", p.settings.plc_vendor, "")])
@@ -407,6 +421,10 @@ def export_fat_checklist_md(design: ComputedDesign) -> str:
         say(f"- [ ] 비상정지 동작 시 안전 릴레이 `{c.iec_device_tag}`와 접촉기 `{c.switch_tag}` 차단 및 자동 재기동 방지 확인 ({_md(c.name)})",
             f"- [ ] Emergency stop opens the safety relay `{c.iec_device_tag}` and the contactors `{c.switch_tag}`, without automatic restart ({_md(c.name)})")
         for c in safety
+    ] + [
+        say(f"- [ ] 비상정지 후 `{', '.join(g.switch_tags)}` 뒤쪽 모터·드라이브 차단기 입력이 무전압인지 확인 ({g.voltage_v} V)",
+            f"- [ ] After an emergency stop, no voltage at the breakers of the motors and drives behind `{', '.join(g.switch_tags)}` ({g.voltage_v} V)")
+        for g in s.safety_groups
     ] or [say("- [ ] **설계에 비상정지 회로가 없습니다. 전원 투입 전에 추가하세요.**",
               "- [ ] **The design has no emergency stop circuit. Add one before switching on.**")]
     if s.unresolved_parts:
@@ -462,7 +480,9 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
     """Printable engineering report. ``photos`` belong to the lines of the bill of materials."""
     p, s, say = design.project, design.power_summary, _wording(design)
     thermal = s.thermal_analysis
-    main_wire = f"{wire_label(s.main_wire_sq, s.main_wire_parallel)} ({s.main_wire_awg})"
+    main_wire = f"{wire_label(s.main_wire_sq, s.main_wire_parallel)} ({s.main_wire_awg}), Iz {s.main_wire_ampacity_a:g} A, dU {s.main_wire_voltage_drop_pct:g} %"
+    if not s.feeder_sq_assumed:
+        main_wire += say(", 기존 케이블", ", existing cable")
     facts: list[tuple[str, Any]] = [
         (say("조직", "Organization"), design.tenant_name), (say("프로젝트", "Project"), f"{p.id} {p.name}"), (say("고객사", "Client"), p.client),
         (say("적용 규격", "Standard"), p.settings.standard_profile), (say("주전원", "Supply"), p.settings.power_system.replace("_", " ")),
@@ -496,8 +516,12 @@ def export_engineering_dossier_html(design: ComputedDesign, photos: Optional[Map
         (c.device_tag, c.name, c.source_tag, f"{c.voltage_v} V, {c.phases}P", f"{c.current_a:g} A", f"{wire_label(c.wire_sq, c.wire_parallel)} ({c.wire_awg})",
          f"{c.breaker_tag} {c.breaker_part}, {c.breaker_rating_a} A")
         for c in s.supply_circuits
+    ] + [
+        (", ".join(g.switch_tags), say("안전 접촉기 주접점", "Main contacts of the safety contactors"), g.source_tag, f"{g.voltage_v} V, {g.phases}P",
+         f"{g.current_a:g} A", f"{wire_label(g.wire_sq, g.wire_parallel)} ({g.wire_awg})", g.contactor_part)
+        for g in s.safety_groups
     ]
-    supply_header = [say("기기", "Device"), say("용도", "Purpose"), say("전원", "Supplied from"), say("전압", "Voltage"), "In", say("전선", "Wire"), say("차단기", "Breaker")]
+    supply_header = [say("기기", "Device"), say("용도", "Purpose"), say("전원", "Supplied from"), say("전압", "Voltage"), "In", say("전선", "Wire"), say("차단기 / 접촉기", "Breaker / contactor")]
     bom: list[tuple[Any, ...]] = [(b.line_no, b.category, b.part_number, b.manufacturer, b.spec, b.lifecycle_status, b.quantity, f"{b.total_price_krw:,}") for b in design.bom]
     bom_header = [
         "#", say("분류", "Category"), say("품번", "Part number"), say("제조사", "Manufacturer"), say("사양", "Specification"),
