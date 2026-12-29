@@ -43,18 +43,18 @@ function enableMoving(svg, inspector) {
   const snap = (value, max) => Math.min(max, Math.max(0, Math.round(value / GRID_MM) * GRID_MM));
 
   on(svg, "pointerdown", ".layout-comp", (el, evt) => {
-    if (evt.button !== 0) return;
+    if (evt.button !== 0 || drag) return; // a second finger does not take over
     evt.preventDefault();
     el.setPointerCapture(evt.pointerId);
     const x = Number(el.dataset.xMm);
     const y = Number(el.dataset.yMm);
     drag = {
-      el, start: toDrawing(evt), fromX: x, fromY: y, x, y,
+      el, pointer: evt.pointerId, start: toDrawing(evt), fromX: x, fromY: y, x, y,
       ...limits(el),
     };
   });
   svg.addEventListener("pointermove", (evt) => {
-    if (!drag) return;
+    if (drag?.pointer !== evt.pointerId) return;
     const point = toDrawing(evt);
     drag.x = snap(drag.fromX + (point.x - drag.start.x) / plate.scale, drag.maxX);
     drag.y = snap(drag.fromY + (point.y - drag.start.y) / plate.scale, drag.maxY);
@@ -66,10 +66,10 @@ function enableMoving(svg, inspector) {
     if (drag) place(drag.el, drag.fromX, drag.fromY);
     drag = null;
   };
-  svg.addEventListener("pointercancel", cancel);
+  svg.addEventListener("pointercancel", (evt) => drag?.pointer === evt.pointerId && cancel());
   svg.addEventListener("keydown", (evt) => evt.key === "Escape" && cancel());
-  svg.addEventListener("pointerup", () => {
-    if (!drag) return;
+  svg.addEventListener("pointerup", (evt) => {
+    if (drag?.pointer !== evt.pointerId) return;
     const { el, x, y, fromX, fromY } = drag;
     drag = null;
     el.focus({ preventScroll: true });

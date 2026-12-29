@@ -170,12 +170,13 @@ describe("interface", { concurrency: 3 }, () => {
     const { page, url, saved, check } = await open(t);
     const name = page.locator("[data-setting=name]");
     const id = await page.locator(".project-title .mono").textContent();
-    await page.route("**/api/projects", (route) => route.abort());
+    // Not page.route(): it misses requests as soon as the service worker has started.
+    await page.context().setOffline(true);
     await name.fill("Typed without a connection");
     await name.press("Tab");
     await page.waitForFunction(() => /waiting for the server/.test(document.getElementById("saveState").textContent));
     assert.equal(await name.inputValue(), "Typed without a connection");
-    await page.unroute("**/api/projects");
+    await page.context().setOffline(false);
     await saved();
     const stored = async () => (await (await fetch(`${url}/api/projects/${id}/design`)).json()).project;
     assert.equal((await stored()).name, "Typed without a connection");
@@ -193,7 +194,7 @@ describe("interface", { concurrency: 3 }, () => {
     await name.press("Tab");
     await page.waitForSelector("#toast.toast-error:has-text('deleted this project')");
     assert.equal((await fetch(`${url}/api/projects/${id}/design`)).status, 404);
-    check(/ERR_FAILED/);
+    check(/ERR_INTERNET_DISCONNECTED/);
   });
 
   test("text from users is never run as HTML", async (t) => {
